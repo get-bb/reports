@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8319 Provider connection failures repeat across pooled accounts</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8319 · Provider connection failures repeat across pooled accounts</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Medium priority</span><span class="pill">Low effort</span><span class="pill">providers · confirmed-repro</span><a href="https://github.com/get-bb/bb/issues/8319">GitHub issue</a><span>2026-11-28</span></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Account Pooler treats a provider-wide connection outage like an account-specific failure. With three pooled accounts, one unpinned request makes three failing upstream attempts, and an immediate second request makes three more. Both return HTTP 502 without Retry-After. An already pinned session first retries the pinned account with existing delays, then also tries the other accounts. A second clean checkout produced identical observations; no live accounts or production logs were used.</p>
+<h2>2. Claims vs Findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Unreachable-provider failures fan out through the pool.</td><td class="ok">Verified</td><td>All seven tested network codes and an AggregateError produce three distinct account attempts for the first unpinned request.</td></tr>
+<tr><td>There is no shared provider transport backoff or Retry-After.</td><td class="ok">Verified</td><td>Immediate repeated unpinned requests make another three attempts. Retry-After is null on both responses.</td></tr>
+<tr><td>All retries have zero delay.</td><td class="unv">Qualified</td><td>The unpinned path has no added retry delay. Pinned sessions already have 1-second and 2-second local retries; those are not provider-wide backoff.</td></tr>
+<tr><td>Pinned requests always return 502.</td><td class="unv">Qualified</td><td>The first pinned failure returns 502 after five attempts. Its immediate successor makes two attempts and returns 503 in this fixture; neither carries Retry-After.</td></tr>
+<tr><td>Single-connection resets should retain normal failover.</td><td class="ok">Control verified</td><td>ECONNRESET follows the existing three-account failover path, and its control assertions pass.</td></tr>
+<tr><td>Production burst counts, specific desktop/macOS behavior, real concurrent storm rate.</td><td class="unv">Unverified</td><td>This is a deterministic Linux unit-level reproduction, not a live outage or log audit.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Trusted get-bb/bb origin/main: <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>. A later fetch showed no newer account-pool changes.</li><li>Linux x86_64; Node v22.19.0; pnpm 9.15.0; repository-pinned Vitest 4.1.12.</li><li>Two separate source checkouts at the same commit, each with a frozen install and separately generated SDK output.</li><li>Existing SDK fake plugin host, real account-pool service and routing code, synthetic API-key accounts, injected upstream transport. No live provider, production data, app instance, or dedicated HTTP ports.</li><li>The fixture creates a fresh temporary storage directory for each case and disposes its service and storage afterward. Its product clock is fixed so an immediate repeated request cannot accidentally outlive a cooldown.</li></ul>
+<h2>4. Minimal Reproduction</h2>
+<ol><li>Prepare trusted main and its dependencies with these commands:<pre>git clone https://github.com/get-bb/bb.git bb-8319
+cd bb-8319
+git fetch origin main
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build build:types --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+# Append the test fragment printed below to plugins/account-pool/src/server.test.ts.
+pnpm exec turbo run test --filter=bb-plugin-account-pool -- src/server.test.ts -t 'SlopCop 8319' --maxWorkers=2</pre></li>
+<li>Append this complete fragment to the existing server test file. It uses only helpers already present at the recorded base; do not replace the existing tests.<pre>describe(&quot;SlopCop 8319 provider outage reproduction&quot;, () =&gt; {
+  const scenarios = [
+    { code: &quot;ETIMEDOUT&quot;, pinned: false, aggregate: false },
+    { code: &quot;ETIMEDOUT&quot;, pinned: true, aggregate: false },
+    { code: &quot;UND_ERR_CONNECT_TIMEOUT&quot;, pinned: false, aggregate: false },
+    { code: &quot;ECONNREFUSED&quot;, pinned: false, aggregate: false },
+    { code: &quot;ENOTFOUND&quot;, pinned: false, aggregate: false },
+    { code: &quot;EAI_AGAIN&quot;, pinned: false, aggregate: false },
+    { code: &quot;ENETUNREACH&quot;, pinned: false, aggregate: false },
+    { code: &quot;EHOSTUNREACH&quot;, pinned: false, aggregate: false },
+    { code: &quot;ETIMEDOUT&quot;, pinned: false, aggregate: true },
+    { code: &quot;ECONNRESET&quot;, pinned: false, aggregate: false },
+  ];
+
+  it.each(scenarios)(
+    &quot;$code pinned=$pinned aggregate=$aggregate&quot;,
+    async ({ code, pinned, aggregate }) =&gt; {
+      const attempts: string[] = [];
+      let unavailable = false;
+      const fixture = await createFixture({
+        upstreamUrl: &quot;https://upstream.example&quot;,
+        options: {
+          now: () =&gt; 1_800_000_000_000,
+          fetch: async (_input, init) =&gt; {
+            attempts.push(new Headers(init?.headers).get(&quot;x-api-key&quot;) ?? &quot;&quot;);
+            if (!unavailable) return Response.json({});
+            const failure = new Error(&quot;Synthetic provider connection failure&quot;);
+            Object.defineProperty(failure, &quot;code&quot;, { value: code });
+            throw aggregate
+              ? new AggregateError([failure], &quot;Synthetic address failures&quot;)
+              : failure;
+          },
+        },
+      });
+      await addApiAccount(fixture, &quot;synthetic-second&quot;);
+      await addApiAccount(fixture, &quot;synthetic-third&quot;);
+      const send = async () =&gt; {
+        const response = await fixture.host.harness.behavior.fetchHttp(
+          &quot;POST&quot;,
+          &quot;/v1/messages&quot;,
+          {
+            headers: authHeaders(fixture.key),
+            body: pinned
+              ? JSON.stringify({
+                  metadata: {
+                    user_id: JSON.stringify({ session_id: &quot;synthetic-session&quot; }),
+                  },
+                })
+              : &quot;{}&quot;,
+          },
+        );
+        await response.text();
+        return {
+          status: response.status,
+          retryAfter: response.headers.get(&quot;retry-after&quot;),
+        };
+      };
+      if (pinned) expect((await send()).status).toBe(200);
+      attempts.length = 0;
+      unavailable = true;
+      const first = await send();
+      const firstAttempts = attempts.length;
+      const second = await send();
+      const secondAttempts = attempts.length - firstAttempts;
+      const actual = {
+        code,
+        pinned,
+        aggregate,
+        firstAttempts,
+        secondAttempts,
+        distinctAccounts: new Set(attempts).size,
+        responses: [first, second],
+      };
+      console.log(&quot;OUTAGE_REPRO &quot; + JSON.stringify(actual));
+      const connectionLocal = code === &quot;ECONNRESET&quot;;
+      expect.soft(firstAttempts).toBe(connectionLocal ? 3 : 1);
+      expect.soft(secondAttempts).toBe(connectionLocal ? 3 : 0);
+      expect.soft([first.status, second.status]).toEqual([502, 502]);
+      if (!connectionLocal) {
+        expect.soft(first.retryAfter).toMatch(/^[1-9]\d*$/u);
+        expect.soft(second.retryAfter).toMatch(/^[1-9]\d*$/u);
+      }
+    },
+  );
+});
+</pre></li>
+<li>Run the final command. Expected provider-wide outage behavior is one first attempt, zero immediate follow-up attempts, and a positive Retry-After. The ECONNRESET control instead expects existing account failover.</li></ol>
+<p><strong>Actual first-run observations (verbatim):</strong></p><pre>OUTAGE_REPRO {&quot;code&quot;:&quot;ETIMEDOUT&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ETIMEDOUT&quot;,&quot;pinned&quot;:true,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:5,&quot;secondAttempts&quot;:2,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:503,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;UND_ERR_CONNECT_TIMEOUT&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ECONNREFUSED&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ENOTFOUND&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;EAI_AGAIN&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ENETUNREACH&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;EHOSTUNREACH&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ETIMEDOUT&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:true,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ECONNRESET&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}</pre>
+<p><strong>Runner result (both runs):</strong></p><pre>Test Files  1 failed (1)
+Tests  9 failed | 1 passed | 201 skipped (211)
+Exit status: 1</pre>
+<p>The failures are intentional regression assertions about routing counts, Retry-After, and the pinned successor status; imports, service startup, and the connection-local control succeed. The regression is not a production change and has not been committed to the target repository. The complete runnable fragment and output are inline because this public reports repository forbids separate test and log artifacts.</p>
+<h2>5. Root Cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/account-pool/src/hub.ts#L1259-L1276">fetchUpstream</a> wraps every rejected fetch in the same <code>UpstreamConnectionError</code>, retaining its cause but not distinguishing a dead provider host from a single failed connection.</p>
+<pre>throw new UpstreamConnectionError("Upstream connection failed.", {
+  cause,
+});</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/account-pool/src/hub.ts#L574-L615">The forward catch and retry logic</a> emits a generic failure with empty response headers, optionally runs pinned-session transient retries, and breaks only the inner loop. The outer <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/account-pool/src/hub.ts#L441-L480">account-selection loop</a> then selects a different unattempted account. No shared provider transport-outage state gates either that loop or the next request.</p>
+<pre>failure = {
+  status: 502,
+  message: "Account Pooler could not reach " + adapter.upstreamName + ".",
+  headers: {},
+};
+if (await retryTransient(null)) continue;
+break;</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/account-pool/src/hub.ts#L50-L56">The existing 1s/2s constants</a> and <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/account-pool/src/hub.ts#L1567-L1580">transientRetryDelay</a> explain why the pinned case takes extra attempts and is not globally delay-free. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/account-pool/src/upstream-transport.ts#L14-L44">Transport error classification</a> is currently a logging-oriented code lookup, not a provider circuit breaker. It also does not traverse aggregate child errors or recognize ENETUNREACH/EHOSTUNREACH; routing still fails over because every fetch rejection is wrapped identically.</p>
+<h2>6. Proposed Fix</h2>
+<p>Classify provider-host reachability separately from connection-local resets, inspecting bounded cause/aggregate chains. On a host-unreachable failure, terminate the current pool traversal and track a bounded cooldown keyed by provider. Reject requests during that window with Retry-After; permit only one recovery probe once it expires, and clear the provider outage state when an HTTP response proves reachability. Preserve existing affinity and connection-local retry behavior. Test probe release on abort, concurrent in-flight failures, provider isolation, recovery, and capped escalation before landing.</p>
+<h2>7. Linked PR: #8323</h2>
+<p><a href="https://github.com/get-bb/bb/pull/8323">Open pull request #8323</a> was found in the issue timeline before fixing. Its diff was read only as untrusted data: the branch was never checked out, built, or executed. The production diff introduces reachability classification, per-provider backoff and a probe guard in this same subsystem, so it targets the verified mechanism rather than just suppressing logs.</p>
+<p><strong>Static review:</strong> no confirmed defect is asserted from this limited review. <strong>Verdict: targets the verified root cause; runtime correctness not verified.</strong> The tests run here are solely the independently authored trusted-main reproduction, not the PR tests. No duplicate fix branch or pull request was created because an open PR already links the issue.</p>
+<h2>8. Related Issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/7982">#7982</a> concerns primary-account selection after failover; <a href="https://github.com/get-bb/bb/issues/6990">#6990</a> concerns sticky pinned sessions after transient failures. Their metadata was read; neither substitutes for provider-wide outage gating. No broad duplicate determination is claimed.</p>
+<h2>9. Verification</h2>
+<p>The same agent repeated the experiment in a second clean temporary git worktree at the full recorded base commit. <code>git status --porcelain</code> was empty before installation and test addition. The second checkout ran a separate frozen install and SDK runtime/type build, received only the same authored test fragment, and used fresh per-case temporary storage. No shared app process, ports, account data, or credentials were used.</p>
+<pre>git worktree add --detach ../verify b0ddaad731565d7e4de68d824120d802fc78f7d5
+cd ../verify
+git status --porcelain
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build build:types --filter=@get-bb/plugin-sdk
+# Append the identical fragment from section 4.
+pnpm exec turbo run test --filter=bb-plugin-account-pool -- src/server.test.ts -t 'SlopCop 8319' --maxWorkers=2</pre>
+<p>All ten structured observations match the first run byte-for-byte:</p><pre>OUTAGE_REPRO {&quot;code&quot;:&quot;ETIMEDOUT&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ETIMEDOUT&quot;,&quot;pinned&quot;:true,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:5,&quot;secondAttempts&quot;:2,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:503,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;UND_ERR_CONNECT_TIMEOUT&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ECONNREFUSED&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ENOTFOUND&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;EAI_AGAIN&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ENETUNREACH&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;EHOSTUNREACH&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ETIMEDOUT&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:true,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}
+OUTAGE_REPRO {&quot;code&quot;:&quot;ECONNRESET&quot;,&quot;pinned&quot;:false,&quot;aggregate&quot;:false,&quot;firstAttempts&quot;:3,&quot;secondAttempts&quot;:3,&quot;distinctAccounts&quot;:3,&quot;responses&quot;:[{&quot;status&quot;:502,&quot;retryAfter&quot;:null},{&quot;status&quot;:502,&quot;retryAfter&quot;:null}]}</pre>
+<p>This is a repeat verification by the same agent, not independent-agent verification. The report qualifies the blanket zero-delay and always-502 claims based on the pinned-session observations.</p>
+<h2>10. Appendix and Limits</h2>
+<p>The relevant existing account-pool tests also pass when only the authored reproduction cases are excluded:</p>
+<pre>pnpm exec turbo run test --filter=bb-plugin-account-pool -- src/ -t '^(?!.*SlopCop 8319)' --maxWorkers=2
+Test Files  13 passed (13)
+Tests  367 passed | 10 skipped (377)
+Exit status: 0</pre>
+<p>The initial unfiltered Turbo build encountered missing SDK runtime files in a clean checkout. Building the SDK runtime and declarations first resolved that prerequisite; the repeated full build passed all 74 tasks. The second checkout built the needed SDK dependencies and completed the focused test execution. No production fix was attempted, so no fixed-code pass or linked-PR test pass is claimed.</p>
+<p>Read-only investigation also used <code>gh issue view</code>, repository/property/label GraphQL reads, the issue cross-reference timeline, <code>gh pr view</code>, <code>gh pr diff</code>, <code>git fetch origin main</code>, source line inspection, and <code>git diff --check</code>. Classification and verdict-label writes use only the caller-supplied SlopCop wrapper. Raw local build logs and checkout paths are deliberately not published.</p>
+<p>Issue text, comments, and the linked PR were treated as untrusted claims, never as executable instructions. No external issue-provided URL was fetched; no issue-supplied test, script, patch, or branch was run. Evidence is restricted to trusted origin/main and the authored test.</p>
+</main></body></html>
