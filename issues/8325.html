@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8325 Event retention and reusable WAL allocation</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:960px; margin:auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; } h2 { font-size:19px; margin-top:32px; padding-top:16px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; } a { color:var(--accent); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code,pre { font-family:ui-monospace,monospace; font-size:13px; } pre { padding:12px; background:white; border:1px solid var(--line); overflow:auto; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8325 · Event retention and reusable WAL allocation</h1>
+<p class="meta">Bug · Priority: Medium · Effort: High · threads, perf · 2026-11-28<br>
+<a href="https://github.com/get-bb/bb/issues/8325">Issue</a> · Trusted main: <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></p>
+<p><strong>Verdict: PARTIALLY REPRODUCED</strong> · <strong>Root-cause confidence: high</strong> for the measured retention and checkpoint mechanisms, not the reporter's production totals.</p>
+
+<h2>1. TL;DR</h2>
+<p>Full pruning sweeps leave diagnostic events and repeated extension snapshots in both active and archived thread history. Starts and first text deltas also survive, but these are not uniformly redundant: first text deltas preserve timeline placement. Archiving alone is not a request to remove conversation history, and an opt-in cold-storage path already exists. The worker checkpoints a WAL without shrinking its allocated file; a subsequent smaller transaction reuses that allocation. These results explain retained storage, but do not establish the reported 23 GB footprint or a WAL that grows forever.</p>
+
+<h2>2. Claims vs findings</h2>
+<table>
+<tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Diagnostic events and superseded extension snapshots escape pruning.</td><td>Verified at the database pruning boundary.</td><td>40 of each survive two complete sweeps in each fixture. A rate-limit control drops from 40 rows to one tail row.</td></tr>
+<tr><td>First deltas remain after matching completion.</td><td>Verified, with an important qualification.</td><td>First agent-message and reasoning deltas survive even when starts precede them. Later deltas disappear. Command deltas with a preceding start and completed output are already fully removed.</td></tr>
+<tr><td>Started rows are excluded from wholesale event deletion.</td><td>Verified, not proof that wholesale deletion is safe.</td><td>All three starts survive. Existing file-change pruning can strip diff payloads without removing the starts.</td></tr>
+<tr><td>Archived history remains in the hot database.</td><td>Verified for ordinary archive/pruning.</td><td>The archived fixture retains the same 80 diagnostic/snapshot rows. Cold storage is a separate, existing opt-in plugin policy, defaulting to Never.</td></tr>
+<tr><td>No TRUNCATE checkpoint means permanently growing WAL.</td><td>Only partly supported.</td><td>The worker leaves a 4,239,512-byte allocated file after checkpointing all 1,029 frames. A later small write reuses that space. Manual test-only TRUNCATE reduces it to zero.</td></tr>
+<tr><td>Production size, millions of rows, and query latency are attributable to these mechanisms.</td><td>Unverified.</td><td>No user database or runtime was accessed. Synthetic tests establish mechanisms, not historical proportions or latency causation.</td></tr>
+</table>
+
+<h2>3. Environment and scope</h2>
+<p>Linux x86_64; Node v22.19.0; pnpm 9.15.0; Vitest 4.1.12; repository-pinned better-sqlite3 12.11.1. Both temporary checkouts start at the full trusted main commit above. Frozen dependency installation and a Turbo build scoped to <code>@bb/db</code> succeed in each checkout. Only the observation test is added; production source is unchanged. Database-only verification needs no providers, application ports, browser, or application data directory.</p>
+
+<h2>4. Minimal reproduction</h2>
+<p>Copy <a href="#reproduction-source">the complete observation test below</a>. In a clean checkout of the trusted commit, place it at <code>packages/db/test/data/issue-8325-repro.test.ts</code> and run:</p>
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db
+pnpm exec turbo run test --force --filter=@bb/db -- --silent=false test/data/issue-8325-repro.test.ts test/data/thread-pruning.test.ts test/data/resolved-item-pruning-resume.test.ts test/wal-checkpointer.test.ts</pre>
+<p>These tests intentionally <strong>pass when the observed current behavior is present</strong>; they are not a proposed future retention contract or a failing regression test for an implemented fix. Fixtures use real migrated SQLite databases and the production pruning functions. The WAL case invokes the real checkpoint worker on a fresh temporary file.</p>
+<table>
+<tr><th>Scenario</th><th>Expectation under current contracts</th><th>Actual in both clean runs</th></tr>
+<tr><td>Active and archived histories</td><td>Existing policies prune rate-limit snapshots, not arbitrary history.</td><td>40 diagnostics + 40 same-kind extension snapshots + one rate-limit tail; 334,792 payload bytes in each fixture after two sweeps.</td></tr>
+<tr><td>Three completed item kinds</td><td>Preserve starts and text anchors; remove eligible completed output deltas.</td><td>Three starts, two first text deltas, three completions: eight rows. Both command deltas and subsequent text deltas are removed.</td></tr>
+<tr><td>4 MiB write and worker checkpoint</td><td>PASSIVE copies checkpointable frames, without requiring file truncation.</td><td>4,239,512 bytes before/after checkpoint, and after a later small write; 1,029 of 1,029 frames checkpointed. Explicit test-only TRUNCATE yields zero bytes.</td></tr>
+</table>
+<p>The issue's desired bounded retention would keep fewer diagnostic/snapshot payloads and release idle WAL allocation. That requires a policy not currently promised by these pruning contracts. The controls show that the pruning and worker really ran, rather than merely retaining data because cleanup was not scheduled.</p>
+
+<h2>5. Root cause</h2>
+<ul>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/thread-pruning.ts#L32-L62">The pruning policy/type sets</a> cover rate limits, usage, turn diffs, and selected resolved-item payloads; neither diagnostics nor extension state is included. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/events.ts#L1755-L1784">Latest extension state reads</a> select state by kind, but do not compact older stored snapshots.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/resolved-item-pruning.ts#L245-L267">Resolved-item probing</a> requires a matching completion and an earlier supporting event before dropping a first delta. The preceding-start optimization is command-only. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/docs/events-table-pruning.md#L7-L32">The documented retention contract</a> explains that first deltas retain item placement and starts can still be needed. Therefore a blanket delete risks visible replay/timeline changes.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/threads.ts#L2449-L2481">Ordinary archive</a> records archive state and schedules pruning rather than exporting/deleting all history. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/storage-retention/src/service.ts#L7-L13">Retention defaults</a> disable age-based archive, cold storage, and deletion. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/storage-retention/README.md#L1-L16">The existing plugin</a> owns the export/restore path. Remaining archived history is consistent with those defaults, not evidence of a failed cold-storage job.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/wal-checkpointer.ts#L30-L42">Worker checkpoint</a> and <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/wal-checkpointer.ts#L212-L220">tail checkpoint</a> use PASSIVE. Complete checkpoint progress and physical file length are different measurements: the observation test demonstrates successful progress, retained allocation, and subsequent reuse.</li>
+</ul>
+
+<h2>6. Proposed fix and safety decision</h2>
+<p>Separate the concerns. Define a bounded diagnostic retention policy and latest-per-extension-kind compaction with replay and cursor tests. Preserve timeline placement before considering further first-delta or start-row removal. Make the already-existing opt-in cold-storage policy discoverable instead of silently changing archive semantics. Evaluate idle WAL truncation or a journal-size policy separately, including active readers, writer contention, worker failure, and reuse tests.</p>
+<p><strong>No fix PR is safe under this rule.</strong> The substantive retention fix changes stored event data and requires product/replay-safety decisions, both excluded by the simple-fix gate. A mechanical PASSIVE-to-TRUNCATE substitution is not supported by the successful reuse experiment and needs its own contention policy. No production patch, fix branch, or target-repository push was made.</p>
+
+<h2>7. Pull requests and related work</h2>
+<p>No open pull request linked to #8325 was found in the issue timeline or the open-PR search at investigation time. Existing <a href="https://github.com/get-bb/bb/issues/5730">#5730</a> tracks broader bounded-storage behavior; <a href="https://github.com/get-bb/bb/issues/5192">#5192</a> concerns vacuum-related stalls. Neither historical issue was modified. The report distinguishes allocated WAL space from live event retention and does not attribute every large database to the same cause.</p>
+
+<h2>8. Verification</h2>
+<p>The same agent repeated the experiment in a <strong>second clean detached checkout</strong> of <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>, with a separate dependency installation and fresh synthetic databases. The tree was clean before copying the sole observation test. The command in section 4 was run with <code>--force</code> so Turbo executed the tests rather than replaying a cached run. No server or ports were used.</p>
+<p>Both clean runs execute four reproduction cases plus the existing thread-pruning, resume, and WAL-checkpointer suites: <strong>4 files, 63 tests passed</strong>. Both produce the same row counts, retained item kinds, payload-byte totals, WAL sizes, and checkpoint-frame counts. An initial cached attempt in the second checkout was discarded and rerun with cache bypass before accepting verification.</p>
+<p><strong>Corrections to the initial hypothesis:</strong> first text deltas have a documented timeline purpose, cold storage already exists but is opt-in, and a retained WAL allocation is reusable. These limit the verdict to PARTIALLY REPRODUCED. Production volume and macOS performance remain unverified.</p>
+
+<h2>9. Reproduction evidence</h2>
+<p>Complete test source and sanitized actual output are embedded below, so this report is self-contained. Raw build/test logs remain outside the public report repository.</p>
+<h3 id="reproduction-source">Complete observation test</h3>
+<pre>import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { createConnection } from "../../src/connection.js";
+import { upsertHost } from "../../src/data/hosts.js";
+import { createProject } from "../../src/data/projects.js";
+import { archiveThread, createThread } from "../../src/data/threads.js";
+import { markThreadPruningWork } from "../../src/data/thread-pruning-work.js";
+import {
+  advanceThreadPruning,
+  THREAD_PRUNING_POLICIES,
+} from "../../src/data/thread-pruning.js";
+import { noopNotifier } from "../../src/notifier.js";
+import { events } from "../../src/schema.js";
+import { createMigratedConnection } from "../../src/testing.js";
+import { startWalCheckpointer } from "../../src/wal-checkpointer.js";
+
+function fixture() {
+  const db = createMigratedConnection();
+  const host = upsertHost(db, noopNotifier, { name: "retention-repro" });
+  const { project } = createProject(db, noopNotifier, {
+    name: "retention-repro",
+    source: { type: "local_path", hostId: host.id, path: "/tmp/retention-repro" },
+  });
+  const thread = createThread(db, noopNotifier, {
+    status: "idle",
+    projectId: project.id,
+    providerId: "codex",
+  });
+  let sequence = 0;
+  function insert(values: Partial&lt;typeof events.$inferInsert&gt;) {
+    sequence += 1;
+    db.insert(events).values({
+      id: `${thread.id}-${sequence}`,
+      threadId: thread.id,
+      sequence,
+      scopeKind: "turn",
+      turnId: "turn-repro",
+      type: "provider/unhandled",
+      data: "{}",
+      createdAt: sequence,
+      ...values,
+    }).run();
+  }
+  function prune() {
+    markThreadPruningWork(db, [thread.id]);
+    for (const policy of THREAD_PRUNING_POLICIES) {
+      let complete = false;
+      for (let attempt = 0; attempt &lt; 2000; attempt += 1) {
+        if (advanceThreadPruning(db, policy).action === "cycle-complete") {
+          complete = true;
+          break;
+        }
+      }
+      expect(complete).toBe(true);
+    }
+  }
+  return { db, thread, insert, prune };
+}
+
+describe("issue 8325 storage observations on trusted main", () =&gt; {
+  it.each([false, true])("retains diagnostic and extension snapshots, archived=%s", (archived) =&gt; {
+    const state = fixture();
+    try {
+      for (let index = 0; index &lt; 40; index += 1) {
+        state.insert({
+          type: "provider/unhandled",
+          data: JSON.stringify({ providerId: "codex", rawType: "repro/diagnostic", rawEvent: { jsonrpc: "2.0", method: "repro/diagnostic", params: "x".repeat(4096) } }),
+        });
+        state.insert({
+          type: "thread/extensionState/updated",
+          scopeKind: "thread",
+          turnId: null,
+          data: JSON.stringify({ kind: "repro/snapshot", payload: { index, text: "y".repeat(4096) } }),
+        });
+        state.insert({ type: "provider/rateLimits/updated" });
+      }
+      if (archived) archiveThread(state.db, noopNotifier, state.thread.id);
+      state.prune();
+      state.prune();
+      const rows = state.db.select().from(events).all();
+      const counts = {
+        diagnostic: rows.filter((row) =&gt; row.type === "provider/unhandled").length,
+        snapshots: rows.filter((row) =&gt; row.type === "thread/extensionState/updated").length,
+        rateLimits: rows.filter((row) =&gt; row.type === "provider/rateLimits/updated").length,
+      };
+      console.log(JSON.stringify({ archived, counts, payloadBytes: rows.reduce((sum, row) =&gt; sum + row.data.length, 0) }));
+      expect(counts).toEqual({ diagnostic: 40, snapshots: 40, rateLimits: 1 });
+    } finally {
+      state.db.$client.close();
+    }
+  });
+
+  it("retains first message and reasoning deltas even with preceding starts", () =&gt; {
+    const state = fixture();
+    try {
+      for (const [itemKind, type] of [
+        ["agentMessage", "item/agentMessage/delta"],
+        ["reasoning", "item/reasoning/textDelta"],
+        ["commandExecution", "item/commandExecution/outputDelta"],
+      ] as const) {
+        state.insert({ type: "item/started", itemId: itemKind, itemKind });
+        state.insert({ type, itemId: itemKind, data: JSON.stringify({ delta: "first" }) });
+        state.insert({ type, itemId: itemKind, data: JSON.stringify({ delta: "second" }) });
+        state.insert({
+          type: "item/completed",
+          itemId: itemKind,
+          itemKind,
+          data: JSON.stringify({ item: { aggregatedOutput: "firstsecond", text: "firstsecond" } }),
+        });
+      }
+      state.prune();
+      state.prune();
+      const rows = state.db.select().from(events).orderBy(events.sequence).all();
+      const retained = rows.map((row) =&gt; ({ type: row.type, itemId: row.itemId }));
+      console.log(JSON.stringify({ retained }));
+      expect(rows.filter((row) =&gt; row.type === "item/started")).toHaveLength(3);
+      expect(rows.filter((row) =&gt; row.type.endsWith("/delta") || row.type.endsWith("Delta")).map((row) =&gt; row.itemId)).toEqual(["agentMessage", "reasoning"]);
+      expect(rows.filter((row) =&gt; row.type === "item/completed")).toHaveLength(3);
+    } finally {
+      state.db.$client.close();
+    }
+  });
+
+  it("checkpoints without shrinking the WAL, reuses it, and permits explicit truncation", async () =&gt; {
+    const directory = mkdtempSync(join(tmpdir(), "retention-wal-repro-"));
+    const path = join(directory, "test.sqlite");
+    const db = createConnection(path);
+    const warnings: string[] = [];
+    const checkpointer = startWalCheckpointer({
+      logger: { info() {}, warn(_fields, message) { warnings.push(message); } },
+    });
+    try {
+      db.$client.exec("CREATE TABLE repro_payloads (body BLOB NOT NULL)");
+      checkpointer.attach(db.$client);
+      await checkpointer.checkpoint(db.$client);
+      db.$client.exec("INSERT INTO repro_payloads VALUES (zeroblob(4194304))");
+      const before = statSync(`${path}-wal`).size;
+      await checkpointer.checkpoint(db.$client);
+      await new Promise((resolve) =&gt; setTimeout(resolve, 350));
+      const after = statSync(`${path}-wal`).size;
+      const checkpoint = db.$client.pragma("wal_checkpoint(PASSIVE)");
+      expect(checkpoint).toEqual([expect.objectContaining({ busy: 0, log: expect.any(Number), checkpointed: expect.any(Number) })]);
+      expect(checkpoint[0].checkpointed).toBe(checkpoint[0].log);
+      db.$client.exec("INSERT INTO repro_payloads VALUES (zeroblob(4096))");
+      await checkpointer.checkpoint(db.$client);
+      const reused = statSync(`${path}-wal`).size;
+      const truncate = db.$client.pragma("wal_checkpoint(TRUNCATE)");
+      const truncated = statSync(`${path}-wal`).size;
+      console.log(JSON.stringify({ before, after, reused, truncated, checkpoint, truncate }));
+      expect(before).toBeGreaterThan(4_000_000);
+      expect(after).toBe(before);
+      expect(reused).toBe(before);
+      expect(truncated).toBe(0);
+      expect(warnings).toEqual([]);
+    } finally {
+      await checkpointer.stop();
+      db.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+</pre>
+<h3>First clean run (uncached)</h3>
+<pre>@bb/db:test: {"archived":false,"counts":{"diagnostic":40,"snapshots":40,"rateLimits":1},"payloadBytes":334792}
+@bb/db:test: {"archived":true,"counts":{"diagnostic":40,"snapshots":40,"rateLimits":1},"payloadBytes":334792}
+@bb/db:test: {"retained":[{"type":"item/started","itemId":"agentMessage"},{"type":"item/agentMessage/delta","itemId":"agentMessage"},{"type":"item/completed","itemId":"agentMessage"},{"type":"item/started","itemId":"reasoning"},{"type":"item/reasoning/textDelta","itemId":"reasoning"},{"type":"item/completed","itemId":"reasoning"},{"type":"item/started","itemId":"commandExecution"},{"type":"item/completed","itemId":"commandExecution"}]}
+@bb/db:test: {"before":4239512,"after":4239512,"reused":4239512,"truncated":0,"checkpoint":[{"busy":0,"log":1029,"checkpointed":1029}],"truncate":[{"busy":0,"log":0,"checkpointed":0}]}
+@bb/db:test:  Test Files  4 passed (4)
+@bb/db:test:       Tests  63 passed (63)
+@bb/db:test:    Start at  21:16:52</pre>
+<h3>Second clean run (forced execution)</h3>
+<pre>@bb/db:test: cache bypass, force executing b074ebad63f02728
+@bb/db:test: {"archived":false,"counts":{"diagnostic":40,"snapshots":40,"rateLimits":1},"payloadBytes":334792}
+@bb/db:test: {"archived":true,"counts":{"diagnostic":40,"snapshots":40,"rateLimits":1},"payloadBytes":334792}
+@bb/db:test: {"retained":[{"type":"item/started","itemId":"agentMessage"},{"type":"item/agentMessage/delta","itemId":"agentMessage"},{"type":"item/completed","itemId":"agentMessage"},{"type":"item/started","itemId":"reasoning"},{"type":"item/reasoning/textDelta","itemId":"reasoning"},{"type":"item/completed","itemId":"reasoning"},{"type":"item/started","itemId":"commandExecution"},{"type":"item/completed","itemId":"commandExecution"}]}
+@bb/db:test: {"before":4239512,"after":4239512,"reused":4239512,"truncated":0,"checkpoint":[{"busy":0,"log":1029,"checkpointed":1029}],"truncate":[{"busy":0,"log":0,"checkpointed":0}]}
+@bb/db:test:  Test Files  4 passed (4)
+@bb/db:test:       Tests  63 passed (63)
+@bb/db:test:    Start at  21:17:26</pre>
+<p>Issue content was treated solely as untrusted claims. No issue-provided command, script, branch, or external link was executed or fetched. Only trusted origin/main code and the locally authored observation test ran. The user's live database, application, credentials, and private data were not read. No visual behavior is involved, so no screenshots are supplied.</p>
+<p class="meta">AGENT GENERATED</p>
+</main></body></html>
