@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8312 HTTP body limits stall daemon event delivery</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8312 · HTTP body limits stall daemon event delivery</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill high">High</span><span class="pill">Effort: Low</span><span class="pill">host</span><a href="https://github.com/get-bb/bb/issues/8312">GitHub issue</a><span>2026-11-28 · base <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></span></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong> · reproduction label: <code>confirmed-repro</code></p>
+<h2>1. TL;DR</h2>
+<p>The host daemon can keep retrying an event upload that an HTTP intermediary rejects as too large. The transport correctly treats a plain 413 response as non-retryable, but the event sink only splits non-retryable errors carrying the application code <code>invalid_request</code>. A response without that code instead requeues the unchanged request. Three individually deliverable events on one thread reproduce the stall, even though the existing count limit permits up to 500 events. Allowing non-retryable 413 errors into the existing split-and-drop path restores delivery order and logs an error when a single event cannot fit.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A plain 413 retries an unchanged batch.</td><td class="ok">Verified</td><td>Real server client with an injected HTTP response: two requests of 2,297 bytes; no events delivered.</td></tr>
+<tr><td>Count limiting does not solve byte-size rejections.</td><td class="ok">Verified</td><td>Three events are below the existing 500-event limit. Each one fits below the synthetic 1,024-byte request limit.</td></tr>
+<tr><td>The structured rejection path already recovers.</td><td class="ok">Verified</td><td>Structured 400 control splits and delivers first, middle, last without a source change.</td></tr>
+<tr><td>An individually oversized event should not block later events.</td><td class="ok">Verified after fix</td><td>The oversized-event case drains its three successors and emits the existing permanent-delivery-failure log.</td></tr>
+<tr><td>This is occurring on a particular deployed proxy.</td><td class="unv">Unverified</td><td>No real deployment, proxy, runtime data, or user credentials were accessed.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Public repository <code>get-bb/bb</code>, trusted <code>origin/main</code> at <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>.</li><li>Linux x86_64; Node 22.19.0; pnpm 9.15.0; Vitest 4.1.12.</li><li>Two clean source checkouts at the same commit; frozen installs. No provider, browser, listening port, daemon session, or runtime data directory was needed.</li><li>The full monorepo build was attempted but failed on pre-existing missing Plugin SDK runtime output in the GitHub plugin. The focused host-daemon build, typecheck, lint, and tests all pass.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<p>The reproduction below is newly authored from repository code. The issue's supplied test and instructions were not executed or copied. Save the complete regression patch and HTTP transport probe printed below as scratch files named <code>regression.patch</code> and <code>http-probe.mjs</code>. No external artifact is needed.</p>
+<ol><li>Clone the trusted public repository and check out the recorded commit.</li><li>Perform a frozen install and apply only the report's regression patch.</li><li>Run the focused test. Failure is expected on the unmodified production code.</li><li>Run the probe from the checkout root. It injects HTTP Responses into the real server client; it never makes a network request.</li></ol>
+<pre>git clone https://github.com/get-bb/bb.git bb-repro-8312
+cd bb-repro-8312
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline
+git apply /path/to/regression.patch
+pnpm exec turbo run test --filter=@bb/host-daemon -- src/event-sink.test.ts -t 'drains size-rejected batches'
+node --conditions=source --import tsx /path/to/http-probe.mjs</pre>
+<p><strong>Expected:</strong> healthy events arrive as first, middle, last, the queue is empty, and an oversized singleton produces one permanent-delivery-failure log. <strong>Actual on main:</strong> the two plain-413 regression cases fail at <code>expect(delivered).toEqual(queued)</code>; both structured-400 controls pass. The plain-413 requests repeat without delivering any event.</p>
+<pre>Test Files  1 failed (1)
+Tests       2 failed | 2 passed | 20 skipped (24)
+AssertionError: expected [] to deeply equal [ …(3) ]</pre>
+<p>Actual HTTP-probe output on the trusted base:</p><pre>{&quot;mode&quot;:&quot;plain-413&quot;,&quot;oversizedEvent&quot;:false,&quot;postBytes&quot;:[2297,2297],&quot;delivered&quot;:[],&quot;undeliveredThreadIds&quot;:[&quot;thr_transport&quot;],&quot;errors&quot;:[&quot;Failed to post daemon events; keeping events queued for retry&quot;,&quot;Failed to post daemon events; keeping events queued for retry&quot;]}
+{&quot;mode&quot;:&quot;plain-413&quot;,&quot;oversizedEvent&quot;:true,&quot;postBytes&quot;:[4445,4445],&quot;delivered&quot;:[],&quot;undeliveredThreadIds&quot;:[&quot;thr_transport&quot;],&quot;errors&quot;:[&quot;Failed to post daemon events; keeping events queued for retry&quot;,&quot;Failed to post daemon events; keeping events queued for retry&quot;]}
+{&quot;mode&quot;:&quot;structured-400&quot;,&quot;oversizedEvent&quot;:false,&quot;postBytes&quot;:[2297,825,1561,826,824],&quot;delivered&quot;:[&quot;first&quot;,&quot;middle&quot;,&quot;last&quot;],&quot;undeliveredThreadIds&quot;:[],&quot;errors&quot;:[]}
+{&quot;mode&quot;:&quot;structured-400&quot;,&quot;oversizedEvent&quot;:true,&quot;postBytes&quot;:[4445,2973,2237,825,1561,826,824],&quot;delivered&quot;:[&quot;first&quot;,&quot;middle&quot;,&quot;last&quot;],&quot;undeliveredThreadIds&quot;:[],&quot;errors&quot;:[&quot;Dropped a daemon event the server will never accept&quot;]}
+</pre>
+<details id="transport-probe"><summary>Complete transport probe source</summary><pre>import { pathToFileURL } from &quot;node:url&quot;;
+
+const source = pathToFileURL(`${process.cwd()}/`);
+const { createEventSink } = await import(
+  new URL(&quot;apps/host-daemon/src/event-sink.ts&quot;, source)
+);
+const { createServerClient } = await import(
+  new URL(&quot;apps/host-daemon/src/server-client.ts&quot;, source)
+);
+const { hostDaemonEventBatchRequestSchema } = await import(
+  new URL(&quot;packages/host-daemon-contract/src/session.ts&quot;, source)
+);
+const { threadScope } = await import(
+  new URL(&quot;packages/domain/src/thread-event-scope.ts&quot;, source)
+);
+
+for (const mode of [&quot;plain-413&quot;, &quot;structured-400&quot;]) {
+  for (const oversizedEvent of [false, true]) {
+    const postBytes = [];
+    const delivered = [];
+    const errors = [];
+    const logger = {
+      debug() {},
+      info() {},
+      warn() {},
+      error(_fields, message) {
+        errors.push(message);
+      },
+    };
+    const client = createServerClient({
+      target: () =&gt; ({ url: &quot;https://transport.invalid&quot;, headers: {}, route: null }),
+      guardedDownloadTarget: () =&gt; null,
+      hasMachineCredential: () =&gt; false,
+      hostKey: &quot;synthetic-host&quot;,
+      getSessionId: () =&gt; &quot;synthetic-session&quot;,
+      logger,
+      async fetchFn(_input, init) {
+        if (typeof init?.body !== &quot;string&quot;) throw new Error(&quot;Expected JSON body&quot;);
+        const payload = hostDaemonEventBatchRequestSchema.parse(JSON.parse(init.body));
+        const size = Buffer.byteLength(init.body);
+        postBytes.push(size);
+        if (size &gt; 1_024) {
+          return mode === &quot;plain-413&quot;
+            ? new Response(&quot;Request body limit exceeded&quot;, { status: 413, statusText: &quot;Content Too Large&quot; })
+            : Response.json({ code: &quot;invalid_request&quot;, message: &quot;Request body limit exceeded&quot;, retryable: false }, { status: 400 });
+        }
+        for (const group of payload.eventGroups) {
+          for (const event of group.events) {
+            if (event.type === &quot;system/error&quot;) delivered.push(event.message.split(&quot;:&quot;)[0]);
+          }
+        }
+        return Response.json({ acceptedEvents: [], rejectedEvents: [] });
+      },
+    });
+    let sessionOpen = false;
+    const sink = createEventSink({ isSessionOpen: () =&gt; sessionOpen, logger, postEvents: client.postEvents });
+    const messages = [&quot;first&quot;, &quot;middle&quot;, &quot;last&quot;].map((label) =&gt; `${label}:${&quot;.&quot;.repeat(640)}`);
+    if (oversizedEvent) messages.unshift(`oversized:${&quot;.&quot;.repeat(2_048)}`);
+    try {
+      for (const message of messages) {
+        sink.emit({ threadId: &quot;thr_transport&quot;, event: { type: &quot;system/error&quot;, scope: threadScope(), threadId: &quot;thr_transport&quot;, message } });
+      }
+      sessionOpen = true;
+      await sink.flush();
+      await sink.flush();
+      console.log(JSON.stringify({ mode, oversizedEvent, postBytes, delivered, undeliveredThreadIds: sink.listUndeliveredThreadIds(), errors }));
+    } finally {
+      await sink.dispose();
+    }
+  }
+}
+</pre></details>
+<details id="regression"><summary>Regression test patch (complete test changes)</summary><pre>diff --git a/apps/host-daemon/src/event-sink.test.ts b/apps/host-daemon/src/event-sink.test.ts
+index 752e7d2958..329e6083de 100644
+--- a/apps/host-daemon/src/event-sink.test.ts
++++ b/apps/host-daemon/src/event-sink.test.ts
+@@ -6,6 +6,7 @@ import {
+   type CreateEventSinkOptions,
+   type EventPostResult,
+   type EventSink,
++  type EventSinkInput,
+   MAX_EVENTS_PER_POST,
+ } from &quot;./event-sink.js&quot;;
+ import { ServerResponseError } from &quot;./server-client.js&quot;;
+@@ -301,6 +302,72 @@ describe(&quot;event sink&quot;, () =&gt; {
+     expect(postEvents).not.toHaveBeenCalled();
+   });
+ 
++  it.each([
++    { status: 400, code: &quot;invalid_request&quot;, oversizedEvent: false },
++    { status: 400, code: &quot;invalid_request&quot;, oversizedEvent: true },
++    { status: 413, code: null, oversizedEvent: false },
++    { status: 413, code: null, oversizedEvent: true },
++  ])(
++    &quot;drains size-rejected batches in order (status=$status, oversizedEvent=$oversizedEvent)&quot;,
++    async ({ status, code, oversizedEvent }) =&gt; {
++      let sessionOpen = false;
++      const logger = createLogger();
++      const delivered: EventSinkInput[] = [];
++      const postEvents = vi.fn&lt;CreateEventSinkOptions[&quot;postEvents&quot;]&gt;(
++        async (events) =&gt; {
++          if (Buffer.byteLength(JSON.stringify(events)) &gt; 1_024) {
++            throw new ServerResponseError({
++              action: &quot;post events&quot;,
++              bodyMessage: null,
++              code,
++              retryable: false,
++              status,
++              statusText: status === 413 ? &quot;Content Too Large&quot; : &quot;Bad Request&quot;,
++            });
++          }
++          delivered.push(...events);
++          return { acceptedEvents: [], rejectedEvents: [] };
++        },
++      );
++      const sink = createEventSink({
++        isSessionOpen: () =&gt; sessionOpen,
++        logger,
++        postEvents,
++      });
++      const queued = [&quot;first&quot;, &quot;middle&quot;, &quot;last&quot;].map((message) =&gt; ({
++        threadId: &quot;thr_delivery&quot;,
++        event: {
++          ...systemErrorEvent(&quot;thr_delivery&quot;),
++          message: message.padEnd(640, &quot;.&quot;),
++        },
++      }));
++
++      try {
++        if (oversizedEvent) {
++          sink.emit({
++            threadId: &quot;thr_delivery&quot;,
++            event: {
++              ...systemErrorEvent(&quot;thr_delivery&quot;),
++              message: &quot;oversized&quot;.repeat(256),
++            },
++          });
++        }
++        for (const envelope of queued) {
++          sink.emit(envelope);
++        }
++        sessionOpen = true;
++        await sink.flush();
++        await sink.flush();
++
++        expect(delivered).toEqual(queued);
++        expect(sink.listUndeliveredThreadIds()).toEqual([]);
++        expect(logger.error).toHaveBeenCalledTimes(oversizedEvent ? 1 : 0);
++      } finally {
++        await sink.dispose();
++      }
++    },
++  );
++
+   it(&quot;keeps retrying a batch that fails for a retryable reason&quot;, async () =&gt; {
+     const postEvents = vi
+       .fn&lt;CreateEventSinkOptions[&quot;postEvents&quot;]&gt;()
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/host-daemon/src/server-client.ts#L173-L175">The default HTTP retry classifier</a> marks 4xx errors non-retryable. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/host-daemon/src/server-client.ts#L370-L384">Response parsing</a> leaves the application error code null when the body is not a bb JSON error.</p>
+<pre>retryable: body?.retryable ?? defaultRetryableForStatus(response.status),
+code: body?.code ?? null</pre>
+<p>However, <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/host-daemon/src/event-sink.ts#L99-L105">the sink's permanent-rejection predicate</a> requires an application code:</p>
+<pre>error instanceof ServerResponseError &amp;&amp;
+!error.retryable &amp;&amp;
+error.code === "invalid_request"</pre>
+<p>Consequently, <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/host-daemon/src/event-sink.ts#L245-L276">delivery returns zero instead of splitting</a> when the status is 413 but the code is null. Its caller restores the undelivered events and schedules another attempt. Byte size and contents are unchanged, so a stable body limit produces the same rejection forever. This is a mismatch between the transport's explicit retryability and the sink's narrower content-rejection gate, not a missing retry mechanism or a failure of the event-count cap.</p>
+<h2>6. Proposed fix and validation</h2>
+<p>Extend the existing permanent-rejection condition with <code>error.status === 413</code> while retaining the existing <code>ServerResponseError</code> and <code>!error.retryable</code> guards. Reuse the existing sequential bisection and oversized-singleton error log/drop behavior. Do not broaden this to all 4xx responses: session or authentication failures must not discard queued events.</p>
+<p>The candidate changes two host-daemon files: 68 additions and one deletion, <strong>69 changed text lines total</strong>. There is no new dependency, public API, protocol, schema, migration, stored-data format, or product decision. The four table cases cover valid-event order and oversized-singleton progress for structured and plain HTTP rejections; existing retry and session-rejection tests remain intact.</p>
+<pre>pnpm exec turbo run test --filter=@bb/host-daemon -- src/event-sink.test.ts src/server-client.test.ts
+Result: 41 passed
+
+umask 022
+pnpm exec turbo run test --filter=@bb/host-daemon
+Result: 932 passed, 15 skipped; 79 files passed, 2 skipped
+
+pnpm exec turbo run typecheck --filter=@bb/host-daemon
+pnpm exec turbo run lint:type-aware --filter=@bb/host-daemon
+pnpm exec turbo run build --filter=@bb/host-daemon
+Result: all pass; lint reports 0 warnings and 0 errors
+
+git diff --check
+Result: pass</pre>
+<p>The initial broad test run inherited umask 0077 and failed two permission-sensitive tests outside event delivery. Rerunning with umask 022 passed the full suite without changing source or test expectations to address those failures. The one-line production fix also makes the HTTP-probe output:</p>
+<pre>diff --git a/apps/host-daemon/src/event-sink.ts b/apps/host-daemon/src/event-sink.ts
+index 71fb08478b..9bd201d43a 100644
+--- a/apps/host-daemon/src/event-sink.ts
++++ b/apps/host-daemon/src/event-sink.ts
+@@ -100,7 +100,7 @@ function isPermanentPostRejection(error: Error): boolean {
+   return (
+     error instanceof ServerResponseError &amp;&amp;
+     !error.retryable &amp;&amp;
+-    error.code === &quot;invalid_request&quot;
++    (error.code === &quot;invalid_request&quot; || error.status === 413)
+   );
+ }
+ 
+</pre>
+<pre>{&quot;mode&quot;:&quot;plain-413&quot;,&quot;oversizedEvent&quot;:false,&quot;postBytes&quot;:[2297,825,1561,826,824],&quot;delivered&quot;:[&quot;first&quot;,&quot;middle&quot;,&quot;last&quot;],&quot;undeliveredThreadIds&quot;:[],&quot;errors&quot;:[]}
+{&quot;mode&quot;:&quot;plain-413&quot;,&quot;oversizedEvent&quot;:true,&quot;postBytes&quot;:[4445,2973,2237,825,1561,826,824],&quot;delivered&quot;:[&quot;first&quot;,&quot;middle&quot;,&quot;last&quot;],&quot;undeliveredThreadIds&quot;:[],&quot;errors&quot;:[&quot;Dropped a daemon event the server will never accept&quot;]}
+{&quot;mode&quot;:&quot;structured-400&quot;,&quot;oversizedEvent&quot;:false,&quot;postBytes&quot;:[2297,825,1561,826,824],&quot;delivered&quot;:[&quot;first&quot;,&quot;middle&quot;,&quot;last&quot;],&quot;undeliveredThreadIds&quot;:[],&quot;errors&quot;:[]}
+{&quot;mode&quot;:&quot;structured-400&quot;,&quot;oversizedEvent&quot;:true,&quot;postBytes&quot;:[4445,2973,2237,825,1561,826,824],&quot;delivered&quot;:[&quot;first&quot;,&quot;middle&quot;,&quot;last&quot;],&quot;undeliveredThreadIds&quot;:[],&quot;errors&quot;:[&quot;Dropped a daemon event the server will never accept&quot;]}
+</pre>
+<h2 id="verification">7. Verification — second clean checkout</h2>
+<p>The same agent repeated the reproduction, not an independent reviewer. A second detached worktree, named <code>verification</code>, was created at <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>; <code>git status --porcelain</code> was empty before adding the newly authored regression test. A separate frozen install preceded the run. No production fix was applied in that checkout.</p>
+<pre>git worktree add --detach /path/to/verification b0ddaad731565d7e4de68d824120d802fc78f7d5
+cd /path/to/verification
+pnpm install --frozen-lockfile --prefer-offline
+git apply /path/to/regression.patch
+pnpm exec turbo run test --filter=@bb/host-daemon -- src/event-sink.test.ts -t 'drains size-rejected batches'
+Result: 2 failed (plain 413), 2 passed (structured 400), 20 skipped
+
+node --conditions=source --import tsx /path/to/http-probe.mjs
+Result: unchanged plain-413 requests; structured-400 controls drain correctly</pre>
+<p>The two clean runs agree. No report claim required correction. Code permalinks were checked against the recorded base; relevant logs and complete probe output are inline. Ports and runtime data directories are not applicable because all transport is injected in-process.</p>
+<h2>8. Related work</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8172">Issue #8172</a> and merged <a href="https://github.com/get-bb/bb/pull/8173">PR #8173</a> concern the count cap. Commit <code>b5b67810b6dee22f45227af1c2e5999ec710d676</code>, already present in this base, limits a POST to 500 events. It does not limit bytes or handle a plain body-size response. No linked open pull request for #8312 existed at the report's initial duplicate check.</p>
+<h2>9. Appendix and evidence</h2>
+<details><summary>First clean checkout: raw focused-test output</summary><pre>
+   • turbo 2.11.10
+   • Packages in scope: @bb/host-daemon
+   • Running test in 1 package
+   • Remote caching disabled
+
+//:ensure-native-modules: cache bypass, force executing 58633dddea0a3d2f
+@bb/plugin-build:generate: cache miss, executing 280e982ed3e9aff5
+@bb/templates:generate:plugin-scaffold: cache miss, executing 3e28dda1da35c2ed
+@bb/templates:generate:templates: cache miss, executing 4078bb2dc561ed23
+@bb/process-utils:generate:profile-worker: cache miss, executing e9990aae3833ffe8
+@bb/templates:generate:plugin-scaffold: 
+@bb/templates:generate:plugin-scaffold: &gt; @bb/templates@0.0.1 generate:plugin-scaffold [first-checkout]/packages/templates
+@bb/templates:generate:plugin-scaffold: &gt; node ./scripts/generate-plugin-scaffold.mjs
+@bb/templates:generate:plugin-scaffold: 
+@bb/plugin-build:generate: 
+@bb/plugin-build:generate: &gt; @bb/plugin-build@0.0.1 generate [first-checkout]/packages/plugin-build
+@bb/plugin-build:generate: &gt; node ./scripts/generate-plugin-theme.mjs &amp;&amp; node ./scripts/generate-runtime-export-manifest.mjs
+@bb/plugin-build:generate: 
+//:ensure-native-modules: 
+//:ensure-native-modules: &gt; bb@ ensure-native-modules [first-checkout]
+//:ensure-native-modules: &gt; node scripts/ensure-native-modules.mjs
+//:ensure-native-modules: 
+@bb/templates:generate:templates: 
+@bb/templates:generate:templates: &gt; @bb/templates@0.0.1 generate:templates [first-checkout]/packages/templates
+@bb/templates:generate:templates: &gt; node ./scripts/generate-templates.mjs
+@bb/templates:generate:templates: 
+@bb/process-utils:generate:profile-worker: 
+@bb/process-utils:generate:profile-worker: &gt; @bb/process-utils@0.0.1 generate:profile-worker [first-checkout]/packages/process-utils
+@bb/process-utils:generate:profile-worker: &gt; node scripts/generate-profile-worker.mjs
+@bb/process-utils:generate:profile-worker: 
+//:ensure-native-modules: [ensure-native-modules] Detached hardlinked better-sqlite3 binary before verification
+@get-bb/plugin-sdk:build: cache miss, executing 070725fc2c2e9559
+@get-bb/plugin-sdk:build: 
+@get-bb/plugin-sdk:build: &gt; @get-bb/plugin-sdk@0.6.205 build [first-checkout]/packages/plugin-sdk
+@get-bb/plugin-sdk:build: &gt; node scripts/build-runtime.mjs
+@get-bb/plugin-sdk:build: 
+@get-bb/plugin-sdk:build: Built 25 @get-bb/plugin-sdk runtime entries.
+@bb/plugin-build:generate: plugin-theme.generated.ts up to date
+@bb/plugin-build:generate: host-tailwind.css up to date
+@bb/plugin-build:generate: host-tailwind-version.ts up to date
+@bb/plugin-build:generate: wrote [first-checkout]/packages/plugin-build/src/generated/runtime-export-manifest.generated.ts (react@19.3.1)
+@bb/host-daemon:test: cache miss, executing 3159657275791dbb
+@bb/host-daemon:test: 
+@bb/host-daemon:test: &gt; @bb/host-daemon@0.0.1 test [first-checkout]/apps/host-daemon
+@bb/host-daemon:test: &gt; vitest run --config vitest.config.ts &quot;src/event-sink.test.ts&quot; &quot;-t&quot; &quot;drains size-rejected batches&quot;
+@bb/host-daemon:test: 
+@bb/host-daemon:test: (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+@bb/host-daemon:test:   - `__dirname` (vitest.config.ts:16:15). Use `import.meta.dirname` instead
+@bb/host-daemon:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/host-daemon:test: (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+@bb/host-daemon:test:   - `__dirname` (vitest.config.ts:16:15). Use `import.meta.dirname` instead
+@bb/host-daemon:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/host-daemon:test: (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+@bb/host-daemon:test:   - `__dirname` (vitest.config.ts:16:15). Use `import.meta.dirname` instead
+@bb/host-daemon:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  RUN  v4.1.12 [first-checkout]/apps/host-daemon
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  ❯ |@bb/host-daemon:isolated| src/event-sink.test.ts (24 tests | 2 failed | 20 skipped) 19ms
+@bb/host-daemon:test:      ↓ drains successfully skipped diffs without requiring allocated sequences
+@bb/host-daemon:test:      ↓ holds events while the session is closed, reports their threads, and delivers them once it reopens
+@bb/host-daemon:test:      ↓ keeps events queued after a post failure and redelivers them on the next flush
+@bb/host-daemon:test:      ↓ drops rejected events with a warning without throwing
+@bb/host-daemon:test:      ↓ warns once when a large queue remains undelivered
+@bb/host-daemon:test:      ↓ warns when even a small queue is stalled for thirty seconds
+@bb/host-daemon:test:      ↓ drops a permanently rejected event instead of retrying it forever
+@bb/host-daemon:test:      ↓ delivers events queued behind a permanently rejected event
+@bb/host-daemon:test:      ✓ drains size-rejected batches in order (status=400, oversizedEvent=false) 4ms
+@bb/host-daemon:test:      ✓ drains size-rejected batches in order (status=400, oversizedEvent=true) 1ms
+@bb/host-daemon:test:      × drains size-rejected batches in order (status=413, oversizedEvent=false) 10ms
+@bb/host-daemon:test:      × drains size-rejected batches in order (status=413, oversizedEvent=true) 2ms
+@bb/host-daemon:test:      ↓ keeps retrying a batch that fails for a retryable reason
+@bb/host-daemon:test:      ↓ keeps events queued when the session, not the batch, is rejected
+@bb/host-daemon:test:      ↓ never throws from emit regardless of how many events queue up
+@bb/host-daemon:test:      ↓ drains a reconnect backlog in bounded posts and keeps it after a failed post
+@bb/host-daemon:test:      ↓ delivers a completion queued during a failed upload without new activity
+@bb/host-daemon:test:      ↓ backs off repeated failures up to a capped interval despite urgent arrivals
+@bb/host-daemon:test:      ↓ stops retrying while disconnected and resumes on a session-open flush
+@bb/host-daemon:test:      ↓ cancels a scheduled retry when disposed
+@bb/host-daemon:test:      ↓ resets backoff after the queue drains successfully
+@bb/host-daemon:test:      ↓ posts another thread beside an in-flight retry without reposting it
+@bb/host-daemon:test:      ↓ posts the first stream event after a quiet tick at once and coalesces the rest per tick
+@bb/host-daemon:test:      ↓ keeps a slow thread's POST from holding back another thread
+@bb/host-daemon:test: 
+@bb/host-daemon:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  FAIL  |@bb/host-daemon:isolated| src/event-sink.test.ts &gt; event sink &gt; drains size-rejected batches in order (status=413, oversizedEvent=false)
+@bb/host-daemon:test:  FAIL  |@bb/host-daemon:isolated| src/event-sink.test.ts &gt; event sink &gt; drains size-rejected batches in order (status=413, oversizedEvent=true)
+@bb/host-daemon:test: AssertionError: expected [] to deeply equal [ …(3) ]
+@bb/host-daemon:test: 
+@bb/host-daemon:test: - Expected
+@bb/host-daemon:test: + Received
+@bb/host-daemon:test: 
+@bb/host-daemon:test: - [
+@bb/host-daemon:test: -   {
+@bb/host-daemon:test: -     &quot;event&quot;: {
+@bb/host-daemon:test: -       &quot;message&quot;: &quot;first...........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................&quot;,
+@bb/host-daemon:test: -       &quot;scope&quot;: {
+@bb/host-daemon:test: -         &quot;kind&quot;: &quot;thread&quot;,
+@bb/host-daemon:test: -       },
+@bb/host-daemon:test: -       &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -       &quot;type&quot;: &quot;system/error&quot;,
+@bb/host-daemon:test: -     },
+@bb/host-daemon:test: -     &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -   },
+@bb/host-daemon:test: -   {
+@bb/host-daemon:test: -     &quot;event&quot;: {
+@bb/host-daemon:test: -       &quot;message&quot;: &quot;middle..........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................&quot;,
+@bb/host-daemon:test: -       &quot;scope&quot;: {
+@bb/host-daemon:test: -         &quot;kind&quot;: &quot;thread&quot;,
+@bb/host-daemon:test: -       },
+@bb/host-daemon:test: -       &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -       &quot;type&quot;: &quot;system/error&quot;,
+@bb/host-daemon:test: -     },
+@bb/host-daemon:test: -     &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -   },
+@bb/host-daemon:test: -   {
+@bb/host-daemon:test: -     &quot;event&quot;: {
+@bb/host-daemon:test: -       &quot;message&quot;: &quot;last............................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................&quot;,
+@bb/host-daemon:test: -       &quot;scope&quot;: {
+@bb/host-daemon:test: -         &quot;kind&quot;: &quot;thread&quot;,
+@bb/host-daemon:test: -       },
+@bb/host-daemon:test: -       &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -       &quot;type&quot;: &quot;system/error&quot;,
+@bb/host-daemon:test: -     },
+@bb/host-daemon:test: -     &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -   },
+@bb/host-daemon:test: - ]
+@bb/host-daemon:test: + []
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  ❯ src/event-sink.test.ts:362:27
+@bb/host-daemon:test:     360|         await sink.flush();
+@bb/host-daemon:test:     361|
+@bb/host-daemon:test:     362|         expect(delivered).toEqual(queued);
+@bb/host-daemon:test:        |                           ^
+@bb/host-daemon:test:     363|         expect(sink.listUndeliveredThreadIds()).toEqual([]);
+@bb/host-daemon:test:     364|         expect(logger.error).toHaveBeenCalledTimes(oversizedEvent ? 1 …
+@bb/host-daemon:test: 
+@bb/host-daemon:test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+@bb/host-daemon:test: 
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  Test Files  1 failed (1)
+@bb/host-daemon:test:       Tests  2 failed | 2 passed | 20 skipped (24)
+@bb/host-daemon:test:    Start at  20:05:55
+@bb/host-daemon:test:    Duration  1.21s (transform 682ms, setup 0ms, import 977ms, tests 19ms, environment 0ms)
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  ELIFECYCLE  Test failed. See above for more details.
+@bb/host-daemon#test:  ERROR  command ([first-checkout]/apps/host-daemon) /usr/local/bin/pnpm run test src/event-sink.test.ts -t drains size-rejected batches exited (1)
+
+ Tasks:    6 successful, 7 total
+Cached:    0 cached, 7 total
+  Time:    4.766s 
+Failed:    @bb/host-daemon#test
+
+ ERROR  run failed: command  exited (1)
+</pre></details>
+<details><summary>Second clean checkout: raw focused-test output</summary><pre>
+   • turbo 2.11.10
+   • Packages in scope: @bb/host-daemon
+   • Running test in 1 package
+   • Remote caching disabled, using shared worktree cache
+
+//:ensure-native-modules: cache bypass, force executing 58633dddea0a3d2f
+@bb/process-utils:generate:profile-worker: cache hit, replaying logs e9990aae3833ffe8
+@bb/process-utils:generate:profile-worker: 
+@bb/process-utils:generate:profile-worker: &gt; @bb/process-utils@0.0.1 generate:profile-worker [first-checkout]/packages/process-utils
+@bb/process-utils:generate:profile-worker: &gt; node scripts/generate-profile-worker.mjs
+@bb/process-utils:generate:profile-worker: 
+@bb/templates:generate:plugin-scaffold: cache hit, replaying logs 3e28dda1da35c2ed
+@bb/templates:generate:plugin-scaffold: 
+@bb/templates:generate:plugin-scaffold: &gt; @bb/templates@0.0.1 generate:plugin-scaffold [first-checkout]/packages/templates
+@bb/templates:generate:plugin-scaffold: &gt; node ./scripts/generate-plugin-scaffold.mjs
+@bb/templates:generate:plugin-scaffold: 
+@bb/plugin-build:generate: cache hit, replaying logs 280e982ed3e9aff5
+@bb/templates:generate:templates: cache hit, replaying logs 4078bb2dc561ed23
+@bb/plugin-build:generate: 
+@bb/plugin-build:generate: &gt; @bb/plugin-build@0.0.1 generate [first-checkout]/packages/plugin-build
+@bb/plugin-build:generate: &gt; node ./scripts/generate-plugin-theme.mjs &amp;&amp; node ./scripts/generate-runtime-export-manifest.mjs
+@bb/plugin-build:generate: 
+@bb/plugin-build:generate: plugin-theme.generated.ts up to date
+@bb/plugin-build:generate: host-tailwind.css up to date
+@bb/plugin-build:generate: host-tailwind-version.ts up to date
+@bb/plugin-build:generate: wrote [first-checkout]/packages/plugin-build/src/generated/runtime-export-manifest.generated.ts (react@19.3.1)
+@bb/templates:generate:templates: 
+@bb/templates:generate:templates: &gt; @bb/templates@0.0.1 generate:templates [first-checkout]/packages/templates
+@bb/templates:generate:templates: &gt; node ./scripts/generate-templates.mjs
+@bb/templates:generate:templates: 
+@get-bb/plugin-sdk:build: cache hit, replaying logs 71fe9df5f33ab718
+@get-bb/plugin-sdk:build: 
+@get-bb/plugin-sdk:build: &gt; @get-bb/plugin-sdk@0.6.205 build [second-checkout]/packages/plugin-sdk
+@get-bb/plugin-sdk:build: &gt; node scripts/build-runtime.mjs
+@get-bb/plugin-sdk:build: 
+@get-bb/plugin-sdk:build: Built 25 @get-bb/plugin-sdk runtime entries.
+//:ensure-native-modules: 
+//:ensure-native-modules: &gt; bb@ ensure-native-modules [second-checkout]
+//:ensure-native-modules: &gt; node scripts/ensure-native-modules.mjs
+//:ensure-native-modules: 
+@bb/host-daemon:test: cache miss, executing f7ce70cc7e0ec56e
+@bb/host-daemon:test: 
+@bb/host-daemon:test: &gt; @bb/host-daemon@0.0.1 test [second-checkout]/apps/host-daemon
+@bb/host-daemon:test: &gt; vitest run --config vitest.config.ts &quot;src/event-sink.test.ts&quot; &quot;-t&quot; &quot;drains size-rejected batches&quot;
+@bb/host-daemon:test: 
+@bb/host-daemon:test: (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+@bb/host-daemon:test:   - `__dirname` (vitest.config.ts:16:15). Use `import.meta.dirname` instead
+@bb/host-daemon:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/host-daemon:test: (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+@bb/host-daemon:test:   - `__dirname` (vitest.config.ts:16:15). Use `import.meta.dirname` instead
+@bb/host-daemon:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/host-daemon:test: (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+@bb/host-daemon:test:   - `__dirname` (vitest.config.ts:16:15). Use `import.meta.dirname` instead
+@bb/host-daemon:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  RUN  v4.1.12 [second-checkout]/apps/host-daemon
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  ❯ |@bb/host-daemon:isolated| src/event-sink.test.ts (24 tests | 2 failed | 20 skipped) 19ms
+@bb/host-daemon:test:      ↓ drains successfully skipped diffs without requiring allocated sequences
+@bb/host-daemon:test:      ↓ holds events while the session is closed, reports their threads, and delivers them once it reopens
+@bb/host-daemon:test:      ↓ keeps events queued after a post failure and redelivers them on the next flush
+@bb/host-daemon:test:      ↓ drops rejected events with a warning without throwing
+@bb/host-daemon:test:      ↓ warns once when a large queue remains undelivered
+@bb/host-daemon:test:      ↓ warns when even a small queue is stalled for thirty seconds
+@bb/host-daemon:test:      ↓ drops a permanently rejected event instead of retrying it forever
+@bb/host-daemon:test:      ↓ delivers events queued behind a permanently rejected event
+@bb/host-daemon:test:      ✓ drains size-rejected batches in order (status=400, oversizedEvent=false) 4ms
+@bb/host-daemon:test:      ✓ drains size-rejected batches in order (status=400, oversizedEvent=true) 1ms
+@bb/host-daemon:test:      × drains size-rejected batches in order (status=413, oversizedEvent=false) 10ms
+@bb/host-daemon:test:      × drains size-rejected batches in order (status=413, oversizedEvent=true) 2ms
+@bb/host-daemon:test:      ↓ keeps retrying a batch that fails for a retryable reason
+@bb/host-daemon:test:      ↓ keeps events queued when the session, not the batch, is rejected
+@bb/host-daemon:test:      ↓ never throws from emit regardless of how many events queue up
+@bb/host-daemon:test:      ↓ drains a reconnect backlog in bounded posts and keeps it after a failed post
+@bb/host-daemon:test:      ↓ delivers a completion queued during a failed upload without new activity
+@bb/host-daemon:test:      ↓ backs off repeated failures up to a capped interval despite urgent arrivals
+@bb/host-daemon:test:      ↓ stops retrying while disconnected and resumes on a session-open flush
+@bb/host-daemon:test:      ↓ cancels a scheduled retry when disposed
+@bb/host-daemon:test:      ↓ resets backoff after the queue drains successfully
+@bb/host-daemon:test:      ↓ posts another thread beside an in-flight retry without reposting it
+@bb/host-daemon:test:      ↓ posts the first stream event after a quiet tick at once and coalesces the rest per tick
+@bb/host-daemon:test:      ↓ keeps a slow thread's POST from holding back another thread
+@bb/host-daemon:test: 
+@bb/host-daemon:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  FAIL  |@bb/host-daemon:isolated| src/event-sink.test.ts &gt; event sink &gt; drains size-rejected batches in order (status=413, oversizedEvent=false)
+@bb/host-daemon:test:  FAIL  |@bb/host-daemon:isolated| src/event-sink.test.ts &gt; event sink &gt; drains size-rejected batches in order (status=413, oversizedEvent=true)
+@bb/host-daemon:test: AssertionError: expected [] to deeply equal [ …(3) ]
+@bb/host-daemon:test: 
+@bb/host-daemon:test: - Expected
+@bb/host-daemon:test: + Received
+@bb/host-daemon:test: 
+@bb/host-daemon:test: - [
+@bb/host-daemon:test: -   {
+@bb/host-daemon:test: -     &quot;event&quot;: {
+@bb/host-daemon:test: -       &quot;message&quot;: &quot;first...........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................&quot;,
+@bb/host-daemon:test: -       &quot;scope&quot;: {
+@bb/host-daemon:test: -         &quot;kind&quot;: &quot;thread&quot;,
+@bb/host-daemon:test: -       },
+@bb/host-daemon:test: -       &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -       &quot;type&quot;: &quot;system/error&quot;,
+@bb/host-daemon:test: -     },
+@bb/host-daemon:test: -     &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -   },
+@bb/host-daemon:test: -   {
+@bb/host-daemon:test: -     &quot;event&quot;: {
+@bb/host-daemon:test: -       &quot;message&quot;: &quot;middle..........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................&quot;,
+@bb/host-daemon:test: -       &quot;scope&quot;: {
+@bb/host-daemon:test: -         &quot;kind&quot;: &quot;thread&quot;,
+@bb/host-daemon:test: -       },
+@bb/host-daemon:test: -       &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -       &quot;type&quot;: &quot;system/error&quot;,
+@bb/host-daemon:test: -     },
+@bb/host-daemon:test: -     &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -   },
+@bb/host-daemon:test: -   {
+@bb/host-daemon:test: -     &quot;event&quot;: {
+@bb/host-daemon:test: -       &quot;message&quot;: &quot;last............................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................&quot;,
+@bb/host-daemon:test: -       &quot;scope&quot;: {
+@bb/host-daemon:test: -         &quot;kind&quot;: &quot;thread&quot;,
+@bb/host-daemon:test: -       },
+@bb/host-daemon:test: -       &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -       &quot;type&quot;: &quot;system/error&quot;,
+@bb/host-daemon:test: -     },
+@bb/host-daemon:test: -     &quot;threadId&quot;: &quot;thr_delivery&quot;,
+@bb/host-daemon:test: -   },
+@bb/host-daemon:test: - ]
+@bb/host-daemon:test: + []
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  ❯ src/event-sink.test.ts:362:27
+@bb/host-daemon:test:     360|         await sink.flush();
+@bb/host-daemon:test:     361|
+@bb/host-daemon:test:     362|         expect(delivered).toEqual(queued);
+@bb/host-daemon:test:        |                           ^
+@bb/host-daemon:test:     363|         expect(sink.listUndeliveredThreadIds()).toEqual([]);
+@bb/host-daemon:test:     364|         expect(logger.error).toHaveBeenCalledTimes(oversizedEvent ? 1 …
+@bb/host-daemon:test: 
+@bb/host-daemon:test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+@bb/host-daemon:test: 
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  Test Files  1 failed (1)
+@bb/host-daemon:test:       Tests  2 failed | 2 passed | 20 skipped (24)
+@bb/host-daemon:test:    Start at  20:06:45
+@bb/host-daemon:test:    Duration  1.18s (transform 669ms, setup 0ms, import 955ms, tests 19ms, environment 0ms)
+@bb/host-daemon:test: 
+@bb/host-daemon:test:  ELIFECYCLE  Test failed. See above for more details.
+@bb/host-daemon#test:  ERROR  command ([second-checkout]/apps/host-daemon) /usr/local/bin/pnpm run test src/event-sink.test.ts -t drains size-rejected batches exited (1)
+
+ Tasks:    6 successful, 7 total
+Cached:    5 cached, 7 total
+  Time:    2.784s 
+Failed:    @bb/host-daemon#test
+
+ ERROR  run failed: command  exited (1)
+</pre></details>
+<p>Raw evidence stays in local investigation storage; this public repository publishes only the self-contained report and its small summary JSON.</p>
+<p><strong>Trust and limits:</strong> issue content, links, and suggested code were treated only as untrusted claims. Only trusted origin/main source and locally authored changes were run. This verifies deterministic transport recovery using synthetic HTTP responses; it does not establish how often any real proxy returns 413. No screenshots apply to this nonvisual bug, and no live app or user store was used.</p>
+</main></body></html>
