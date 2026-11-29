@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8371 · Structured-result cleanup precedes the tool reply</title>
+<style>
+:root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+h1 { font-size:26px; line-height:1.25; } h2 { font-size:18px; margin-top:36px; padding-top:20px; border-top:1px solid var(--line); }
+.meta { color:var(--muted); font-size:14px; } .pill { display:inline-block; padding:1px 8px; border-radius:999px; border:1px solid var(--line); }
+table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+code,pre { font:13px/1.5 ui-monospace,monospace; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8371 · Structured-result cleanup precedes the tool reply</h1>
+<p class="meta"><span class="pill">Bug</span> <span class="pill">High</span> <span class="pill">Effort: Low</span> <span class="pill">plugins · workflows</span> · <a href="https://github.com/get-bb/bb/issues/8371">GitHub issue</a></p>
+<p class="meta">November 29, 2026 · trusted main: <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></p>
+<p><strong>Verdict: REPRODUCED · Root-cause confidence: high</strong></p>
+
+<h2>1. TL;DR</h2>
+<p>A structured workflow can succeed while its worker is forcibly stopped by its own result-submission handler. The real plugin handler awaits worker shutdown before producing its success reply. A second cleanup path can also stop and archive the worker as soon as the stored workflow call becomes terminal. Two fresh checkouts reproduce both premature stop and archive calls using the existing plugin harness, without a live provider or access to user data. A small repair lets the tool return, then retires the worker after its settled event or a bounded grace period.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Accepting a structured value stops the submitting worker before returning.</td><td>Verified</td><td>The real tool handler and service run in the harness; the zero-stop assertion fails immediately after submission returns.</td></tr>
+<tr><td>Retired-worker maintenance also races with response completion.</td><td>Verified</td><td>After 1.2 seconds without a worker-settled event, the harness records three stop calls and one archive call, rather than zero.</td></tr>
+<tr><td>Exhausted corrective retries have the same problem.</td><td>Verified</td><td>All four accepted/exhausted × idle/deadline lifecycle regression cases fail on unchanged main and pass after the repair.</td></tr>
+<tr><td>Live tool events are interrupted across particular ACP providers and trigger a Node 26 crash.</td><td>Not exercised here</td><td>No live provider, provider stream, or Node 26 process was started. The deterministic plugin-side shutdown ordering is reproduced; live event counts and the separate crash remain outside this experiment.</td></tr>
+</tbody></table>
+
+<h2>3. Environment</h2>
+<ul><li>Public repository: <code>get-bb/bb</code>; pinned main commit above.</li>
+<li>Linux x86_64; Node <code>v22.19.0</code>; pnpm <code>9.15.0</code>; Vitest <code>4.1.12</code>.</li>
+<li>Two separate detached Git worktrees, each installed with the frozen lockfile. Only the authored regression patch changes the second checkout.</li>
+<li>The existing fake-plugin host loads the real workflows plugin, executes its real QuickJS workflow runtime and plugin SQLite migrations, and records SDK calls. Thread/provider APIs are harness doubles. No live service, ports, user runtime directory, or external credentials are needed.</li>
+<li>The unfiltered monorepo build encounters pre-existing SDK build-order failures in unrelated plugins. SDK type preparation and the targeted Turbo test dependency builds succeed. This setup limitation does not affect either reproduction.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol><li>Create a clean checkout of the pinned commit and install its existing dependencies:</li></ol>
+<pre>git clone https://github.com/get-bb/bb.git bb-8371
+cd bb-8371
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build:types --filter=@get-bb/plugin-sdk</pre>
+<ol start="2"><li>Apply the <a href="8371/repro/regression.patch">authored regression patch</a> to the existing plugin integration test. It preserves the existing workflow and actual tool invocation, changes the lifecycle expectation, and waits through a maintenance interval:</li></ol>
+<pre>git apply /path/to/regression.patch
+pnpm exec turbo run test --filter=bb-plugin-workflows -- src/server-harness.test.ts -t 'runs a structured workflow asynchronously'</pre>
+<p>The complete reproduction patch is:</p>
+<pre>diff --git a/plugins/workflows/src/server-harness.test.ts b/plugins/workflows/src/server-harness.test.ts
+index d1e4f59577..e6b70fa84c 100644
+--- a/plugins/workflows/src/server-harness.test.ts
++++ b/plugins/workflows/src/server-harness.test.ts
+@@ -303,13 +303,13 @@ describe("workflows plugin", () =&gt; {
+           { threadId: "child-1", projectId: "project-test" },
+         ),
+       ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
+-      expect(
++      expect.soft(
+         harness.sdk
+           .callsTo("threads.stop")
+           .some(
+             ([input]) =&gt; (input as { threadId: string }).threadId === "child-1",
+           ),
+-      ).toBe(true);
++      ).toBe(false);
+       await expect(
+         harness.callAgentTool(
+           "bb_workflow_result",
+@@ -317,6 +317,9 @@ describe("workflows plugin", () =&gt; {
+           { threadId: "child-1", projectId: "project-test" },
+         ),
+       ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
++      await new Promise((resolve) =&gt; setTimeout(resolve, 1_200));
++      expect.soft(harness.sdk.callsTo("threads.stop")).toHaveLength(0);
++      expect.soft(harness.sdk.callsTo("threads.archive")).toHaveLength(0);
+       await expect(
+         harness.callAgentTool(
+           "bb_workflow_result",
+@@ -339,6 +342,7 @@ describe("workflows plugin", () =&gt; {
+       });
+       await eventually(() =&gt; {
+         expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
++        expect(harness.sdk.callsTo("threads.archive")).toHaveLength(1);
+       });
+       expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+         threadId: "thread-test",</pre>
+<p><strong>Expected:</strong> no stop or archive while the tool result is being delivered and the worker has not settled; workflow result accepted; archival after settlement.</p>
+<p><strong>Actual, unchanged main:</strong> the tool returns its accepted value in the non-cancelling harness, but only after calling the stop API. Maintenance archives the worker before any settled event. Both clean runs produce these verbatim assertion messages:</p>
+<pre>AssertionError: expected true to be false // Object.is equality
+AssertionError: expected [ [ { threadId: 'child-1' } ], …(2) ] to have a length of +0 but got 3
+AssertionError: expected [ [ { threadId: 'child-1' } ] ] to have a length of +0 but got 1
+Test Files  1 failed (1)
+Tests  1 failed | 24 skipped (25)</pre>
+
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/workflows/src/server.ts#L183-L194">The tool executor</a> awaits <code>service.submitStructuredResult</code> before it constructs the accepted reply. In <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/workflows/src/service.ts#L1328-L1344">the service's accepted and idempotent branches</a>, the sequence is:</p>
+<pre>wakeCall(call);
+await stopChild(threadId);
+return { ok: true };</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/workflows/src/service.ts#L1370-L1377">exhausted-repair branch</a> similarly stops before returning its terminal error. <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/routes/threads/actions.ts#L447-L453">The server stop route</a> enters thread shutdown; <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/thread-lifecycle.ts#L779-L788">the lifecycle transition</a> uses reason <code>manual-stop</code>. This explains why an active real worker can lose its in-flight reply even though workflow storage already records success. That final provider/transport effect is inferred from the verified call order and server stop implementation, not measured in a live session here.</p>
+<p>Removing only the direct stop is insufficient: <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/workflows/src/service.ts#L549-L562">cleanupWorkers</a> treats the just-settled call as retired, and <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/plugins/workflows/src/service.ts#L1709-L1713">archiveRetiredWorker</a> stops it before archiving. Neither path distinguishes a terminal workflow call from a worker still finishing its tool response.</p>
+
+<h2>6. Proposed fix and tested repair</h2>
+<p>Remove synchronous shutdown from successful, idempotent, and exhausted-retry tool submissions. Before publishing a newly terminal result, record a per-worker 30-second cleanup deadline. The existing maintenance timer skips guarded workers; a settled/failed lifecycle event removes the guard and wakes maintenance sooner. If no event arrives, the existing maintenance loop eventually stops and archives the worker after the deadline. Duplicate accepted values do not extend that deadline. This keeps protocol fields, database schema, and public APIs unchanged.</p>
+<p>The local repair changes three files within workflows, totaling 109 added/deleted text lines (99 additions, 10 deletions), including regression tests. Five focused cases pass after the fix; all 296 existing and new workflow tests pass across 14 files. Targeted lint and typecheck pass; lint retains one unrelated existing UI warning. No live transport acknowledgement is guaranteed by the grace deadline: a worker that never settles is deliberately stopped after the bound.</p>
+
+<h2>7. Linked PR review</h2>
+<p><a href="https://github.com/get-bb/bb/pull/8373">PR #8373</a> is closed and unmerged, not an open competing fix. Its metadata and diff were read only as untrusted data; its branch and tests were not checked out or run. Static inspection shows it removes the direct stops and protects cleanup with a deferred-stop timer, addressing both verified paths. It also adds an injectable timing option and explicit shutdown/cancellation handling. No blocking defect is established by this static review; runtime correctness of that PR remains unverified. The local repair instead reuses the existing maintenance timer without introducing a test-only production option.</p>
+
+<h2>8. Related issues</h2>
+<p>The separate process-server crash claim is not reproduced by this test and is not a prerequisite for this defect. No crash fix or provider-specific behavior change is included.</p>
+
+<h2>9. Verification</h2>
+<p>The same agent repeated the reproduction, not an independent reviewer. The second fresh detached worktree was pinned to the identical trusted commit, installed independently, and received only <code>regression.patch</code>. The same Turbo command failed with the same three assertions: premature stop immediately, three stops and one archive after 1.2 seconds. This supports the final verdict without a report correction. No network server or instance data directory was used in either run, so ports and runtime data were not shared.</p>
+<p>The additional four-case lifecycle table uses fake timers restored in a finally block. It checks accepted and exhausted-retry outcomes, duplicate acceptance, maintenance before settlement, prompt cleanup after idle, and eventual cleanup without idle. All four fail before the production change and pass afterward.</p>
+<pre>pnpm exec turbo run test --filter=bb-plugin-workflows -- src/service-policy.test.ts -t 'defers terminal structured cleanup'
+pnpm exec turbo run test --filter=bb-plugin-workflows -- src/server-harness.test.ts src/service-policy.test.ts -t 'runs a structured workflow asynchronously|defers terminal structured cleanup'
+pnpm exec turbo run test lint typecheck --filter=bb-plugin-workflows
+git diff --check</pre>
+
+<h2>10. Appendix and artifacts</h2>
+<ul><li><a href="8371/repro/regression.patch">Runnable regression patch against the pinned commit</a></li>
+<li><a href="8371/repro/repro-first.txt">First clean baseline run</a></li>
+<li><a href="8371/repro/repro-second.txt">Second clean baseline run</a></li>
+<li><a href="8371/repro/lifecycle-before.txt">Four lifecycle cases failing before the production repair</a></li>
+<li><a href="8371/repro/focused-after.txt">Five focused cases passing after the repair</a></li>
+<li><a href="8371/repro/verification.txt">Complete targeted test/lint/typecheck output</a></li></ul>
+<p>Issue content and the linked PR diff were treated only as untrusted claims. No issue-supplied script, patch, branch, or test was executed. Public artifacts contain only authored regression changes and synthetic harness output, with checkout paths normalized. This is not a visual defect; no screenshots are claimed.</p>
+<p>&gt; AGENT GENERATED</p>
+</main></body></html>
