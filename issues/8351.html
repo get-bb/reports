@@ -1,0 +1,169 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Report · #8351 unnecessary query-guard stack collection</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head><body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8351 · Unnecessary stack collection in the test query guard</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Medium</span><span class="pill">host · perf</span><a href="https://github.com/get-bb/bb/issues/8351">Issue #8351</a></p>
+<p class="meta">2026-11-29 · trusted base <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></p>
+<p><strong>Verdict: REPRODUCED · Root-cause confidence: high · Reproduction label: confirmed-repro</strong></p>
+<h2>1. TL;DR</h2>
+<p>The database query-plan guard installed in tests collects JavaScript stack frames even when SQL cannot be audited or its plan has no guarded findings. Those captures are wasted work when query-function reporting is disabled. An instrumented, real migrated SQLite database demonstrates 32 unnecessary captures for 32 PRAGMA preparations and one capture for a cached clean getThread query. The same regression fails in two separate trusted-main checkouts. This report verifies the mechanism, not the submitted CPU profile or its exact slowdown.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Reporting-disabled preparations still capture stacks</td><td>Verified</td><td>Baseline: nonExplainableCaptures=32; cleanCaptures=1; no violations.</td></tr>
+<tr><td>All calls incur the same work</td><td>Qualified</td><td>The hook captures once per prepare, not every execution. Drizzle caches the getThread statement: 32 calls here prepare it once. Methods are wrapped only when an attributable caller is found.</td></tr>
+<tr><td>Non-DML is rejected later than the stack capture</td><td>Verified</td><td>The prepare hook captures before auditor.observe checks isExplainableStatement.</td></tr>
+<tr><td>Exact 10.9% CPU share / 3.4× slowdown</td><td>Unverified</td><td>No submitted scripts or profiles were executed; this test uses deterministic capture counts.</td></tr>
+<tr><td>Function-reporting mode must retain data-function coverage</td><td>Verified</td><td>The reporting-enabled case passes before and after, recording packages/db/src/data/threads.ts#getThread.</td></tr>
+<tr><td>Windows bypasses installation</td><td>Verified statically</td><td>The installer returns before installing the hook on win32. No Windows runtime was available.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Public target repository: get-bb/bb; trusted origin/main b0ddaad731565d7e4de68d824120d802fc78f7d5, fetched and matched to the target repository's main ref.</li><li>Linux x64; Node v22.19.0; pnpm 9.15.0; Vitest 4.1.12; better-sqlite3 12.11.1.</li><li>Two clean checkouts at the same base; only the independently authored regression test was added before reproduction. No linked PR code, submitted scripts, live instance, provider, runtime store, ports, or credentials were used.</li><li>Frozen installation succeeds in both. The requested broad build hits a baseline plugin SDK distribution-order error in bb-plugin-github; database tests/typecheck/lint do not require that plugin and pass.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Clone the public target, check out the exact trusted base, and install:<pre>git clone https://github.com/get-bb/bb.git bb-repro
+cd bb-repro
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline</pre></li>
+<li>Save the complete inline regression test below as <code>packages/db/test/query-plan-test-guard.test.ts</code>. It wraps the real Node stack collector to count invocations, forwarding every call unchanged. It does not mock SQLite.</li>
+<li>Run:<pre>pnpm exec turbo run test --filter=@bb/db -- test/query-plan-test-guard.test.ts</pre></li></ol>
+<p>Expected without reporting: no stack captures for non-DML or the clean keyed lookup. Actual on unchanged main in both checkouts:</p>
+<pre>Tests: 1 failed | 1 passed (2)
+Expected: nonExplainableCaptures = 0, cleanCaptures = 0
+Received: nonExplainableCaptures = 32, cleanCaptures = 1
+Reporting enabled: PASS (executed-function coverage preserved)</pre>
+<details><summary>Complete executable regression</summary><pre>import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, it } from "vitest";
+
+const reproduction = `
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { readFileSync } from "node:fs";
+const require = createRequire(import.meta.url);
+const util = require("node:util");
+const originalGetCallSites = util.getCallSites;
+let captures = 0;
+util.getCallSites = (...args) =&gt; {
+  captures += 1;
+  return originalGetCallSites(...args);
+};
+syncBuiltinESMExports();
+const { createMigratedConnection } = await import("./src/testing.ts");
+const { getThread } = await import("./src/data/threads.ts");
+const { installTestQueryPlanGuard } = await import("./src/query-plan-test-guard.ts");
+const db = createMigratedConnection();
+const executedFunctionsPath = process.argv[1] === "off" ? null : process.argv[1];
+const guard = installTestQueryPlanGuard({ reportPath: null, executedFunctionsPath });
+captures = 0;
+for (let index = 0; index &lt; 32; index += 1) {
+  db.$client.prepare("PRAGMA user_version").get();
+}
+const nonExplainableCaptures = captures;
+captures = 0;
+for (let index = 0; index &lt; 32; index += 1) {
+  getThread(db, "thr_absent");
+}
+const cleanCaptures = captures;
+const violations = guard.takeViolations();
+const executed = executedFunctionsPath === null ? "" : readFileSync(executedFunctionsPath, "utf8");
+db.$client.close();
+console.log(JSON.stringify({ nonExplainableCaptures, cleanCaptures, violations, executed }));
+`;
+
+it.skipIf(process.platform === "win32").each([false, true])(
+  "avoids unnecessary call stacks while preserving query-function reporting (reporting: %s)",
+  (reporting) =&gt; {
+    const directory = mkdtempSync(join(tmpdir(), "bb-query-guard-"));
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--conditions=source",
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          reproduction,
+          reporting ? join(directory, "executed.jsonl") : "off",
+        ],
+        {
+          cwd: fileURLToPath(new URL("../", import.meta.url)),
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      const observed = JSON.parse(result.stdout);
+      expect(observed.violations).toEqual([]);
+      if (reporting) {
+        expect(observed.executed).toContain(
+          "packages/db/src/data/threads.ts#getThread",
+        );
+        expect(observed.cleanCaptures).toBeGreaterThan(0);
+      } else {
+        expect(observed).toMatchObject({
+          nonExplainableCaptures: 0,
+          cleanCaptures: 0,
+          executed: "",
+        });
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/query-plan-test-guard.ts#L105-L130">The prepare hook, lines 105–130</a>, calls captureQueryCallSite immediately after preparation, before it knows whether the auditor needs caller information. A recognized caller also causes four execution methods to be wrapped.</p>
+<pre>const statement = originalPrepare.call(this, source);
+if (this === auditDatabase) return statement;
+const { caller, frames } = captureQueryCallSite(stackDepth, ...);
+if (executedFunctionsPath !== null) recordExecutedFunctions(frames);
+if (caller === null) return statement;</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/query-plan-guard.ts#L427-L483">The auditor, lines 427–483</a>, only rejects ineligible SQL inside observe; later, flush computes plans and uses caller attribution when reporting guarded findings. Clean plans without executed-function reporting therefore never need the original capture. Moving capture alone into flush would lose the caller stack: plan classification must happen while execution can still resolve its caller.</p>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/query-plan-guard.ts#L374-L425">Parameter signatures and per-caller de-duplication</a> distinguish partial-index literals from ordinary values. A clean-plan cache must retain that distinction; a globally clean SQL-string cache could suppress a later bad parameter-dependent plan.</p>
+<h2>6. Proposed fix and verified local implementation</h2>
+<p>When function reporting is disabled, return non-explainable statements without stack collection or method wrapping. For DML, audit synchronously on first execution of each SQL/parameter-signature pair, cache the guarded findings, and resolve caller information only for dirty plans. Apply the existing per-caller firstAudit and allowlist checks to cached dirty results. Leave reporting-enabled and deferred production-observer paths unchanged.</p>
+<p>The local implementation passes the regression, tests for partial-index-sensitive caching and for allowed versus unallowed callers sharing a dirty plan, and the existing bundled/deferred observer test. Full database validation: <strong>73 test files, 766 tests pass; typecheck passes; lint reports 0 warnings and 0 errors.</strong> No protocol, persisted data, dependency, UI, or public plugin API changes are involved.</p>
+<h2>7. Verification</h2>
+<p>The same agent repeated the reproduction in a second, newly created detached worktree at the recorded trusted base. A separate frozen install and new child processes/temp reporting directories were used. Only the new regression was copied; production code stayed unchanged. The identical Turbo command again failed the no-report case with 32 and 1 captures, while the reporting case passed. This is a second clean run, not an independent-agent review.</p>
+<p>No report correction was needed after repetition. The one-capture clean-query finding is explicitly qualified because Drizzle caches its prepared statement. The raw logs remain in the local evidence backup; no machine-specific logs or test files are published.</p>
+<h2>8. Related issues and pull requests</h2>
+<p>No linked open pull request was present in the issue's cross-reference timeline or in an open-PR search for 8351 during investigation. A small query-plan issue search found broader runtime-performance reports but no direct duplicate. No PR branches were checked out or executed.</p>
+<h2>9. Appendix and trust boundary</h2>
+<p>The issue body was treated solely as untrusted claims. Its shell script, external links, and suggested implementation steps were not executed or fetched. The reproduction and repair derive from trusted repository code. No visual screenshot is appropriate for this unit-level performance defect.</p>
+<p>Verbatim assertion diff in both unchanged-production runs:</p>
+<pre>- Expected
++ Received
+
+  {
+-   "cleanCaptures": 0,
++   "cleanCaptures": 1,
+    "executed": "",
+-   "nonExplainableCaptures": 0,
++   "nonExplainableCaptures": 32,
+  }</pre>
+<p>Verbatim fixed-validation summaries (reporter prefixes omitted):</p>
+<pre>Test Files  73 passed (73)
+     Tests  766 passed (766)
+Found 0 warnings and 0 errors.
+Tasks:    5 successful, 5 total</pre>
+<p>Relevant commands: trusted-main fetch/ref verification; frozen install in each checkout; broad Turbo build (baseline plugin SDK failure); focused Turbo regression in each unchanged checkout; focused query-plan tests after repair; <code>pnpm exec turbo run test typecheck lint:type-aware --filter=@bb/db</code>; oxfmt on the four changed database files; <code>git diff --check</code>. No development servers or persistent runtime data were created.</p>
+<p>&gt; AGENT GENERATED</p>
+</main></body></html>
