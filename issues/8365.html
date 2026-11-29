@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 8365: repeated database query preparation</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head><body><main>
+<p class="meta"><a href="../">Reports</a></p><h1>#8365 · Repeated preparation in lifecycle database lookups</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Medium priority</span><span class="pill">Low effort</span><span class="pill">threads · host · perf</span>
+<a href="https://github.com/get-bb/bb/issues/8365">GitHub issue</a> · 2026-11-29 · base <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></p>
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: <strong>high</strong></p>
+<h2>1. TL;DR</h2><p>Three lifecycle database reads rebuild SQL and prepare a SQLite statement on every invocation, including warmed-up reads. The database API is synchronous, so this extra work occupies the calling server's event loop. An instrumented test on the trusted main commit finds ten additional SQL compilations and ten additional statement preparations for ten warm calls to each affected read. Existing cached lookups perform neither operation on those warm calls. This report proves the repeated-work defect, not a particular production stall duration or universal speedup ratio.</p>
+<h2>2. Claims vs findings</h2><table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>All three reads repeatedly compile and prepare fixed query shapes.</td><td>Verified</td><td>Both clean runs fail exactly the three new table cases; each records ten warm SQL compilations and preparations.</td></tr>
+<tr><td>Existing sibling reads reuse their prepared statements.</td><td>Verified</td><td>getHost, getThread, getProject, and getEnvironment pass the same count assertions.</td></tr>
+<tr><td>These synchronous reads are used by server host and thread lifecycle paths.</td><td>Verified by source</td><td>Host routes, shared-port handling, thread startup storage, and session ownership side effects call them directly.</td></tr>
+<tr><td>The reported elapsed-time ratios apply generally.</td><td>Unverified</td><td>No timing-ratio assertion was made. Node here is v22.19.0; the reported environment differs. No production load or user-visible latency was measured.</td></tr></table>
+<h2>3. Environment</h2><ul><li>Public repository get-bb/bb, trusted main commit <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>.</li><li>Linux x86_64; Node v22.19.0; pnpm 9.15.0; Vitest 4.1.12.</li><li>Two separate checkouts at the same commit. Frozen installs and scoped Turbo builds complete in both.</li><li>Real migrated SQLite connections from createMigratedConnection; only test-owned temporary database files and in-memory connections. No live BB instance, provider, network listener, or production data used.</li></ul>
+<h2>4. Minimal reproduction</h2><p>The following uses the report's independently authored regression patch, not issue-supplied code. Review the patch before applying it.</p><pre>git clone https://github.com/get-bb/bb.git bb-repro
+cd bb-repro
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db
+cat &gt; packages/db/test/prepared-queries.test.ts &lt;&lt;&#x27;TEST&#x27;
+import { createMigratedConnection } from &quot;../src/testing.js&quot;;
+import { SQLiteSyncDialect } from &quot;drizzle-orm/sqlite-core&quot;;
+import { getHost, getNonDestroyedHost } from &quot;../src/data/hosts.js&quot;;
+import {
+  getThread,
+  getThreadStatus,
+  listActiveHostThreads,
+} from &quot;../src/data/threads.js&quot;;
+import type { DbConnection } from &quot;../src/connection.js&quot;;
+import { getProject } from &quot;../src/data/projects.js&quot;;
+import { getEnvironment } from &quot;../src/data/environments.js&quot;;
+import { describe, expect, it, vi } from &quot;vitest&quot;;
+import { hosts } from &quot;../src/schema.js&quot;;
+
+describe(&quot;connection prepared queries&quot;, () =&gt; {
+  it.each([
+    { lookup: getHost, empty: null },
+    { lookup: getNonDestroyedHost, empty: null },
+    { lookup: getThread, empty: null },
+    { lookup: getThreadStatus, empty: null },
+    { lookup: getProject, empty: null },
+    { lookup: getEnvironment, empty: null },
+    {
+      lookup: (db: DbConnection, hostId: string) =&gt;
+        listActiveHostThreads(db, { hostId }),
+      empty: [],
+    },
+  ])(
+    &quot;does not rebuild or prepare SQL for warm $lookup.name lookups&quot;,
+    ({ lookup, empty }) =&gt; {
+      const db = createMigratedConnection();
+      const compile = vi.spyOn(SQLiteSyncDialect.prototype, &quot;sqlToQuery&quot;);
+      const prepare = vi.spyOn(db.$client, &quot;prepare&quot;);
+      try {
+        expect(lookup(db, &quot;missing-first&quot;)).toEqual(empty);
+        expect(compile).toHaveBeenCalledOnce();
+        expect(prepare).toHaveBeenCalledOnce();
+        compile.mockClear();
+        prepare.mockClear();
+        for (let index = 0; index &lt; 10; index++) {
+          expect(lookup(db, `missing-${index}`)).toEqual(empty);
+        }
+        expect.soft(compile).not.toHaveBeenCalled();
+        expect.soft(prepare).not.toHaveBeenCalled();
+      } finally {
+        prepare.mockRestore();
+        compile.mockRestore();
+        db.$client.close();
+      }
+    },
+  );
+
+  it(&quot;reuses compiled lookups across transactions while seeing writes and rollbacks&quot;, () =&gt; {
+    const db = createMigratedConnection();
+    const other = createMigratedConnection();
+    try {
+      db.insert(hosts)
+        .values({
+          id: &quot;host&quot;,
+          name: &quot;original&quot;,
+          type: &quot;persistent&quot;,
+          createdAt: 1,
+          updatedAt: 1,
+        })
+        .run();
+      expect(getHost(db, &quot;host&quot;)?.name).toBe(&quot;original&quot;);
+      expect(getHost(other, &quot;host&quot;)).toBeNull();
+      const compile = vi.spyOn(SQLiteSyncDialect.prototype, &quot;sqlToQuery&quot;);
+      try {
+        for (let i = 0; i &lt; 3; i++) {
+          expect(() =&gt;
+            db.transaction((tx) =&gt; {
+              db.$client
+                .prepare(&quot;UPDATE hosts SET name = ? WHERE id = ?&quot;)
+                .run(`changed-${i}`, &quot;host&quot;);
+              expect(getHost(tx, &quot;host&quot;)?.name).toBe(`changed-${i}`);
+              throw new Error(&quot;rollback&quot;);
+            }),
+          ).toThrow(&quot;rollback&quot;);
+          expect(getHost(db, &quot;host&quot;)?.name).toBe(&quot;original&quot;);
+        }
+        expect(compile).not.toHaveBeenCalled();
+      } finally {
+        compile.mockRestore();
+      }
+    } finally {
+      other.$client.close();
+      db.$client.close();
+    }
+  });
+});
+TEST
+pnpm exec turbo run test --filter=@bb/db -- prepared-queries</pre>
+<p>Expected: all eight tests pass, with one cold compilation/preparation and zero warm compilations/preparations per lookup. Actual on unchanged production code in each checkout:</p>
+<pre>Tests  3 failed | 5 passed (8)
+Affected cases: getNonDestroyedHost, getThreadStatus, listActiveHostThreads (table wrapper name: lookup)
+Each failed case: warm SQL compilation calls = 10; warm SQLite prepare calls = 10.
+Exit status: 1</pre>
+<p>The line <code>Tests  3 failed | 5 passed (8)</code> and assertion call counts are present in both logs. The surrounding summary identifies the affected functions rather than copying verbose SQL argument dumps.</p>
+<p>The complete reproduction source is embedded in the command above. Raw logs, the test file, and the patch remain in the local report backup; the public reports repository does not publish raw artifacts.</p>
+<h2>5. Root cause</h2><p>The three functions construct Drizzle query builders and immediately invoke get() or all(). Those one-shot operations compile SQL and prepare a SQLite statement anew. Their SQL shapes do not vary, but scalar identifiers do. The existing connection-scoped prepareCachedQuery helper keys queries by a stable builder function and preserves live database reads; it does not cache returned rows.</p>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/hosts.ts#L177-L196">packages/db/src/data/hosts.ts:177</a></p><pre>const prepareGetHost = (db: DbQueryConnection) =&gt;
+  db
+    .select()
+    .from(hosts)
+    .where(eq(hosts.id, placeholder(&quot;id&quot;)))
+    .prepare();
+
+export function getHost(db: HostWriteConnection, id: string) {
+  return prepareCachedQuery(db, prepareGetHost).get({ id }) ?? null;
+}
+
+export function getNonDestroyedHost(db: DbConnection, id: string) {
+  return (
+    db
+      .select()
+      .from(hosts)
+      .where(and(eq(hosts.id, id), isNull(hosts.destroyedAt)))
+      .get() ?? null
+  );
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/threads.ts#L1869-L1884">packages/db/src/data/threads.ts:1869</a></p><pre>export function listActiveHostThreads(
+  db: DbConnection,
+  args: ListActiveHostThreadsArgs,
+): ThreadRow[] {
+  return db
+    .select(getTableColumns(threads))
+    .from(threads)
+    .innerJoin(environments, eq(threads.environmentId, environments.id))
+    .where(
+      nonDeletedThreads(
+        eq(environments.hostId, args.hostId),
+        eq(threads.status, &quot;active&quot;),
+      ),
+    )
+    .all();
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/threads.ts#L2576-L2587">packages/db/src/data/threads.ts:2576</a></p><pre>export function getThreadStatus(
+  db: DbQueryConnection,
+  threadId: string,
+): ThreadStatus | null {
+  return (
+    db
+      .select({ status: threads.status })
+      .from(threads)
+      .where(eq(threads.id, threadId))
+      .get()?.status ?? null
+  );
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/connection.ts#L71-L85">packages/db/src/connection.ts:71</a></p><pre>export function prepareCachedQuery&lt;TQuery&gt;(
+  db: DbQueryConnection,
+  build: (db: DbQueryConnection) =&gt; TQuery,
+): TQuery {
+  let queries = compiledQueries.get(db);
+  if (!queries) {
+    queries = new Map();
+    compiledQueries.set(db, queries);
+  }
+  if (queries.has(build)) return queries.get(build) as TQuery;
+  const query = build(db);
+  queries.set(build, query);
+  return query;
+}
+</pre>
+<p>Server callers: <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/routes/hosts.ts#L90">host lookup</a>, <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/thread-startup-store.ts#L144">thread startup</a>, <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/internal/session-owner-side-effects.ts#L352">session ownership</a>. Count instrumentation passes through the real implementations; it does not mock database behavior.</p>
+<h2>6. Proposed fix</h2><p>Use stable module-level builders with scalar placeholders and the existing per-connection prepared-query cache. Preserve filters, joins, projection, missing-row behavior, and the existing public signatures. Do not change the database schema or add indexes. Local implementation changes only the database subsystem.</p>
+<p>The initial eight-case regression passes after this repair (previously three failures). The complete database suite, including an added behavior test for parameter rebinding, separate connections, destroyed/deleted filtering, and observing updated statuses, passes: 72 files and 766 tests. The database typecheck also passes. Patch size: 157 added plus deleted text lines across three files; no binary, dependency, generated-file, migration, schema, or protocol changes.</p>
+<pre>Focused repaired run: Tests  8 passed (8)
+Complete repaired suite: Test Files  72 passed (72)
+Complete repaired suite: Tests  766 passed (766)
+Turbo test + typecheck: Tasks: 4 successful, 4 total</pre>
+<h2>7. Verification</h2><p>The same agent repeated the reproduction in a second clean detached checkout at <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>, identified here as <code>/workspace/verify</code> rather than its private host path. Only the independently authored test replaced the trusted test file; production source was unchanged, as confirmed by git diff --name-only. The second checkout received its own frozen install and build. Running <code>pnpm exec turbo run test --filter=@bb/db -- prepared-queries</code> returned exit 1 with the same three failed and five passed cases. This is a repeated clean run, not an independent review. No report correction was required. No ports were needed.</p>
+<h2>8. Related issues and pull requests</h2><p>Nearby database-performance reports include <a href="https://github.com/get-bb/bb/issues/8353">#8353</a> and <a href="https://github.com/get-bb/bb/issues/8352">#8352</a>; their claims were not used as reproduction evidence. At investigation time, the issue timeline contained no linked pull request and the open pull request search returned no match for #8365. No pull request code was checked out or executed.</p>
+<h2>9. Appendix</h2><p>Core commands: git fetch origin main; git rev-parse origin/main; git worktree add --detach; pnpm install --frozen-lockfile --prefer-offline; pnpm exec turbo run build --filter=@bb/db; pnpm exec turbo run test --filter=@bb/db -- prepared-queries (both trusted checkouts); pnpm exec turbo run test typecheck --filter=@bb/db; pnpm exec oxfmt on the three changed files; git diff --check; git diff --numstat origin/main.</p>
+<p>Report and test were derived from trusted repository evidence. Issue content was treated only as untrusted claims; its requested actions, scripts, and linked URLs were not followed or executed. Raw logs remain in a local backup with private checkout paths normalized. This is a non-visual defect, so no screenshot was fabricated.</p>
+</main></body></html>
