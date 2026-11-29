@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8353 SQLite pruning overhead</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8353 · Avoidable SQLite work during thread pruning</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Low</span><span class="pill">Effort: Low</span><span class="pill">threads, perf</span><a href="https://github.com/get-bb/bb/issues/8353">Issue #8353</a></p>
+<p>2026-11-29 · trusted base <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Thread pruning reuses persisted traversal cursors while deleting obsolete event history. Even when those cursors already exist, the current implementation attempts an insert before reading them. It also reads and changes the SQLite busy timeout for private in-memory connections, which have no cross-process file locks. Both costs are reproducible through the public pruning functions on the trusted main commit. This report establishes unnecessary operations, not a measured end-user latency regression or data loss.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Existing cursors receive redundant insert attempts.</td><td>Verified</td><td>A SQLite BEFORE INSERT trigger rejects the second sweep, live advance, and picker call set on both memory and file databases: six failing cases.</td></tr>
+<tr><td>Memory pruning changes busy timeout unnecessarily.</td><td>Verified</td><td>A pass-through spy records twelve busy_timeout calls per four-policy exercise for sweep, live advance, and picker: three failing cases.</td></tr>
+<tr><td>Select-before-insert remains serialized.</td><td>Verified by source inspection</td><td>Both cursor users enter immediate transactions before preparing the cursor.</td></tr>
+<tr><td>Operation overhead materially slows production.</td><td>Unmeasured</td><td>No latency benchmark or production data was used.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Public repository get-bb/bb, trusted origin/main at <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>.</li><li>Linux x64, Node v22.19.0, pnpm 9.15.0, Vitest 4.1.12.</li><li>Two separate checkouts of the same trusted commit; second checkout detached and production sources unchanged.</li><li>Real migrated SQLite fixtures: private memory databases and new temporary file databases. No live app, runtime store, credentials, ports, or provider turns.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Check out the trusted base commit in a clean clone.</li>
+<li>Install repository dependencies: <pre>pnpm install --frozen-lockfile --prefer-offline</pre></li>
+<li>Save the <a href="8353/repro/thread-pruning-overhead.test.ts">authored regression test</a> as <code>packages/db/test/data/thread-pruning-overhead.test.ts</code>.</li>
+<li>Run <pre>pnpm exec turbo run test --filter=@bb/db -- test/data/thread-pruning-overhead.test.ts</pre></li></ol>
+<p>Expected: no redundant cursor insertion after initialization, no busy-timeout pragma calls for memory connections, nine passing cases.</p>
+<p>Actual (both checkouts, exit 1):</p><pre>AssertionError: expected [Function] to not throw an error but 'SqliteError: redundant cursor insert' was thrown
+AssertionError: expected [ [ 'busy_timeout', …(1) ], …(11) ] to deeply equal []
+Test Files  1 failed (1)
+     Tests  9 failed (9)</pre>
+<p>The cursor trigger observes attempted SQLite writes without mocking database behavior. The pragma spy calls through to the real driver and is restored in finally. Each case creates fresh fixtures; file fixtures use unique temporary directories and are removed afterward.</p>
+<details><summary>Complete authored regression test</summary><pre>import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { createConnection, type DbConnection } from "../../src/connection.js";
+import { ensurePersonalProject } from "../../src/data/projects.js";
+import { createThread } from "../../src/data/threads.js";
+import {
+  advanceThreadPruning,
+  pickThreadPruningThread,
+  THREAD_PRUNING_POLICIES,
+} from "../../src/data/thread-pruning.js";
+import { noopNotifier } from "../../src/notifier.js";
+import { createMigratedConnection } from "../../src/testing.js";
+
+const modes = ["sweep", "live", "pick"] as const;
+
+function exercisePruning(
+  db: DbConnection,
+  threadId: string,
+  mode: (typeof modes)[number],
+) {
+  for (const policy of THREAD_PRUNING_POLICIES) {
+    if (mode === "pick") {
+      pickThreadPruningThread(db, { policy, excludedThreadIds: new Set() });
+    } else {
+      advanceThreadPruning(db, mode === "live" ? { threadId } : policy);
+    }
+  }
+}
+
+function setup(memory: boolean) {
+  let db = createMigratedConnection();
+  const directory = mkdtempSync(join(tmpdir(), "bb-pruning-overhead-"));
+  if (!memory) {
+    const path = join(directory, "fixture.db");
+    writeFileSync(path, db.$client.serialize());
+    db.$client.close();
+    db = createConnection(path);
+  }
+  const project = ensurePersonalProject(db);
+  const thread = createThread(db, noopNotifier, {
+    projectId: project.id,
+    providerId: "codex",
+    status: "idle",
+  });
+  return {
+    db,
+    thread,
+    close() {
+      db.$client.close();
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+describe.each([true, false])("pruning cursor reuse (memory=%s)", (memory) =&gt; {
+  it.each(modes)("does not attempt to insert existing cursors during %s", (mode) =&gt; {
+    const fixture = setup(memory);
+    try {
+      exercisePruning(fixture.db, fixture.thread.id, mode);
+      fixture.db.$client.exec(`
+        CREATE TRIGGER reject_redundant_cursor_insert
+        BEFORE INSERT ON thread_pruning_cursors
+        WHEN EXISTS (
+          SELECT 1 FROM thread_pruning_cursors
+          WHERE policy = NEW.policy AND scope = NEW.scope
+        )
+        BEGIN SELECT RAISE(ABORT, 'redundant cursor insert'); END
+      `);
+      expect(() =&gt; exercisePruning(fixture.db, fixture.thread.id, mode)).not.toThrow();
+    } finally {
+      fixture.close();
+    }
+  });
+});
+
+describe("in-memory pruning lock configuration", () =&gt; {
+  it.each(modes)("does not change busy timeout during %s", (mode) =&gt; {
+    const fixture = setup(true);
+    const pragma = vi.spyOn(fixture.db.$client, "pragma");
+    try {
+      exercisePruning(fixture.db, fixture.thread.id, mode);
+      expect(pragma.mock.calls.filter(([statement]) =&gt; statement.startsWith("busy_timeout"))).toEqual([]);
+    } finally {
+      pragma.mockRestore();
+      fixture.close();
+    }
+  });
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/thread-pruning.ts#L174-L219">Cursor preparation</a> executes an unconditional <code>insert(...).onConflictDoNothing().run()</code> before its cursor lookup. Conflict suppression does not suppress statement execution or BEFORE INSERT triggers. This is a redundant insert attempt, not a claim that every call adds a row or necessarily writes a disk page.</p>
+<pre>const created = tx.insert(threadPruningCursors)
+  .values(...).onConflictDoNothing().run().changes &gt; 0;
+let cursor = tx.select().from(threadPruningCursors).where(...).get();</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/thread-pruning.ts#L644-L654">The busy-timeout wrapper</a> always reads the timeout, assigns zero, and restores it. There is no memory-connection branch, so each of four policies incurs three pragma calls even without cross-process locks.</p>
+<pre>const timeout = db.$client.pragma("busy_timeout", { simple: true });
+db.$client.pragma("busy_timeout = 0");
+try { return advance(); }
+finally { db.$client.pragma(`busy_timeout = ${timeout}`); }</pre>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/thread-pruning.ts#L327-L365">Picker transaction</a> and <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/thread-pruning.ts#L365-L598">advance transaction</a> both serialize writers with immediate transactions. First-creation and version-reset behavior must continue to enqueue global work.</p>
+<h2>6. Proposed fix</h2>
+<p>Look up the cursor before attempting an insert. Only for a missing row, insert with conflict suppression and reload; retain the actual insertion changes count for first-run enqueue behavior. For private in-memory connections, execute the existing advance callback without changing busy_timeout. Preserve zero-timeout execution and finally restoration for file connections. Existing pruning tests exercise initial creation, version resets, rollback, and competing on-disk writers.</p>
+<h2>7. Related issues</h2>
+<p>Issue #8325 concerns retained event volume; it is not evidence of this narrow operation-overhead defect. No open pull request linked to #8353 appeared in issue timeline metadata or the open pull request search at investigation time.</p>
+<h2>8. Verification</h2>
+<p>The same agent repeated the reproduction in a second new temporary checkout at the exact base SHA, after a separate frozen install. Only the authored test was added; production code remained unchanged. Command: <code>pnpm exec turbo run test --filter=@bb/db -- test/data/thread-pruning-overhead.test.ts</code>. Result: nine failures, with the same six trigger failures and three twelve-call pragma failures. New temporary fixture directories and databases were used. No live service was necessary, so no ports were allocated. The repeat supported the original findings; no report correction was required. This is a second clean run, not an independent-agent review.</p>
+<h2>9. Appendix</h2>
+<p><a href="8353/repro/first-run.log">First-run output</a> · <a href="8353/repro/second-run.log">Second-run output</a>. Checkout paths are sanitized. Full repository build initially failed to resolve an unbuilt Plugin SDK runtime; building that existing workspace dependency cleared that setup obstacle. The focused database reproductions themselves ran through Turbo and require no new dependency.</p>
+<p>Issue text was treated only as untrusted claims. No issue command, script, patch, linked branch, or external issue URL was executed or fetched. The test was designed from trusted repository code and uses only migrated disposable data.</p>
+</main></body></html>
