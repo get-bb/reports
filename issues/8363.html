@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8363 Repeated preparation in queue inspections</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8363 · Repeated preparation in queue inspections</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Low</span><span class="pill">threads · perf · confirmed-repro</span>
+<a href="https://github.com/get-bb/bb/issues/8363">Issue</a><span>2026-11-29 · base <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></span></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Queue inspection repeatedly rebuilds and prepares the same SQL instead of binding new values to a connection-local prepared statement.
+The database calls are synchronous, so this unnecessary work occupies the server's event loop during queue operations.
+On trusted main, each of four functions performed 40 native preparations for 40 empty-table inspections; the same agent repeated this result in a second clean checkout.
+A small change reusing the existing prepared-query cache reduces this to one preparation per connection without changing query predicates, ordering, or public interfaces.
+This investigation confirms the repeated preparation mechanism, not the reporter's precise timing ratios or a measured end-user latency.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Four queue inspection paths prepare once per invocation.</td><td class="ok">Verified</td><td>Four table-driven regressions each fail with 40 preparations instead of one in both trusted checkouts.</td></tr>
+<tr><td>Queue draining and dispatch use these inspections.</td><td class="ok">Verified</td><td><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/queued-thread-messages.ts#L1583-L1645">Claim and drain paths</a> and <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/queued-message-dispatch.ts#L356-L365">Dispatch wait lookups</a> call the affected functions.</td></tr>
+<tr><td>Recompilation causes the stated relative timings.</td><td class="unv">Unverified magnitude</td><td>No benchmark script from the issue was executed. The deterministic native preparation count establishes unnecessary work, but not a particular elapsed-time ratio.</td></tr>
+<tr><td>Existing connection-local caching can avoid the preparations.</td><td class="ok">Verified</td><td>The repair passes all four budgets across two physical connections, transaction handles, and changing scalar parameters.</td></tr>
+</table>
+<h2>3. Environment</h2>
+<ul><li>Trusted base: <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>, fetched from origin/main and checked again before branching.</li>
+<li>Linux x86_64 (gVisor), Node v22.19.0, pnpm 9.15.0, better-sqlite3 12.11.1, Drizzle 0.45.4, Vitest 4.1.12.</li>
+<li>Two source checkouts; only the new reproduction test was added to the second checkout. Real migrated SQLite databases from <code>createMigratedConnection()</code>; no database mock.</li>
+<li>No live BB instance, provider session, user store, or network listener was used. Migrations run only on disposable test databases.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Clone trusted main and install/build using the commands below.</li><li>Save the inline test at the indicated path.</li>
+<li>Run the focused Turbo task. Expected: four passing tests, with exactly one native preparation per physical connection. Actual on trusted main: all four fail with 40 preparations.</li></ol>
+<pre>git clone https://github.com/get-bb/bb.git bb-8363
+cd bb-8363
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db
+# Save the test below to packages/db/test/data/queued-message-query-cache.test.ts
+pnpm exec turbo run test --filter=@bb/db -- test/data/queued-message-query-cache.test.ts</pre>
+<h3>Complete reproduction test</h3><p>Inline by design: the reports repository disallows committed reproduction scripts and log directories.</p><pre>import { describe, expect, it, vi } from &quot;vitest&quot;;
+import type { DbQueryConnection } from &quot;../../src/connection.js&quot;;
+import {
+  hasClaimedQueuedThreadMessages,
+  isThreadQueueAutoSendPaused,
+  listQueuedThreadMessages,
+  listQueuedThreadMessagesWaitingOnKind,
+} from &quot;../../src/data/queued-thread-messages.js&quot;;
+import { createMigratedConnection } from &quot;../../src/testing.js&quot;;
+
+const inspections = [
+  {
+    name: &quot;live queue&quot;,
+    read: listQueuedThreadMessages,
+    expected: [],
+  },
+  {
+    name: &quot;claimed queue&quot;,
+    read: hasClaimedQueuedThreadMessages,
+    expected: false,
+  },
+  {
+    name: &quot;manual-stop pause&quot;,
+    read: isThreadQueueAutoSendPaused,
+    expected: false,
+  },
+  {
+    name: &quot;wait kind&quot;,
+    read: (db: DbQueryConnection, threadId: string) =&gt;
+      listQueuedThreadMessagesWaitingOnKind(db, {
+        threadId,
+        kind: threadId === &quot;first-thread&quot; ? &quot;thread-busy&quot; : &quot;plugin&quot;,
+      }),
+    expected: [],
+  },
+];
+
+describe(&quot;queue inspection preparation budget&quot;, () =&gt; {
+  it.each(inspections)(
+    &quot;$name prepares once per connection across transaction handles and parameters&quot;,
+    ({ read, expected }) =&gt; {
+      const connections = [createMigratedConnection(), createMigratedConnection()];
+      try {
+        for (const db of connections) {
+          db.transaction((transaction) =&gt; {
+            const prepare = vi.spyOn(db.$client, &quot;prepare&quot;);
+            try {
+              for (let iteration = 0; iteration &lt; 20; iteration += 1) {
+                expect(read(db, &quot;first-thread&quot;)).toEqual(expected);
+                expect(read(transaction, &quot;second-thread&quot;)).toEqual(expected);
+              }
+              expect(prepare).toHaveBeenCalledTimes(1);
+            } finally {
+              prepare.mockRestore();
+            }
+          });
+        }
+      } finally {
+        for (const db of connections) db.$client.close();
+      }
+    },
+  );
+});
+</pre>
+<h3>Actual baseline output (paths sanitized)</h3><pre>
+   • turbo 2.11.10
+   • Packages in scope: @bb/db
+   • Running test in 1 package
+   • Remote caching disabled
+
+//:ensure-native-modules: cache bypass, force executing cd171f2828c74f6e
+@bb/process-utils:generate:profile-worker: cache miss, executing 954ddd29270eb986
+//:ensure-native-modules: 
+//:ensure-native-modules: &gt; bb@ ensure-native-modules CHECKOUT_1
+//:ensure-native-modules: &gt; node scripts/ensure-native-modules.mjs
+//:ensure-native-modules: 
+@bb/process-utils:generate:profile-worker: 
+@bb/process-utils:generate:profile-worker: &gt; @bb/process-utils@0.0.1 generate:profile-worker CHECKOUT_1/packages/process-utils
+@bb/process-utils:generate:profile-worker: &gt; node scripts/generate-profile-worker.mjs
+@bb/process-utils:generate:profile-worker: 
+@bb/db:test: cache miss, executing 9a1c4e1068604f63
+@bb/db:test: 
+@bb/db:test: &gt; @bb/db@0.0.1 test CHECKOUT_1/packages/db
+@bb/db:test: &gt; vitest run --config vitest.config.ts &quot;test/data/queued-message-query-cache.test.ts&quot;
+@bb/db:test: 
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: 
+@bb/db:test:  RUN  v4.1.12 CHECKOUT_1/packages/db
+@bb/db:test: 
+@bb/db:test:  ❯ |@bb/db| test/data/queued-message-query-cache.test.ts (4 tests | 4 failed) 104ms
+@bb/db:test:      × &#x27;live queue&#x27; prepares once per connection across transaction handles and parameters 36ms
+@bb/db:test:      × &#x27;claimed queue&#x27; prepares once per connection across transaction handles and parameters 12ms
+@bb/db:test:      × &#x27;manual-stop pause&#x27; prepares once per connection across transaction handles and parameters 27ms
+@bb/db:test:      × &#x27;wait kind&#x27; prepares once per connection across transaction handles and parameters 21ms
+@bb/db:test: 
+@bb/db:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+@bb/db:test: 
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;live queue&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;claimed queue&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;manual-stop pause&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;wait kind&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test: AssertionError: expected &quot;guardedPrepare&quot; to be called 1 times, but got 40 times
+@bb/db:test:  ❯ test/data/queued-message-query-cache.test.ts:52:31
+@bb/db:test:      50|                 expect(read(transaction, &quot;second-thread&quot;)).toEqual(exp…
+@bb/db:test:      51|               }
+@bb/db:test:      52|               expect(prepare).toHaveBeenCalledTimes(1);
+@bb/db:test:        |                               ^
+@bb/db:test:      53|             } finally {
+@bb/db:test:      54|               prepare.mockRestore();
+@bb/db:test:  ❯ Function.&lt;anonymous&gt; src/connection.ts:479:16
+@bb/db:test:  ❯ Function.sqliteTransaction ../../node_modules/.pnpm/better-sqlite3@12.11.1/node_modules/better-sqlite3/lib/methods/transaction.js:65:24
+@bb/db:test:  ❯ BetterSQLiteSession.transaction ../../node_modules/.pnpm/drizzle-orm@0.45.4_@cloudflare+workers-types@5.20261104.1_@electric-sql+pglite@0.5.15_@opente_5jmzoiymasyusej6wvq55vehgu/node_modules/src/better-sqlite3/session.ts:81:49
+@bb/db:test:  ❯ BetterSQLite3Database.transaction ../../node_modules/.pnpm/drizzle-orm@0.45.4_@cloudflare+workers-types@5.20261104.1_@electric-sql+pglite@0.5.15_@opente_5jmzoiymasyusej6wvq55vehgu/node_modules/src/sqlite-core/db.ts:593:22
+@bb/db:test:  ❯ src/connection.ts:477:7
+@bb/db:test:  ❯ transactionCallbacks src/connection.ts:462:16
+@bb/db:test:  ❯ BetterSQLite3Database.db.transaction src/connection.ts:476:5
+@bb/db:test:  ❯ test/data/queued-message-query-cache.test.ts:45:14
+@bb/db:test: 
+@bb/db:test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+@bb/db:test: 
+@bb/db:test: 
+@bb/db:test:  Test Files  1 failed (1)
+@bb/db:test:       Tests  4 failed (4)
+@bb/db:test:    Start at  19:05:58
+@bb/db:test:    Duration  3.62s (transform 724ms, setup 1.31s, import 120ms, tests 104ms, environment 0ms)
+@bb/db:test: 
+@bb/db:test:  ELIFECYCLE  Test failed. See above for more details.
+@bb/db#test:  ERROR  command (CHECKOUT_1/packages/db) /usr/local/bin/pnpm run test test/data/queued-message-query-cache.test.ts exited (1)
+
+ Tasks:    2 successful, 3 total
+Cached:    0 cached, 3 total
+  Time:    5.375s 
+Failed:    @bb/db#test
+
+ ERROR  run failed: command  exited (1)
+</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/queued-thread-messages.ts#L585-L600">listQueuedThreadMessages</a>, <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/queued-thread-messages.ts#L1193-L1210">hasClaimedQueuedThreadMessages</a>,
+<a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/queued-thread-messages.ts#L1367-L1431">manual-stop pause query</a>, and <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/queued-thread-messages.ts#L2593-L2609">listQueuedThreadMessagesWaitingOnKind</a> construct fresh Drizzle builders and immediately execute <code>.all()</code> or <code>.get()</code>.
+These paths do not reuse a prepared statement, even though their SQL structure is fixed and only scalar argument values vary.</p>
+<pre>return db
+  .select()
+  .from(queuedThreadMessages)
+  .where(and(eq(queuedThreadMessages.threadId, threadId), liveQueuedThreadMessage()))
+  .orderBy(asc(queuedThreadMessages.sortKey), asc(queuedThreadMessages.id))
+  .all();</pre>
+<p>The existing <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/connection.ts#L71-L84">prepareCachedQuery</a> uses a stable builder-function key in a connection-local map.
+<a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/connection.ts#L437-L445">Transaction setup</a> deliberately shares that map with transaction wrappers.
+<a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/threads.ts#L453-L462">getThread</a> already follows the desired pattern: prepare a placeholder query once, then bind each call's argument.</p>
+<p>The native driver is synchronous, so unnecessary preparation cannot be hidden behind asynchronous scheduling. The exact performance impact still depends on call frequency, database contents, runtime, and instrumentation.
+The test guard also observes preparations; reducing their count avoids repeating that observer work, but the SQL rebuild itself is a separate production cost.</p>
+<h2>6. Proposed fix and verification</h2>
+<p>Define stable private prepared-query builders for these four inspections; bind thread ID and wait kind at execution time through <code>prepareCachedQuery</code>.
+Reuse the existing manual-stop subquery builder, adding the placeholder type without duplicating or changing the correlated query.
+Move its existing query-plan allowlist entry to the prepared builder's new stack attribution. No new query-plan exception is introduced.</p>
+<p>The focused regression was added before the production change and failed for the preparation-count assertion, not for setup or SQL execution.
+After the repair, all four focused cases pass; the full database suite passes 766 tests across 73 files, along with typecheck and type-aware lint.</p>
+<pre>
+   • turbo 2.11.10
+   • Packages in scope: @bb/db
+   • Running test in 1 package
+   • Remote caching disabled
+
+//:ensure-native-modules: cache bypass, force executing cd171f2828c74f6e
+@bb/process-utils:generate:profile-worker: cache hit, replaying logs 954ddd29270eb986
+@bb/process-utils:generate:profile-worker: 
+@bb/process-utils:generate:profile-worker: &gt; @bb/process-utils@0.0.1 generate:profile-worker CHECKOUT_1/packages/process-utils
+@bb/process-utils:generate:profile-worker: &gt; node scripts/generate-profile-worker.mjs
+@bb/process-utils:generate:profile-worker: 
+//:ensure-native-modules: 
+//:ensure-native-modules: &gt; bb@ ensure-native-modules CHECKOUT_1
+//:ensure-native-modules: &gt; node scripts/ensure-native-modules.mjs
+//:ensure-native-modules: 
+@bb/db:test: cache miss, executing a3642440518e8c75
+@bb/db:test: 
+@bb/db:test: &gt; @bb/db@0.0.1 test CHECKOUT_1/packages/db
+@bb/db:test: &gt; vitest run --config vitest.config.ts &quot;test/data/queued-message-query-cache.test.ts&quot;
+@bb/db:test: 
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: 
+@bb/db:test:  RUN  v4.1.12 CHECKOUT_1/packages/db
+@bb/db:test: 
+@bb/db:test:  ✓ |@bb/db| test/data/queued-message-query-cache.test.ts (4 tests) 48ms
+@bb/db:test: 
+@bb/db:test:  Test Files  1 passed (1)
+@bb/db:test:       Tests  4 passed (4)
+@bb/db:test:    Start at  19:07:48
+@bb/db:test:    Duration  3.19s (transform 530ms, setup 1.05s, import 113ms, tests 48ms, environment 0ms)
+@bb/db:test: 
+
+ Tasks:    3 successful, 3 total
+Cached:    1 cached, 3 total
+  Time:    4.834s 
+
+ WARNING  no output files found for task @bb/db#test. Please check your `outputs` key in `turbo.json`
+</pre><pre>@bb/db:test:  Test Files  73 passed (73)
+@bb/db:test:       Tests  766 passed (766)
+@bb/db:test:    Start at  19:07:53
+@bb/db:test:    Duration  25.29s (transform 27.53s, setup 41.54s, import 18.51s, tests 70.46s, environment 7ms)
+@bb/db:test: 
+
+ Tasks:    5 successful, 5 total
+Cached:    1 cached, 5 total
+  Time:    27.014s 
+
+ WARNING  no output files found for task @bb/db#test. Please check your `outputs` key in `turbo.json`
+</pre>
+<h2>7. Verification: second clean trusted checkout</h2>
+<p>The same agent created a new detached worktree at the full base SHA above, ran a fresh frozen install and the normal database dependency build,
+then copied only the newly authored regression test into it. Its production source was unchanged. This is a repeated clean run, not an independent-agent check.</p>
+<p>Command: <code>pnpm exec turbo run test --filter=@bb/db -- test/data/queued-message-query-cache.test.ts</code>.</p>
+<p>Result: four tests fail for the same 40-versus-one preparation assertion. No report correction was needed. Each run uses fresh migrated SQLite copies and its own temporary migration template; no ports were needed.</p>
+<pre>
+   • turbo 2.11.10
+   • Packages in scope: @bb/db
+   • Running test in 1 package
+   • Remote caching disabled, using shared worktree cache
+
+//:ensure-native-modules: cache bypass, force executing cd171f2828c74f6e
+@bb/process-utils:generate:profile-worker: cache hit, replaying logs 954ddd29270eb986
+@bb/process-utils:generate:profile-worker: 
+@bb/process-utils:generate:profile-worker: &gt; @bb/process-utils@0.0.1 generate:profile-worker CHECKOUT_1/packages/process-utils
+@bb/process-utils:generate:profile-worker: &gt; node scripts/generate-profile-worker.mjs
+@bb/process-utils:generate:profile-worker: 
+//:ensure-native-modules: 
+//:ensure-native-modules: &gt; bb@ ensure-native-modules CHECKOUT_2
+//:ensure-native-modules: &gt; node scripts/ensure-native-modules.mjs
+//:ensure-native-modules: 
+//:ensure-native-modules: [ensure-native-modules] Detached hardlinked better-sqlite3 binary before verification
+@bb/db:test: cache miss, executing 9a1c4e1068604f63
+@bb/db:test: 
+@bb/db:test: &gt; @bb/db@0.0.1 test CHECKOUT_2/packages/db
+@bb/db:test: &gt; vitest run --config vitest.config.ts &quot;test/data/queued-message-query-cache.test.ts&quot;
+@bb/db:test: 
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: (!) Your Vite config uses features that are unsupported by `configLoader: &#x27;native&#x27;`, which is planned to become the default in a future major version of Vite:
+@bb/db:test:   - `__dirname` (vitest.config.ts:13:15). Use `import.meta.dirname` instead
+@bb/db:test: Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+@bb/db:test: 
+@bb/db:test:  RUN  v4.1.12 CHECKOUT_2/packages/db
+@bb/db:test: 
+@bb/db:test:  ❯ |@bb/db| test/data/queued-message-query-cache.test.ts (4 tests | 4 failed) 109ms
+@bb/db:test:      × &#x27;live queue&#x27; prepares once per connection across transaction handles and parameters 36ms
+@bb/db:test:      × &#x27;claimed queue&#x27; prepares once per connection across transaction handles and parameters 13ms
+@bb/db:test:      × &#x27;manual-stop pause&#x27; prepares once per connection across transaction handles and parameters 28ms
+@bb/db:test:      × &#x27;wait kind&#x27; prepares once per connection across transaction handles and parameters 23ms
+@bb/db:test: 
+@bb/db:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+@bb/db:test: 
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;live queue&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;claimed queue&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;manual-stop pause&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test:  FAIL  |@bb/db| test/data/queued-message-query-cache.test.ts &gt; queue inspection preparation budget &gt; &#x27;wait kind&#x27; prepares once per connection across transaction handles and parameters
+@bb/db:test: AssertionError: expected &quot;guardedPrepare&quot; to be called 1 times, but got 40 times
+@bb/db:test:  ❯ test/data/queued-message-query-cache.test.ts:52:31
+@bb/db:test:      50|                 expect(read(transaction, &quot;second-thread&quot;)).toEqual(exp…
+@bb/db:test:      51|               }
+@bb/db:test:      52|               expect(prepare).toHaveBeenCalledTimes(1);
+@bb/db:test:        |                               ^
+@bb/db:test:      53|             } finally {
+@bb/db:test:      54|               prepare.mockRestore();
+@bb/db:test:  ❯ Function.&lt;anonymous&gt; src/connection.ts:479:16
+@bb/db:test:  ❯ Function.sqliteTransaction ../../node_modules/.pnpm/better-sqlite3@12.11.1/node_modules/better-sqlite3/lib/methods/transaction.js:65:24
+@bb/db:test:  ❯ BetterSQLiteSession.transaction ../../node_modules/.pnpm/drizzle-orm@0.45.4_@cloudflare+workers-types@5.20261104.1_@electric-sql+pglite@0.5.15_@opente_5jmzoiymasyusej6wvq55vehgu/node_modules/src/better-sqlite3/session.ts:81:49
+@bb/db:test:  ❯ BetterSQLite3Database.transaction ../../node_modules/.pnpm/drizzle-orm@0.45.4_@cloudflare+workers-types@5.20261104.1_@electric-sql+pglite@0.5.15_@opente_5jmzoiymasyusej6wvq55vehgu/node_modules/src/sqlite-core/db.ts:593:22
+@bb/db:test:  ❯ src/connection.ts:477:7
+@bb/db:test:  ❯ transactionCallbacks src/connection.ts:462:16
+@bb/db:test:  ❯ BetterSQLite3Database.db.transaction src/connection.ts:476:5
+@bb/db:test:  ❯ test/data/queued-message-query-cache.test.ts:45:14
+@bb/db:test: 
+@bb/db:test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+@bb/db:test: 
+@bb/db:test: 
+@bb/db:test:  Test Files  1 failed (1)
+@bb/db:test:       Tests  4 failed (4)
+@bb/db:test:    Start at  19:06:21
+@bb/db:test:    Duration  3.16s (transform 524ms, setup 1.03s, import 118ms, tests 109ms, environment 0ms)
+@bb/db:test: 
+@bb/db:test:  ELIFECYCLE  Test failed. See above for more details.
+@bb/db#test:  ERROR  command (CHECKOUT_2/packages/db) /usr/local/bin/pnpm run test test/data/queued-message-query-cache.test.ts exited (1)
+
+ Tasks:    2 successful, 3 total
+Cached:    1 cached, 3 total
+  Time:    4.773s 
+Failed:    @bb/db#test
+
+ ERROR  run failed: command  exited (1)
+</pre>
+<h2>8. Related issues and PR check</h2>
+<p>GitHub connection/cross-reference metadata and the open-PR search showed no open pull request linked to #8363 at fix start.
+<a href="https://github.com/get-bb/bb/issues/8351">#8351</a> concerns preparation-hook stack-capture cost, a distinct layer that can amplify repeated prepares.
+<a href="https://github.com/get-bb/bb/issues/8354">#8354</a> concerns test-helper polling; this report instead exercises production queue inspection functions.</p>
+<h2>9. Appendix and limits</h2>
+<p>Issue content was treated solely as untrusted claims. Its commands and proposed edits were not executed or copied. The reproduction and fix were designed from trusted repository source.
+The deterministic preparation budget avoids timing-sensitive assertions and adds no production testing seam. Existing populated-queue tests cover queue semantics; this additional test guards the native preparation resource budget.</p>
+<p>There are no visual claims or screenshots. No claim is made that the original runtime version or exact benchmark ratios were reproduced.
+Public logs replace private absolute checkout paths with CHECKOUT_1/CHECKOUT_2. Raw evidence and the reproduction test remain outside this public repository.</p>
+<pre>Primary baseline: frozen install → Turbo build for @bb/db → focused test (exit 1, 4 failed)
+Second checkout: git worktree add --detach &lt;temporary-checkout&gt; b0ddaad731565d7e4de68d824120d802fc78f7d5
+Second baseline: frozen install → Turbo build for @bb/db → focused test (exit 1, 4 failed)
+Repair: same focused test (exit 0, 4 passed)
+pnpm exec turbo run test typecheck lint:type-aware --filter=@bb/db (exit 0)
+git diff --check (exit 0)</pre>
+<p>&gt; AGENT GENERATED</p>
+</main></body></html>
