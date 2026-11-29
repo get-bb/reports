@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8345 Idle SQLite checkpoint polling; WAL synchronization premise refuted</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8345 · Idle SQLite checkpoint polling; WAL synchronization premise refuted</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill high">High</span><span class="pill">Effort: Medium</span><span class="pill">host · plugins · perf</span><a href="https://github.com/get-bb/bb/issues/8345">open on GitHub</a><span>2026-11-29 · base <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></span></p>
+<p><strong>Verdict:</strong> <span class="verdict v-partial">PARTIALLY REPRODUCED</span> · <strong>Root-cause confidence:</strong> medium for the reported stalls; high for idle polling and the observed synchronization setting.</p>
+
+<h2>1. TL;DR</h2>
+<p>The checkpoint worker really does keep calling SQLite on idle databases: 34 isolated databases produced 407 calls in 1201 ms, and a second clean checkout produced 405 in 1200 ms. Roughly half the calls reported zero WAL frames; the rest reported an unchanged three-frame WAL. However, a real plugin loaded through the production plugin service returned <code>PRAGMA synchronous = 1</code> (NORMAL), not FULL, in both runs: this build of better-sqlite3 includes <code>DEFAULT_WAL_SYNCHRONOUS=1</code>. No slow-fsync VPS, long event-loop stall, or heartbeat disconnect was reproduced here, and checkpoint-call counts must not be described as fsync counts. The missing explicit NORMAL statement therefore does not justify the proposed one-line behavior fix on this trusted baseline.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Every attached database receives an unconditional periodic checkpoint attempt, even while idle.</td><td class="ok">Verified</td><td>Production worker: 338.88 and 337.5 calls/second over 34 real files. Empty WAL calls: 203 and 203; unchanged three-frame calls: 204 and 202.</td></tr>
+<tr><td>The frame threshold avoids small-WAL work.</td><td class="no">Not how the code works</td><td>The checkpoint runs before the frame threshold is considered. The threshold controls immediate catch-up only, not whether a normal pass happens.</td></tr>
+<tr><td>Omitting an explicit synchronization pragma leaves plugin WAL databases at FULL.</td><td class="no">Refuted on this baseline/build</td><td>Production plugin database: journal=wal, synchronous=1. Runtime compile options include DEFAULT_SYNCHRONOUS=2 and DEFAULT_WAL_SYNCHRONOUS=1. The generic rollback-journal default does not determine the WAL default.</td></tr>
+<tr><td>Each repeated empty/unchanged checkpoint attempt implies another fsync.</td><td class="unv">Unverified</td><td>This probe counts real SQLite pragma calls, not kernel synchronization calls. It establishes neither fsync frequency nor disk-write amplification.</td></tr>
+<tr><td>Heartbeat persistence is synchronous on the server event loop.</td><td class="ok">Verified in source</td><td>The WebSocket handler enters runEventLoopWorkSync and executes heartbeatSession's transaction when lease renewal is due. This is not proof of the reported latency.</td></tr>
+<tr><td>The checkpoint traffic caused the reported 0.5–5.4 s stalls and daemon disconnects.</td><td class="unv">Unverified here</td><td>No equivalent disk, workload, or reporter database was used. No event-loop latency or syscall-level fsync data was captured.</td></tr>
+</tbody></table>
+
+<h2>3. Environment</h2>
+<ul><li>Trusted target: public get-bb/bb, origin/main at <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code>; no linked-PR code was run.</li>
+<li>Linux 4.19.0-gvisor x86_64; Node v22.19.0; pnpm 9.15.0; better-sqlite3 12.11.1; runtime SQLite 3.53.2.</li>
+<li>Core test connection uses createMigratedConnection; plugin connection is created by the real plugin loader and storage API. Checkpointer files are purpose-built on-disk SQLite databases. No database mock is used.</li>
+<li>Each invocation creates and deletes a new <code>mkdtemp</code> directory under the operating system temp directory. No user's runtime database, daemon, provider, or account is used. No HTTP server or port is opened.</li>
+<li>The same agent conducted both runs. Production tracked files were unchanged in each checkout. Only the authored diagnostic script was copied to the second clean checkout.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<p>This is a diagnostic reproduction of the idle polling mechanism and an explicit check of the synchronization claim, not a reproduction of the VPS stall duration. Instrumentation delegates every pragma to the real driver unchanged and records only worker PASSIVE checkpoint results. It adds logging overhead, so timings are approximate; call counts and settings are the intended evidence.</p>
+<ol><li>Clone the trusted repository and build the pinned baseline. Build the SDK first to avoid missing SDK runtime artifacts on a fresh install.</li></ol>
+<pre>first=$(mktemp -d)
+git clone --quiet https://github.com/get-bb/bb.git &quot;$first&quot;
+cd &quot;$first&quot;
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build build:types --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre>
+<p>Save the following as <code>apps/server/test/services/plugins/sqlite-8345-repro.ts</code> inside the checkout:</p>
+<pre>import { mkdtemp, mkdir, rm, writeFile } from &quot;node:fs/promises&quot;;
+import { tmpdir } from &quot;node:os&quot;;
+import { join } from &quot;node:path&quot;;
+import { createConnection, startWalCheckpointer } from &quot;@bb/db&quot;;
+import { createMigratedConnection } from &quot;@bb/db/testing&quot;;
+import pino from &quot;pino&quot;;
+import { createAiServiceRegistry } from &quot;../../../src/services/ai/ai-service-registry.js&quot;;
+import { createPluginService } from &quot;../../../src/services/plugins/plugin-service.js&quot;;
+import { createNoopTelemetryService } from &quot;../../../src/services/system/telemetry.js&quot;;
+
+const workDir = await mkdtemp(join(tmpdir(), &quot;bb-8345-repro-&quot;));
+const db = createMigratedConnection();
+const logger = pino({ level: &quot;silent&quot; });
+const service = createPluginService({
+  aiServices: createAiServiceRegistry(),
+  telemetry: createNoopTelemetryService(),
+  db,
+  hub: {
+    getDaemonSessionIdForHost: () =&gt; null,
+    notifyPluginChanged: () =&gt; {},
+    onWatchedTargets: () =&gt; () =&gt; {},
+    notifyPluginSignal: () =&gt; 0,
+    notifySystem: () =&gt; {},
+  },
+  logger,
+  dataDir: join(workDir, &quot;data&quot;),
+  appVersion: &quot;0.9.0&quot;,
+  loadTimeoutMs: 5000,
+});
+const checkpointer = startWalCheckpointer({ logger });
+const databases: ReturnType&lt;typeof createConnection&gt;[] = [];
+try {
+  const pluginDir = join(workDir, &quot;fixture&quot;);
+  await mkdir(pluginDir);
+  await writeFile(join(pluginDir, &quot;package.json&quot;), JSON.stringify({
+    name: &quot;bb-plugin-sqlite-probe&quot;,
+    version: &quot;0.1.0&quot;,
+    bb: {
+      name: &quot;SQLite probe&quot;,
+      description: &quot;Isolated storage probe.&quot;,
+      branding: { icon: &quot;Zap&quot; },
+      server: &quot;./server.ts&quot;,
+    },
+  }));
+  await writeFile(join(pluginDir, &quot;server.ts&quot;), `export default function plugin(bb) {
+    bb.storage.database().exec(&quot;CREATE TABLE IF NOT EXISTS samples (value INTEGER)&quot;);
+  }`);
+  const entry = await service.installPath(pluginDir);
+  if (entry.status !== &quot;running&quot;) throw new Error(&quot;Probe plugin failed to load&quot;);
+  const pluginDatabase = service.getApi(&quot;sqlite-probe&quot;)?.storage.database();
+  if (!pluginDatabase) throw new Error(&quot;Missing probe database&quot;);
+  console.log(JSON.stringify({
+    phase: &quot;synchronous&quot;,
+    core: db.$client.pragma(&quot;synchronous&quot;, { simple: true }),
+    plugin: pluginDatabase.pragma(&quot;synchronous&quot;, { simple: true }),
+    journal: pluginDatabase.pragma(&quot;journal_mode&quot;, { simple: true }),
+    sqlite: pluginDatabase.prepare(&quot;SELECT sqlite_version() AS version&quot;).get(),
+    compileOptions: pluginDatabase.pragma(&quot;compile_options&quot;).filter(
+      (row: { compile_options: string }) =&gt; row.compile_options.includes(&quot;SYNCHRONOUS&quot;),
+    ),
+  }));
+  for (let index = 0; index &lt; 34; index += 1) {
+    const connection = createConnection(join(workDir, `probe-${index}.db`));
+    databases.push(connection);
+    connection.$client.exec(&quot;CREATE TABLE samples (value INTEGER)&quot;);
+    if (index % 2 === 0) connection.$client.pragma(&quot;wal_checkpoint(TRUNCATE)&quot;);
+    checkpointer.attach(connection.$client);
+    await checkpointer.checkpoint(connection.$client);
+  }
+  console.log(JSON.stringify({ phase: &quot;idle-start&quot;, time: Date.now(), databases: databases.length }));
+  await new Promise&lt;void&gt;((resolve) =&gt; setTimeout(resolve, 1200));
+  console.log(JSON.stringify({ phase: &quot;idle-end&quot;, time: Date.now() }));
+} finally {
+  await checkpointer.stop();
+  for (const connection of databases) connection.$client.close();
+  await service.stop();
+  db.$client.close();
+  await rm(workDir, { recursive: true, force: true });
+}
+</pre>
+<p>Save this diagnostic driver wrapper as <code>sqlite-8345-trace.cjs</code> in the checkout root:</p>
+<pre>const { createRequire } = require(&quot;node:module&quot;);
+const { join, basename } = require(&quot;node:path&quot;);
+const { threadId } = require(&quot;node:worker_threads&quot;);
+const repositoryRequire = createRequire(join(process.env.REPRO_ROOT, &quot;packages/db/package.json&quot;));
+const Database = repositoryRequire(&quot;better-sqlite3&quot;);
+const originalPragma = Database.prototype.pragma;
+Database.prototype.pragma = function (...args) {
+  const result = originalPragma.apply(this, args);
+  if (threadId !== 0 &amp;&amp; args[0] === &quot;wal_checkpoint(PASSIVE)&quot;) {
+    console.log(JSON.stringify({
+      phase: &quot;worker-checkpoint&quot;,
+      time: Date.now(),
+      database: basename(this.name),
+      row: result[0],
+    }));
+  }
+  return result;
+};
+</pre>
+<p>Save this output reducer as <code>summarize.cjs</code> in the checkout root:</p>
+<pre>const fs = require(&quot;node:fs&quot;);
+const records = fs.readFileSync(&quot;repro.log&quot;, &quot;utf8&quot;).split(&quot;\n&quot;)
+  .filter(line =&gt; line.startsWith(&quot;{&quot;)).map(line =&gt; JSON.parse(line));
+const start = records.find(row =&gt; row.phase === &quot;idle-start&quot;);
+const end = records.find(row =&gt; row.phase === &quot;idle-end&quot;);
+const samples = records.filter(row =&gt; row.phase === &quot;worker-checkpoint&quot;
+  &amp;&amp; row.time &gt;= start.time &amp;&amp; row.time &lt; end.time);
+console.log(JSON.stringify({
+  settings: records.find(row =&gt; row.phase === &quot;synchronous&quot;),
+  elapsedMs: end.time - start.time,
+  count: samples.length,
+  empty: samples.filter(row =&gt; row.row.log === 0).length,
+  small: samples.filter(row =&gt; row.row.log === 3).length,
+  databases: new Set(samples.map(row =&gt; row.database)).size,
+  callsPerSecond: Number((samples.length * 1000 / (end.time - start.time)).toFixed(2)),
+}, null, 2));</pre>
+<p>Run from the checkout root:</p>
+<pre>REPRO_ROOT=&quot;$PWD&quot; node --require ./sqlite-8345-trace.cjs \
+  --conditions=source --import tsx \
+  apps/server/test/services/plugins/sqlite-8345-repro.ts &gt; repro.log 2&gt;&amp;1
+node summarize.cjs</pre>
+<p><strong>Expected if the reported FULL-default explanation were correct:</strong> the production plugin WAL handle would report synchronous=2. <strong>Actual:</strong> it reports 1. For idle checkpoint polling, a read-only observation interval with no writes still records repeated worker calls; roughly 34 × 10 × 1.2 calls are expected from the current 100 ms scheduler.</p>
+<p>First-run output (the local capture also adds a run identifier):</p>
+<pre>{
+  &quot;run&quot;: &quot;first&quot;,
+  &quot;settings&quot;: {
+    &quot;phase&quot;: &quot;synchronous&quot;,
+    &quot;core&quot;: 1,
+    &quot;plugin&quot;: 1,
+    &quot;journal&quot;: &quot;wal&quot;,
+    &quot;sqlite&quot;: {
+      &quot;version&quot;: &quot;3.53.2&quot;
+    },
+    &quot;compileOptions&quot;: [
+      {
+        &quot;compile_options&quot;: &quot;DEFAULT_SYNCHRONOUS=2&quot;
+      },
+      {
+        &quot;compile_options&quot;: &quot;DEFAULT_WAL_SYNCHRONOUS=1&quot;
+      }
+    ]
+  },
+  &quot;elapsedMs&quot;: 1201,
+  &quot;count&quot;: 407,
+  &quot;empty&quot;: 203,
+  &quot;small&quot;: 204,
+  &quot;databases&quot;: 34,
+  &quot;callsPerSecond&quot;: 338.88
+}</pre>
+<p>First observation-window boundary records, copied verbatim from the trace:</p>
+<pre>{&quot;phase&quot;:&quot;idle-start&quot;,&quot;time&quot;:1795947090097,&quot;databases&quot;:34}
+{&quot;phase&quot;:&quot;idle-end&quot;,&quot;time&quot;:1795947091298}</pre>
+
+<h2>5. Root cause</h2>
+<p><strong>Confirmed polling mechanism:</strong> run() calls checkpoint() immediately, then chooses its next timer. There is no dirty check, zero-frame check, or unchanged-frame skip before the SQLite call. The normal timer uses the 100 ms constant for every target. The 4,096-frame threshold controls catch-up after the checkpoint result is known; it is not a gate for low-volume databases.</p>
+<pre>const row = target.database.pragma(&quot;wal_checkpoint(PASSIVE)&quot;)[0];
+...
+result = checkpoint(id, target);
+...
+target.timer = setTimeout(() =&gt; run(id, target), catchUp ? 0 : workerData.intervalMs);</pre>
+<p><strong>Synchronization correction:</strong> plugin-api.ts omits an explicit NORMAL pragma, but the SQLite build changes its default when entering WAL mode. The actual plugin connection reports 1 after being opened by that production path. The installed dependency's <code>deps/defines.gypi</code> includes <code>SQLITE_DEFAULT_WAL_SYNCHRONOUS=1</code>, corroborated by runtime compile_options. This result does not establish which native binary, compile flags, or plugin-specific pragma overrides a different installation uses.</p>
+<p><strong>Stall causality remains open:</strong> shared slow storage can make synchronous writes or checkpoints expensive, but these experiments do not show that this idle polling produces repeated fsync calls or blocks the server event loop. Checkpoint work normally runs in a worker; the starvation fallback and normal database writes can still execute on the main thread. A latency/IO trace is needed to connect those mechanisms to the reported stalls.</p>
+<ul><li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/wal-checkpointer.ts#L7-L10">Polling interval and frame thresholds</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/wal-checkpointer.ts#L30-L74">Checkpoint before deciding when to run again</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/wal-checkpointer.ts#L77-L96">Worker connection and immediate first pass</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/plugins/plugin-api.ts#L775-L784">Actual plugin storage connection</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/connection.ts#L421-L432">Explicit NORMAL on core connection</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/start-server.ts#L193-L194">Core database attachment at server startup</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/ws/daemon-protocol.ts#L310-L334">Synchronous heartbeat work and lease-renewal gate</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/sessions.ts#L192-L214">Heartbeat transaction and host-seen update</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/wal-checkpointer.ts#L291-L314">Main-thread starvation fallback</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/docs/configuration.md#L1177-L1191">Existing documented checkpoint scheduling policy</a></li></ul>
+
+<h2>6. Proposed fix and simple-fix decision</h2>
+<p><strong>No pull request opened.</strong> The reported long stalls were not reproduced, and the one-line synchronization proposal does not change the observed connection setting on the trusted build. The remaining confirmed polling behavior is existing documented policy; changing its cadence, size threshold, or dirty notification needs a validated bound on checkpoint latency and WAL growth rather than an arbitrary new delay. There is no focused failing slow-storage regression here that a safe local fix can demonstrably turn green, so the autopilot simple-fix gate is not met.</p>
+<p>Next test: capture actual per-connection synchronous settings and SQLite compile options on the affected installation, plus worker checkpoint duration, fsync/fdatasync calls, WAL growth, and event-loop latency under a controlled storage-latency workload. Compare an adaptive/dirty-aware worker against the baseline while retaining explicit checkpoint(), shutdown flush, reader-pin, worker-failure, and starvation behavior. A successful design should reduce empty/tiny-WAL work without moving checkpoint I/O back onto commits or leaving a busy WAL unbounded. Coalescing lease writes separately requires preserving lease and host-liveness semantics.</p>
+<p>GitHub issue cross-reference metadata and an open-PR issue-number search found no linked open pull request at investigation time. No pull-request branch was checked out.</p>
+
+<h2>7. Verification — second clean checkout</h2>
+<p>A second detached worktree at the exact recorded commit was created before the reproduction script was copied. Its tracked production tree was verified clean with git diff --exit-code, dependencies installed with the frozen lockfile, and all 74 build tasks passed. The reproduction used a fresh automatically-created temporary data directory, no ports, and the same real production APIs. The following is an equivalent clean-clone procedure:</p>
+<pre>second=$(mktemp -d)
+git clone --quiet --shared &quot;$first&quot; &quot;$second&quot;
+git -C &quot;$second&quot; checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+git -C &quot;$second&quot; diff --exit-code
+cp &quot;$first/apps/server/test/services/plugins/sqlite-8345-repro.ts&quot; \
+  &quot;$second/apps/server/test/services/plugins/sqlite-8345-repro.ts&quot;
+cp &quot;$first/sqlite-8345-trace.cjs&quot; &quot;$second/sqlite-8345-trace.cjs&quot;
+cp &quot;$first/summarize.cjs&quot; &quot;$second/summarize.cjs&quot;
+cd &quot;$second&quot;
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build build:types --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+REPRO_ROOT=&quot;$PWD&quot; node --require ./sqlite-8345-trace.cjs \
+  --conditions=source --import tsx \
+  apps/server/test/services/plugins/sqlite-8345-repro.ts &gt; repro.log 2&gt;&amp;1
+node summarize.cjs</pre>
+<p>Second-run output:</p>
+<pre>{
+  &quot;run&quot;: &quot;second&quot;,
+  &quot;settings&quot;: {
+    &quot;phase&quot;: &quot;synchronous&quot;,
+    &quot;core&quot;: 1,
+    &quot;plugin&quot;: 1,
+    &quot;journal&quot;: &quot;wal&quot;,
+    &quot;sqlite&quot;: {
+      &quot;version&quot;: &quot;3.53.2&quot;
+    },
+    &quot;compileOptions&quot;: [
+      {
+        &quot;compile_options&quot;: &quot;DEFAULT_SYNCHRONOUS=2&quot;
+      },
+      {
+        &quot;compile_options&quot;: &quot;DEFAULT_WAL_SYNCHRONOUS=1&quot;
+      }
+    ]
+  },
+  &quot;elapsedMs&quot;: 1200,
+  &quot;count&quot;: 405,
+  &quot;empty&quot;: 203,
+  &quot;small&quot;: 202,
+  &quot;databases&quot;: 34,
+  &quot;callsPerSecond&quot;: 337.5
+}</pre>
+<p><strong>Correction after verification:</strong> both runs refute FULL as the plugin WAL default in this build. The final report therefore keeps a PARTIALLY REPRODUCED verdict and does not attribute the stalls to per-plugin FULL commits. Polling counts differ slightly because the 1.2-second observation window intersects per-target timers and logging delivery; both runs cover all 34 databases.</p>
+
+<h2>8. Related issues</h2>
+<p>This report isolates SQLite scheduling and connection defaults. It does not establish that other database-size, timeline, or transport reports share a root cause. No external links, scripts, patches, or branches supplied by the issue were executed or used as authority.</p>
+
+<h2>9. Appendix — checks and boundaries</h2>
+<pre>pnpm exec turbo run test --filter=@bb/db -- test/wal-checkpointer.test.ts
+Test Files  1 passed (1)
+Tests       5 passed (5)
+
+pnpm exec turbo run test --filter=@bb/server -- test/services/plugins/plugin-settings-storage.test.ts
+Test Files  1 passed (1)
+Tests       19 passed (19)
+
+pnpm exec turbo run build
+Tasks: 74 successful, 74 total (both checkouts after SDK preparation)</pre>
+<p>The first fresh full-build attempt failed because plugin SDK dist files were absent. Explicitly building the existing SDK runtime and bundled types, then repeating the normal Turbo build, resolved that prerequisite without a source change or dependency addition. The completed builds emitted existing packaging warnings; neither focused suite failed. These are baseline checks, not a failed-before/passed-after fix demonstration.</p>
+<p><strong>Evidence handling:</strong> the issue and comments were treated as untrusted claims. Reproduction code was authored from trusted repository APIs; no issue commands or linked code were run. The report repository forbids checked-in raw logs, scripts, and per-issue directories, so the complete diagnostic and relevant exact output are embedded inline instead. Raw run logs and summaries remain in local thread storage. No screenshot is appropriate for this nonvisual database mechanism.</p>
+</main></body></html>
