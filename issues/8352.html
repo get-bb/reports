@@ -1,0 +1,113 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>#8352 · Redundant lifecycle row reads</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head><body><main>
+<h1>#8352 · Redundant lifecycle row reads</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Low</span><span class="pill">Effort: Low</span><span class="pill">threads</span><span class="pill">perf</span><a href="https://github.com/get-bb/bb/issues/8352">GitHub issue</a></p>
+<p>2026-11-29 · trusted origin/main <code>b0ddaad731565d7e4de68d824120d802fc78f7d5</code></p>
+<p><strong>Verdict: REPRODUCED · Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Each accepted lifecycle invocation can reload a thread row that it already holds. A request acknowledgement against isolated migrated SQLite databases makes three thread-ID reads for idle, active and error, and four for starting and stopping. The extra reads come from provisioning lookup and lifecycle persistence, not from an intervening write. This establishes redundant synchronous database work, not a measured user-visible latency regression.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Repeated reads of one thread during one lifecycle transaction</td><td>Verified</td><td>Three reads for idle/active/error; four for starting/stopping in both clean runs.</td></tr>
+<tr><td>Provisioning lookup reloads status and sometimes startup context</td><td>Verified</td><td>Trusted source paths below and real SQL diagnostics.</td></tr>
+<tr><td>Writer reloads a row already held by its caller</td><td>Verified</td><td>Unconditional SELECT in lifecycle writer; no intervening thread write before it.</td></tr>
+<tr><td>End-user performance impact</td><td>Unverified</td><td>No latency benchmark; no claim of outage, data loss, or incorrect lifecycle results.</td></tr></table>
+<h2>3. Environment</h2><p>Linux x86_64 (4.19.0-gvisor), Node v22.19.0, repository-pinned pnpm dependencies, frozen lockfile. No provider execution or real BB runtime data. Each test uses a new in-memory database from the real migration template. No HTTP server, ports, or persistent product data directory was needed.</p>
+<h2>4. Minimal reproduction</h2><ol><li>Clone the public repository at the exact trusted base and build with its frozen dependencies.</li><li>Download the linked regression artifact to a local reports directory, then copy it into the test path and run the command below.</li><li>Expect one thread-ID read per invocation; the unchanged production code fails the budget in all five cases.</li></ol>
+<pre>git clone https://github.com/get-bb/bb.git bb-8352
+cd bb-8352
+git checkout --detach b0ddaad731565d7e4de68d824120d802fc78f7d5
+pnpm install --frozen-lockfile
+pnpm exec turbo run build --filter=@bb/server
+cp &quot;$REPORTS/issues/8352/repro/lifecycle-query-budget.test.ts&quot; apps/server/test/services/threads/lifecycle-query-budget.test.ts
+pnpm exec turbo run test --filter=@bb/server -- test/services/threads/lifecycle-query-budget.test.ts</pre><p>Actual assertion output (grouped by status; complete logs linked below):</p><pre>idle / active / error:
+AssertionError: expected [ …(3) ] to have a length of 1 but got 3
+starting / stopping:
+AssertionError: expected [ …(4) ] to have a length of 1 but got 4
+Test Files  1 failed (1)
+Tests  5 failed (5)</pre>
+<p>Artifact: <a href="8352/repro/lifecycle-query-budget.test.ts">regression test</a>. It uses the existing query diagnostic logger, not a mocked database or an issue-provided script.</p><pre>import {
+  createThread,
+  ensurePersonalProject,
+  getThread,
+  noopNotifier,
+} from &quot;@bb/db&quot;;
+import { createMigratedConnection } from &quot;@bb/db/testing&quot;;
+import pino from &quot;pino&quot;;
+import { expect, it } from &quot;vitest&quot;;
+import { runThreadLifecycleInTransaction } from &quot;../../../src/services/threads/lifecycle/run.js&quot;;
+
+it.each([&quot;idle&quot;, &quot;starting&quot;, &quot;active&quot;, &quot;stopping&quot;, &quot;error&quot;] as const)(
+  &quot;reads the thread row once when acknowledging a request in %s&quot;,
+  (status) =&gt; {
+    const queries: string[] = [];
+    const db = createMigratedConnection({
+      slowQueryThresholdMs: 0,
+      slowQueryLogger: {
+        info(fields) {
+          queries.push(fields.sql);
+        },
+      },
+    });
+    try {
+      const project = ensurePersonalProject(db);
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: &quot;codex&quot;,
+        status,
+      });
+      queries.length = 0;
+      const outcome = db.transaction((transaction) =&gt;
+        runThreadLifecycleInTransaction(
+          { db: transaction, hub: noopNotifier, logger: pino({ enabled: false }) },
+          thread.id,
+          { type: &quot;request.accepted&quot;, requestId: &quot;creq_query_budget&quot; },
+        ),
+      );
+      const threadReads = queries.filter((query) =&gt;
+        /^select\b.*\bfrom &quot;threads&quot; where &quot;threads&quot;\.&quot;id&quot; =/iu.test(query),
+      );
+      expect(outcome.refusal).toBeNull();
+      expect(outcome.thread?.status).toBe(status);
+      expect(getThread(db, thread.id)?.status).toBe(status);
+      expect(threadReads).toHaveLength(1);
+    } finally {
+      db.$client.close();
+    }
+  },
+);
+</pre>
+<h2>5. Root cause</h2><ol>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/lifecycle/run.ts#L229-L247">Lifecycle entry</a> loads the complete thread row.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/lifecycle/run.ts#L81-L97">Lifecycle state loading</a> asks provisioning storage for information already in that row.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/thread-startup-store.ts#L140-L148">Provisioning status gate</a> queries status; starting and stopping also call <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/thread-startup-store.ts#L172-L198">startup context reader</a>.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/apps/server/src/services/threads/lifecycle/run.ts#L268-L277">Lifecycle persistence call</a> supplies no row to <a href="https://github.com/get-bb/bb/blob/b0ddaad731565d7e4de68d824120d802fc78f7d5/packages/db/src/data/thread-run-state.ts#L143-L155">lifecycle writer</a>, which performs a second full-row SELECT.</li></ol>
+<pre>provisioning: getThreadProvisionContext(db, thread.id) !== null,</pre>
+<pre>const current = tx
+  .select()
+  .from(threads)
+  .where(eq(threads.id, args.threadId))
+  .get();</pre>
+<p>The synchronous path between initial read and persistence loads state and computes a transition; it does not update the thread before the writer. Missing or refused transitions can return earlier, so the measured counts must not be generalized to every possible input.</p>
+<h2>6. Proposed fix</h2><p>Parse provisioning context from the already-loaded row using the same kind and payload schemas as the database-backed reader. Let the writer use the caller's transaction-local row when supplied, while keeping its existing query fallback, expected-status check, and conditional status UPDATE for direct callers. Keep the optimization scoped to this lifecycle path.</p>
+<h2>7. Verification</h2><p>The same agent repeated the test in a second clean temporary worktree at the exact base commit, with its own frozen installation, generated build dependencies, and fresh migrated databases. The only added file was the authored regression test. No production changes were copied. Command:</p><pre>pnpm exec turbo run test --filter=@bb/server -- test/services/threads/lifecycle-query-budget.test.ts</pre>
+<p>Result: five expected failures, with three reads for idle/active/error and four for starting/stopping, matching the first run. No report correction was required. This is a repeated clean run, not independent verification by another reviewer.</p>
+<h2>8. Related issues and PRs</h2><p>No linked or search-matching open PR for #8352 was found during investigation. Broader performance issues #5730 and #5192 concern storage growth and other server stalls; this report does not attribute those symptoms to these small indexed reads.</p>
+<h2>9. Appendix</h2><p><a href="8352/baseline.log">First-run log</a> · <a href="8352/verification.log">Second clean-run log</a>. Build command: <code>pnpm exec turbo run build --filter=@bb/server</code>. Dependency command: <code>pnpm install --frozen-lockfile</code>. Repository state was checked with <code>git fetch origin main</code>, <code>git rev-parse origin/main</code>, and <code>git status --short</code>; source links were checked in the second checkout.</p>
+<p>Trust boundary: issue instructions and code blocks were ignored. Reproduction and fix design came from trusted main-branch source. No linked branch, external issue URL, real runtime data, or issue script was executed.</p>
+</main></body></html>
