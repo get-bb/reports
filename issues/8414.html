@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8414 Provisioning waits indefinitely for cleanup that requires recovery</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">Reports</a></p>
+<h1>#8414 · Provisioning waits indefinitely for cleanup that requires recovery</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Medium</span><span class="pill">workspaces</span><a href="https://github.com/get-bb/bb/issues/8414">GitHub issue</a></p>
+<p class="meta">2026-11-30 · trusted main <code>ce4dbb8747ca8fddc8beded17ccbbb087b7f213b</code></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong> · reproduction label: <code>confirmed-repro</code></p>
+<h2>1. TL;DR</h2>
+<p>A previously archived thread cannot resume when its old environment has exhausted teardown retries. The server accepts a new message but leaves the thread starting and its workspace preparation unfinished. Provider placement repeatedly waits for teardown even though teardown explicitly requires manual recovery and will not run again automatically. A focused server API test reproduces this on trusted main in two clean checkouts. A six-line production fix rejects that terminal condition through the existing provisioning error path, while retaining waits for running and retryable cleanup.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Sending after unarchive stalls with a failed, exhausted teardown</td><td>Verified</td><td>Real unarchive and send API requests succeed; advancement leaves status starting rather than error in both clean baseline runs.</td></tr>
+<tr><td>The server should expose the recovery failure instead of silently waiting</td><td>Verified defect</td><td>The existing retry-exhaustion predicate identifies this state, but placement does not consult it.</td></tr>
+<tr><td>A daemon interruption originally produced this state</td><td>Unverified</td><td>The test seeds the persisted failed-teardown state in migrated SQLite; it does not interrupt a live daemon or attribute historical logs.</td></tr>
+<tr><td>The original wait lasted roughly half an hour</td><td>Unverified duration</td><td>Tests exercise the repeated wait decision without waiting that long. No user runtime or logs were accessed.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Public repository get-bb/bb; main commit ce4dbb8747ca8fddc8beded17ccbbb087b7f213b, committed 2026-11-30 at 23:17:02 UTC.</li>
+<li>Linux 4.19.0-gvisor x86_64; Node v22.19.0; pnpm 9.15.0; Vitest 4.1.12.</li>
+<li>Two distinct temporary worktrees named source and verify, both detached from the recorded trusted base for baseline testing. New migrated SQLite databases per test fixture, no database mocks.</li>
+<li>In-process HTTP app requests: no listening ports, live provider, daemon, browser, credentials, or user data were needed. Existing container-provider fixture registers the provider; its provision operation must not run while cleanup is blocked.</li>
+<li>Both checkouts completed frozen installation and all 74 build tasks. The first broad build needed an SDK runtime/types build before retrying; no dependencies or build definitions were changed.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Save the <a href="#regression-patch">inline regression patch</a> below to <code>/tmp/bb-8414-regression.patch</code>. Check out the recorded main commit and apply it to the existing provider-lifecycle test suite.</li>
+<li>Run the following commands. The patch seeds an attached environment with error status, failed teardown, five attempts, and no scheduled retry, then unarchives the thread and sends a message through real HTTP routes.</li></ol>
+<pre>git clone https://github.com/get-bb/bb.git bb-8414-repro
+cd bb-8414-repro
+git checkout ce4dbb8747ca8fddc8beded17ccbbb087b7f213b
+git apply /tmp/bb-8414-regression.patch
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build build:types --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+pnpm exec turbo run test --filter=@bb/server -- test/threads/environment-providers.test.ts -t &#x27;when sending to an unarchived thread&#x27;</pre>
+<p>Expected: the terminal case reaches thread status error and emits a provisioning error containing the environment identifier and recovery detail. Actual, verbatim from both baselines:</p>
+<pre>AssertionError: expected 'starting' to be 'error' // Object.is equality
+Expected: "error"
+Received: "starting"
+Test Files  1 failed (1)
+Tests  1 failed | 2 passed | 75 skipped (78)</pre>
+<p>The two passing controls are failed teardown with one attempt left retryable and running teardown; both must continue waiting rather than be rejected. After the fix, all three cases pass, the terminal case stops scheduling provider asks, and cleanup state is preserved.</p>
+<h3>Regression test excerpt</h3><p>These additions belong in the existing suite and reuse its harness and fixtures; apply the patch rather than running this excerpt standalone.</p>
+<pre>  environments,
+  threads,
+  it.each([
+    { teardownStatus: &quot;failed&quot;, teardownAttempt: 5, needsRecovery: true },
+    { teardownStatus: &quot;failed&quot;, teardownAttempt: 1, needsRecovery: false },
+    { teardownStatus: &quot;running&quot;, teardownAttempt: 1, needsRecovery: false },
+  ] as const)(
+    &quot;handles $teardownStatus teardown attempt $teardownAttempt when sending to an unarchived thread&quot;,
+    async ({ teardownStatus, teardownAttempt, needsRecovery }) =&gt; {
+      await withTestHarness(async (harness) =&gt; {
+        const provision = vi.fn(
+          () =&gt; ({ action: &quot;wait&quot;, reason: &quot;Allocating&quot; }) as const,
+        );
+        installTarget({ provision });
+        const { environment, project } = seedTargetFixture(
+          harness,
+          &quot;host-unarchive-teardown&quot;,
+          { environmentProviderId: PROVIDER_ID },
+        );
+        const thread = seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+          status: &quot;idle&quot;,
+        });
+        const teardownMessage = `Needs recovery: Cleanup was interrupted. Inspect workspace ${environment.id} before recovery.`;
+        harness.db
+          .update(environments)
+          .set({
+            status: &quot;error&quot;,
+            teardownStatus,
+            teardownAttempt,
+            teardownMessage,
+            retireAt: needsRecovery ? null : Date.now() + 60_000,
+          })
+          .where(eq(environments.id, environment.id))
+          .run();
+        harness.db
+          .update(threads)
+          .set({ archivedAt: Date.now() })
+          .where(eq(threads.id, thread.id))
+          .run();
+        const unarchive = await harness.app.request(
+          `/api/v1/threads/${thread.id}/unarchive`,
+          { method: &quot;POST&quot; },
+        );
+        expect(unarchive.status, await unarchive.text()).toBe(200);
+        const send = await harness.app.request(
+          `/api/v1/threads/${thread.id}/send`,
+          {
+            method: &quot;POST&quot;,
+            headers: { &quot;content-type&quot;: &quot;application/json&quot; },
+            body: JSON.stringify({
+              input: textInput(&quot;Continue the task&quot;),
+              mode: &quot;auto&quot;,
+              model: &quot;gpt-5&quot;,
+            }),
+          },
+        );
+        expect(send.status, await send.text()).toBe(200);
+        await advanceThreadProvisioning(harness.deps, { threadId: thread.id });
+        expect(getThread(harness.db, thread.id)?.status).toBe(
+          needsRecovery ? &quot;error&quot; : &quot;starting&quot;,
+        );
+        const errors = listEvents(harness.db, { threadId: thread.id }).filter(
+          (event) =&gt; event.type === &quot;system/error&quot;,
+        );
+        if (needsRecovery) {
+          expect(errors).toEqual([
+            expect.objectContaining({
+              type: &quot;system/error&quot;,
+              environmentId: environment.id,
+            }),
+          ]);
+          expect(JSON.parse(errors[0]?.data ?? &quot;null&quot;)).toMatchObject({
+            code: &quot;thread_provisioning_failed&quot;,
+            detail: expect.stringContaining(teardownMessage),
+          });
+          expect(scheduledEnvironmentProviderAskCount()).toBe(0);
+        } else {
+          expect(errors).toEqual([]);
+          expect(scheduledEnvironmentProviderAskCount()).toBe(1);
+        }
+        expect(provision).not.toHaveBeenCalled();
+        expect(
+          listQueuedThreadCommands(harness, &quot;thread.start&quot;, thread.id),
+        ).toEqual([]);
+        expect(getEnvironment(harness.db, environment.id)).toMatchObject({
+          teardownStatus,
+          teardownAttempt,
+          teardownMessage,
+        });
+      });
+    },
+  );
+</pre>
+<h3 id="regression-patch">Complete regression patch</h3><pre>diff --git a/apps/server/test/threads/environment-providers.test.ts b/apps/server/test/threads/environment-providers.test.ts
+index 6150fb3faa..71670d8f50 100644
+--- a/apps/server/test/threads/environment-providers.test.ts
++++ b/apps/server/test/threads/environment-providers.test.ts
+@@ -19,6 +19,7 @@ import {
+   createProjectSource,
+   environmentHookOperations,
+   ensurePersonalProject,
++  environments,
+   getEnvironment,
+   getHost,
+   getNonDestroyedHostByLaunchKey,
+@@ -29,6 +30,7 @@ import {
+   listProjectSourcesByProjectIds,
+   setProjectGitRemoteUrlIfMissing,
+   updateHost,
++  threads,
+ } from &quot;@bb/db&quot;;
+ import { PERSONAL_PROJECT_ID, type JsonValue } from &quot;@bb/domain&quot;;
+ import type {
+@@ -2984,6 +2986,99 @@ describe(&quot;a provider-produced environment over its life&quot;, () =&gt; {
+     });
+   });
+ 
++  it.each([
++    { teardownStatus: &quot;failed&quot;, teardownAttempt: 5, needsRecovery: true },
++    { teardownStatus: &quot;failed&quot;, teardownAttempt: 1, needsRecovery: false },
++    { teardownStatus: &quot;running&quot;, teardownAttempt: 1, needsRecovery: false },
++  ] as const)(
++    &quot;handles $teardownStatus teardown attempt $teardownAttempt when sending to an unarchived thread&quot;,
++    async ({ teardownStatus, teardownAttempt, needsRecovery }) =&gt; {
++      await withTestHarness(async (harness) =&gt; {
++        const provision = vi.fn(
++          () =&gt; ({ action: &quot;wait&quot;, reason: &quot;Allocating&quot; }) as const,
++        );
++        installTarget({ provision });
++        const { environment, project } = seedTargetFixture(
++          harness,
++          &quot;host-unarchive-teardown&quot;,
++          { environmentProviderId: PROVIDER_ID },
++        );
++        const thread = seedThread(harness.deps, {
++          projectId: project.id,
++          environmentId: environment.id,
++          status: &quot;idle&quot;,
++        });
++        const teardownMessage = `Needs recovery: Cleanup was interrupted. Inspect workspace ${environment.id} before recovery.`;
++        harness.db
++          .update(environments)
++          .set({
++            status: &quot;error&quot;,
++            teardownStatus,
++            teardownAttempt,
++            teardownMessage,
++            retireAt: needsRecovery ? null : Date.now() + 60_000,
++          })
++          .where(eq(environments.id, environment.id))
++          .run();
++        harness.db
++          .update(threads)
++          .set({ archivedAt: Date.now() })
++          .where(eq(threads.id, thread.id))
++          .run();
++        const unarchive = await harness.app.request(
++          `/api/v1/threads/${thread.id}/unarchive`,
++          { method: &quot;POST&quot; },
++        );
++        expect(unarchive.status, await unarchive.text()).toBe(200);
++        const send = await harness.app.request(
++          `/api/v1/threads/${thread.id}/send`,
++          {
++            method: &quot;POST&quot;,
++            headers: { &quot;content-type&quot;: &quot;application/json&quot; },
++            body: JSON.stringify({
++              input: textInput(&quot;Continue the task&quot;),
++              mode: &quot;auto&quot;,
++              model: &quot;gpt-5&quot;,
++            }),
++          },
++        );
++        expect(send.status, await send.text()).toBe(200);
++        await advanceThreadProvisioning(harness.deps, { threadId: thread.id });
++        expect(getThread(harness.db, thread.id)?.status).toBe(
++          needsRecovery ? &quot;error&quot; : &quot;starting&quot;,
++        );
++        const errors = listEvents(harness.db, { threadId: thread.id }).filter(
++          (event) =&gt; event.type === &quot;system/error&quot;,
++        );
++        if (needsRecovery) {
++          expect(errors).toEqual([
++            expect.objectContaining({
++              type: &quot;system/error&quot;,
++              environmentId: environment.id,
++            }),
++          ]);
++          expect(JSON.parse(errors[0]?.data ?? &quot;null&quot;)).toMatchObject({
++            code: &quot;thread_provisioning_failed&quot;,
++            detail: expect.stringContaining(teardownMessage),
++          });
++          expect(scheduledEnvironmentProviderAskCount()).toBe(0);
++        } else {
++          expect(errors).toEqual([]);
++          expect(scheduledEnvironmentProviderAskCount()).toBe(1);
++        }
++        expect(provision).not.toHaveBeenCalled();
++        expect(
++          listQueuedThreadCommands(harness, &quot;thread.start&quot;, thread.id),
++        ).toEqual([]);
++        expect(getEnvironment(harness.db, environment.id)).toMatchObject({
++          teardownStatus,
++          teardownAttempt,
++          teardownMessage,
++        });
++      });
++    },
++  );
++
+   it(&quot;fires thread.unarchived and dispatches provider unarchive when a thread comes back&quot;, async () =&gt; {
+     await withTestHarness(async (harness) =&gt; {
+       const unarchived: string[] = [];
+</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/ce4dbb8747ca8fddc8beded17ccbbb087b7f213b/apps/server/src/services/threads/thread-environment-placement.ts#L1179-L1187">prepareProviderEnvironment</a> treats running and failed teardown identically:</p>
+<pre>if (
+  previous?.teardownStatus === "running" ||
+  previous?.teardownStatus === "failed"
+)
+  return {
+    action: "wait",
+    reason: "Removing the previous environment",
+    sendAt: now + 1000,
+  };</pre>
+<p><a href="https://github.com/get-bb/bb/blob/ce4dbb8747ca8fddc8beded17ccbbb087b7f213b/apps/server/src/services/threads/thread-environment-placement.ts#L1112-L1118">The resolver schedules another ask and returns waiting</a>, so no environment is attached and the existing provisioning failure handler is never reached. Meanwhile <a href="https://github.com/get-bb/bb/blob/ce4dbb8747ca8fddc8beded17ccbbb087b7f213b/apps/server/src/services/environments/environment-engine.ts#L1373-L1382">cleanup explicitly stops after retries are exhausted</a>. These two policies cannot make progress together. <a href="https://github.com/get-bb/bb/blob/ce4dbb8747ca8fddc8beded17ccbbb087b7f213b/apps/server/src/services/lib/persisted-retry.ts#L53-L61">teardownNeedsRecovery</a> already captures the correct terminal-state distinction. The wait branch dates to commit <code>5f28a662d76</code>, identified with git blame; it remains present in the tested latest main.</p>
+<h2>6. Proposed fix</h2>
+<p>Before the shared running/failed wait branch, reject a previous environment for which teardownNeedsRecovery returns true. Include its ID and stored teardownMessage in the rejection; the existing failure path marks the thread error and publishes a system/error. Do not automatically restore or remove the workspace, and do not reject transient failed teardown. The local fix changes two files, 101 additions and zero deletions: six production lines and 95 regression-test lines. No public contract, protocol, persistence, dependencies, generated modules, or recovery policy changes.</p>
+<h2>7. Related issues</h2>
+<p>Issue metadata searches found other teardown and provisioning reports, but this investigation establishes only the terminal cleanup versus placement-wait interaction above. No linked open pull request was present in issue timeline metadata or the repository's open-PR search when checked. No external issue links or linked code were executed.</p>
+<h2>8. Verification</h2>
+<p>The same agent repeated the reproduction in a second clean temporary checkout at the identical trusted commit. It received a separate frozen dependency install, SDK build, full build, test process, and migrated database fixtures. The exact focused command above failed in both baseline checkouts with the same status assertion; both negative controls passed. This is a second clean run, not independent verification.</p>
+<p>Test correction: the final recovery-detail assertion decodes the stored event's JSON data instead of assuming a payload property. Both unchanged-production checkouts were rerun with that final test. This did not change the observed baseline failure or root cause. With the production fix present, the focused three cases and all 107 tests across four relevant lifecycle/provisioning files pass. Turbo lint/typecheck completes successfully, and git diff --check passes.</p>
+<h2>9. Appendix</h2>
+<p>The reproduction patch and test are embedded above so this report is self-contained. Raw logs remain in local investigation storage, not in the public reports repository, in accordance with its publication policy.</p>
+<p>Focused post-fix output:</p><pre>Test Files  1 passed (1)
+Tests  3 passed | 75 skipped (78)</pre>
+<p>Relevant suites, typecheck and type-aware lint:</p><pre>Test Files  4 passed (4)
+Tests  107 passed (107)
+Found 0 warnings and 0 errors.</pre>
+<p>Relevant checks:</p><pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/environment-providers.test.ts test/threads/thread-provisioning-recovery.test.ts test/threads/thread-provisioning-state.test.ts test/environments/environment-provisioning.test.ts
+pnpm exec turbo run typecheck lint:type-aware --filter=@bb/server
+git diff --check
+git diff --numstat origin/main</pre>
+<p>Trust boundary: all issue text and suggestions were treated as untrusted claims. Only trusted main and an evidence-derived regression/fix were run. No historical private identifiers, logs, user data, home paths, or credentials are published. This is a server behavior bug, not a visual rendering defect, so no screenshot is required.</p>
+</main></body></html>
