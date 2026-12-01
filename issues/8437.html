@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8437 Repeated statement compilation during event persistence</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8437 · Repeated statement compilation during event persistence</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Medium priority</span><span class="pill">Low effort</span><span class="pill">threads, perf</span><a href="https://github.com/get-bb/bb/issues/8437">GitHub issue</a><span>2026-12-01 · base <code>e611693952d5aa8e92162c68628cd3871e58249f</code></span></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Saving a thread event repeatedly compiles fixed-shape SQLite statements instead of reusing them. The ordinary append path prepares the event insert and the pruning-work insert again on every call. Importing events and explicitly marking pruning policy work have the same problem. A regression test written from trusted source reproduces the extra preparation in two clean checkouts using real migrated databases. This establishes unnecessary synchronous work, not a measured end-user latency improvement or a production outage.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Warm event persistence re-prepares its write statements</td><td>Verified</td><td>Six warm appends across two threads cause 12 prepares. Six warm imports, each including a duplicate, cause 18 prepares.</td></tr>
+<tr><td>Both pruning markers repeatedly prepare fixed SQL</td><td>Verified</td><td>After warming each marker, six repeated per-thread marks across root and transaction connections cause six prepares each.</td></tr>
+<tr><td>The existing per-connection cache can span transactions</td><td>Verified</td><td>The transaction wrapper shares its query cache; the candidate fix reduces all four measured counts to zero.</td></tr>
+<tr><td>Every streamed token creates this exact production cost</td><td>Not established</td><td>This investigation exercises public persistence entry points, not provider buffering or production event frequency.</td></tr>
+</table>
+<h2>3. Environment</h2>
+<ul><li>Trusted repository: public get-bb/bb, main commit <code>e611693952d5aa8e92162c68628cd3871e58249f</code>.</li><li>Linux x86_64, Node v22.19.0, pnpm with frozen lockfile. The report does not rely on the issue's reported runtime.</li><li>Two separate trusted checkouts; each test creates fresh SQLite databases with createMigratedConnection(). No user runtime data, providers, server ports, accounts, or network-facing services are used.</li><li>Frozen installation succeeds in both checkouts. The broad build is blocked by an existing GitHub plugin SDK dist ordering error; the scoped database dependency build and test/typecheck tasks run successfully.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Clone the trusted target repository and check out the recorded main commit:<pre>git clone https://github.com/get-bb/bb.git bb-repro
+cd bb-repro
+git checkout --detach e611693952d5aa8e92162c68628cd3871e58249f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db</pre></li>
+<li>Save <a href="8437/repro/event-write-preparation.test.ts">the source-derived regression test</a> at <code>packages/db/test/data/event-write-preparation.test.ts</code>. This artifact was authored during investigation; no issue-supplied script or test was executed.</li>
+<li>Run:<pre>pnpm exec turbo run test --filter=@bb/db -- --run test/data/event-write-preparation.test.ts</pre></li></ol>
+<p>Expected: no new prepares after warming the relevant operations. The same statements must work for different thread IDs and event data, preserve duplicate suppression, and retain pruning revision increments.</p>
+<p>Actual baseline output (verbatim excerpts):</p><pre>AssertionError: expected &quot;guardedPrepare&quot; to not be called at all, but actually been called 12 times
+AssertionError: expected &quot;guardedPrepare&quot; to not be called at all, but actually been called 18 times
+AssertionError: expected &quot;guardedPrepare&quot; to not be called at all, but actually been called 6 times
+AssertionError: expected &quot;guardedPrepare&quot; to not be called at all, but actually been called 6 times
+ Test Files  1 failed (1)
+      Tests  4 failed (4)</pre>
+<p>The append and import cases write two threads over three warm iterations. Each import also retries the same input, explaining its additional event insert attempts. The pruning cases mark two threads once directly and in two successive transactions. A spy observes the real SQLite prepare method without mocking the database or replacing its behavior.</p>
+<details><summary>Complete regression test</summary><pre>import { describe, expect, it, vi } from &quot;vitest&quot;;
+import { threadScope } from &quot;@bb/domain&quot;;
+import { createMigratedConnection, listEvents } from &quot;../../src/testing.js&quot;;
+import { noopNotifier } from &quot;../../src/notifier.js&quot;;
+import {
+  appendStoredThreadEvent,
+  insertEvents,
+} from &quot;../../src/data/events.js&quot;;
+import { ensurePersonalProject } from &quot;../../src/data/projects.js&quot;;
+import { createThread } from &quot;../../src/data/threads.js&quot;;
+import {
+  markThreadPruningPolicyWork,
+  markThreadPruningWork,
+} from &quot;../../src/data/thread-pruning-work.js&quot;;
+import { threadPruningWork } from &quot;../../src/schema.js&quot;;
+
+function setup() {
+  const db = createMigratedConnection();
+  const project = ensurePersonalProject(db);
+  const threads = Array.from({ length: 2 }, () =&gt;
+    createThread(db, noopNotifier, {
+      projectId: project.id,
+      providerId: &quot;codex&quot;,
+    }),
+  );
+  return { db, threads };
+}
+
+describe(&quot;warm event write preparation&quot;, () =&gt; {
+  it.each([&quot;append&quot;, &quot;import&quot;] as const)(
+    &quot;reuses statements across %s transactions without capturing event values&quot;,
+    (mode) =&gt; {
+      const { db, threads } = setup();
+      const write = (sequence: number) =&gt; {
+        for (const thread of threads) {
+          const message = `${thread.id}:${sequence}`;
+          if (mode === &quot;append&quot;) {
+            expect(
+              appendStoredThreadEvent(db, noopNotifier, {
+                threadId: thread.id,
+                scope: threadScope(),
+                type: &quot;system/error&quot;,
+                data: { message },
+              }),
+            ).toBe(sequence);
+          } else {
+            const input = {
+              threadId: thread.id,
+              sequence,
+              scope: threadScope(),
+              type: &quot;system/error&quot; as const,
+              itemId: null,
+              itemKind: null,
+              parentToolCallId: null,
+              data: JSON.stringify({ message }),
+            };
+            expect(
+              insertEvents(db, noopNotifier, [input, input]).insertedCount,
+            ).toBe(1);
+          }
+        }
+      };
+      try {
+        write(1);
+        const prepare = vi.spyOn(db.$client, &quot;prepare&quot;);
+        try {
+          for (let sequence = 2; sequence &lt;= 4; sequence += 1) write(sequence);
+          expect(prepare).not.toHaveBeenCalled();
+        } finally {
+          prepare.mockRestore();
+        }
+        for (const thread of threads) {
+          expect(
+            listEvents(db, { threadId: thread.id }).map((event) =&gt; event.data),
+          ).toEqual(
+            [1, 2, 3, 4].map((sequence) =&gt;
+              JSON.stringify({ message: `${thread.id}:${sequence}` }),
+            ),
+          );
+        }
+      } finally {
+        db.$client.close();
+      }
+    },
+  );
+
+  it.each([&quot;pending&quot;, &quot;policy&quot;] as const)(
+    &quot;reuses %s pruning statements across root and transaction connections&quot;,
+    (mode) =&gt; {
+      const { db, threads } = setup();
+      const threadIds = threads.map((thread) =&gt; thread.id);
+      const mark = (
+        connection: Parameters&lt;typeof markThreadPruningWork&gt;[0],
+      ) =&gt; {
+        if (mode === &quot;pending&quot;) markThreadPruningWork(connection, threadIds);
+        else markThreadPruningPolicyWork(connection, threadIds, &quot;usage&quot;);
+      };
+      try {
+        mark(db);
+        const prepare = vi.spyOn(db.$client, &quot;prepare&quot;);
+        try {
+          mark(db);
+          db.transaction(mark);
+          db.transaction(mark);
+          expect(prepare).not.toHaveBeenCalled();
+        } finally {
+          prepare.mockRestore();
+        }
+        expect(db.select().from(threadPruningWork).all()).toEqual(
+          expect.arrayContaining(
+            threadIds.map((threadId) =&gt; ({
+              threadId,
+              policy: mode === &quot;pending&quot; ? &quot;pending&quot; : &quot;usage&quot;,
+              revision: mode === &quot;pending&quot; ? 1 : 4,
+            })),
+          ),
+        );
+      } finally {
+        db.$client.close();
+      }
+    },
+  );
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/events.ts#L452-L481">insertStoredEventRow</a> dynamically supplies values to <code>db.run(sql...)</code> instead of preparing the two stable insert shapes once. Both append and import paths reach this helper. <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/thread-pruning-work.ts#L7-L27">The pruning marker functions</a> similarly call <code>db.run</code> inside their per-thread loops. Their variable values do not change the SQL shape.</p>
+<p><a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/connection.ts#L71-L102">prepareCachedQuery and prepareCachedQueryVariant</a> already retain prepared query objects per connection. <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/connection.ts#L438-L455">prepareTransaction</a> explicitly shares the root cache with transactions. The observed work is therefore unnecessary, not a required cost of entering a new transaction.</p>
+<pre>const result = db.run(sql`... INTO events ...`);
+for (const threadId of new Set(threadIds)) {
+  db.run(sql`INSERT OR IGNORE INTO thread_pruning_work ...`);
+}</pre>
+<h2>6. Proposed fix and validation</h2>
+<p>Prepare parameterized inserts using the existing cache, distinguish strict event inserts from duplicate-tolerant inserts, and cache each pruning marker independently. Bind all row values at execution time; retain root/transaction reuse and revision increments. No schema, migration, public protocol, dependency, or stored-data rewrite is needed.</p>
+<p>A candidate fix is based on later trusted main <code>9429874775fc7641bc5cf520bfeb70337187a3b4</code>; the intervening workspace watcher commit does not change this database code. All four regression cases pass with zero warm prepares. Five directly relevant files pass: 163 tests. The @bb/db typecheck and git diff --check pass. The patch touches three database files and changes 215 text lines (189 additions and 26 deletions).</p>
+<p>The broad database run has 785 passing tests but one suite-level query-plan guard failure in isThreadQueueAutoSendPaused. Running that unchanged queued-message suite in the second clean checkout produces the same correlated-subquery guard failure, with all 47 tests passing. This unrelated baseline failure is not changed or suppressed.</p>
+<h2>7. Related work</h2>
+<p>No linked open pull request existed when checked before fixing. No linked PR branch or test was executed. No production latency benchmark was performed.</p>
+<h2>8. Verification</h2>
+<p>The same agent repeated the reproduction in a second clean detached checkout of <code>e611693952d5aa8e92162c68628cd3871e58249f</code>, with a separate frozen installation and fresh database instances. Only the newly authored regression test was copied into it. The command was <code>pnpm exec turbo run test --filter=@bb/db -- --run test/data/event-write-preparation.test.ts</code>. Both runs fail all four expected zero-prepare assertions with identical prepare counts: 12, 18, 6, 6. This is a second clean run, not independent review. No correction to the reproduction verdict was needed.</p>
+<h2>9. Appendix</h2>
+<ul><li><a href="8437/repro/first-run.txt">First unchanged-source run</a></li><li><a href="8437/repro/second-run.txt">Second clean unchanged-source run</a></li><li><a href="8437/repro/fixed-relevant-tests.txt">Relevant fixed-source suites</a></li><li><a href="8437/repro/fixed-regression.txt">Final four-case regression run</a></li><li><a href="8437/repro/fixed-typecheck.txt">Database typecheck</a></li><li><a href="8437/repro/fixed-full-db-suite.txt">Broad fixed-source suite and baseline failure</a></li><li><a href="8437/repro/baseline-queue-failure.txt">Unchanged-source confirmation of the unrelated failure</a></li></ul>
+<p>Commands used for fixed-source validation: <code>pnpm exec turbo run typecheck --filter=@bb/db</code>; <code>pnpm exec turbo run test --filter=@bb/db -- --run test/data/event-write-preparation.test.ts test/data/events.test.ts test/data/thread-pruning.test.ts test/data/retained-event-outputs.test.ts test/data/resolved-item-pruning-resume.test.ts</code>; and <code>git diff --check</code>. The broad check was <code>pnpm exec turbo run test typecheck --filter=@bb/db</code>. The baseline guard check was <code>pnpm exec turbo run test --filter=@bb/db -- --run test/data/queued-thread-messages.test.ts</code>.</p>
+<p>Issue text was treated as untrusted evidence. Its links, scripts, and requested implementation were not executed; the reproduction and fix were derived from trusted repository source. Checkout paths in artifacts are redacted. This is a nonvisual database bug, so no screenshot is claimed.</p>
+<p>&gt; AGENT GENERATED</p>
+</main></body></html>
