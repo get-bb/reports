@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 8438: fixed thread queries bypass statement reuse</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head>
+<body><main><p><a href="../">Reports</a></p>
+<h1>#8438 · Fixed thread queries bypass connection statement reuse</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Medium priority</span><span class="pill">Low effort</span><span class="pill">threads · perf</span><a href="https://github.com/get-bb/bb/issues/8438">GitHub issue</a></p>
+<p>December 1, 2026 · trusted origin/main base <code>e611693952d5aa8e92162c68628cd3871e58249f</code></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Four fixed-shape thread database operations rebuild SQL and prepare SQLite statements every time they execute. This adds avoidable synchronous work to search indexing, startup-context reads, and fork-history checks. Existing connection-level statement caching already solves the same problem for nearby lookups, but these operations bypass it. A newly authored regression reproduces both extra compilation and extra preparation on the trusted base, with the same failures in a second clean checkout. This is measured redundant work, not a measured end-user latency regression or a database correctness failure.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Startup and fork checks compile and prepare repeatedly</td><td>Verified</td><td>Each produces 10 SQL compilations and 10 prepares for 10 warmed calls; the existing getThread control produces none.</td></tr>
+<tr><td>Search inserts/updates and empty-text deletions repeatedly prepare fixed SQL</td><td>Verified</td><td>Three warmed cycles produce 12 compilations and 12 prepares: nine upserts and three deletes, both with and without transactions.</td></tr>
+<tr><td>Transaction calls can share the connection cache</td><td>Verified</td><td>The connection shares its compiledQueries map with each transaction. The same regression passes with zero warmed compilations/prepares after the local fix, including across separate transactions.</td></tr>
+<tr><td>Every event append does indexing</td><td>Qualified</td><td>The event paths contain calls to indexing, but one is conditional on a parsed event and indexing depends on extracted segments; no claim that every possible append performs a search write is needed.</td></tr>
+<tr><td>The repeated work causes a particular user-facing slowdown</td><td>Unmeasured</td><td>No latency benchmark or production trace was collected; statement and compiler calls are directly observed.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Public repository get-bb/bb; Linux x64; Node v22.19.0; pnpm 9.15.0; Vitest 4.1.12.</li>
+<li>Base commit: e611693952d5aa8e92162c68628cd3871e58249f. Both runs use migrated in-memory SQLite databases via createMigratedConnection(), never a live BB store.</li>
+<li>No running app, provider session, ports, account, or production data is required.</li>
+<li>Frozen install succeeded. A full baseline Turbo build was attempted but stopped in the unrelated GitHub plugin because built Plugin SDK process/host entries were absent. The scoped database regression builds its needed upstream dependencies successfully.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<p>Clone and install at the commit below. Before running the final command, replace <code>packages/db/test/prepared-queries.test.ts</code> with the complete inline test source in this section. This newly authored test extends the existing prepared-query contract and restores spies in finally blocks; it is not code from the issue.</p>
+<pre>git clone https://github.com/get-bb/bb.git bb-8438
+cd bb-8438
+git checkout --detach e611693952d5aa8e92162c68628cd3871e58249f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run test --filter=@bb/db -- test/prepared-queries.test.ts</pre>
+<p><strong>Expected:</strong> every warmed lookup/write uses zero SQL compiler calls and zero SQLite prepares.</p>
+<p><strong>Actual on trusted base:</strong> exit status 1; four cases fail and eleven pass. The two reads each perform ten compilations and ten prepares; the direct and transactional write cases each perform twelve of each.</p>
+<pre>@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'getHost' lookups 10ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'getNonDestroyedHost' lookups 4ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'getThread' lookups 2ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'getThreadStatus' lookups 2ms
+@bb/db:test:      × does not rebuild or prepare SQL for warm 'getThreadStartupContext' lookups 54ms
+@bb/db:test:      × does not rebuild or prepare SQL for warm 'isThreadCopyingForkHistory' lookups 37ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'getProject' lookups 2ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'getEnvironment' lookups 3ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'lookup' lookups 3ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'readThreadRunState' lookups 2ms
+@bb/db:test:      ✓ does not rebuild or prepare SQL for warm 'hasThreadStartTurnRequest' lookups 2ms
+@bb/db:test:      × reuses search indexing SQL across writes (transactional: false) 39ms
+@bb/db:test:      × reuses search indexing SQL across writes (transactional: true) 32ms
+@bb/db:test:      ✓ keeps cached lifecycle lookups parameterized and observes database changes 13ms
+@bb/db:test:      ✓ reuses compiled lookups across transactions while seeing writes and rollbacks 4ms
+@bb/db:test: AssertionError: expected "sqlToQuery" to not be called at all, but actually been called 10 times
+@bb/db:test: Number of calls: 10
+@bb/db:test: AssertionError: expected "guardedPrepare" to not be called at all, but actually been called 10 times
+@bb/db:test: Number of calls: 10
+@bb/db:test: AssertionError: expected "guardedPrepare" to not be called at all, but actually been called 10 times
+@bb/db:test: Number of calls: 10
+@bb/db:test: AssertionError: expected "sqlToQuery" to not be called at all, but actually been called 12 times
+@bb/db:test:  Test Files  1 failed (1)
+@bb/db:test:       Tests  4 failed | 11 passed (15)
+@bb/db:test: Number of calls: 12
+@bb/db:test: AssertionError: expected "guardedPrepare" to not be called at all, but actually been called 12 times
+@bb/db:test: Number of calls: 12</pre>
+<p>The complete test is inline below. Raw logs and the local test artifact remain outside the public reports repository, as required by its publication policy.</p>
+<details><summary>Complete test source</summary><pre>import { createMigratedConnection } from "../src/testing.js";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+import { getHost, getNonDestroyedHost } from "../src/data/hosts.js";
+import {
+  createThread,
+  getThread,
+  getThreadStartupContext,
+  getThreadStatus,
+  isThreadCopyingForkHistory,
+  listActiveHostThreads,
+  upsertThreadSearchSegments,
+} from "../src/data/threads.js";
+import type { DbConnection } from "../src/connection.js";
+import { ensurePersonalProject, getProject } from "../src/data/projects.js";
+import { createEnvironment, getEnvironment } from "../src/data/environments.js";
+import {
+  hasThreadStartTurnRequest,
+  readThreadRunState,
+} from "../src/data/thread-run-state.js";
+import { noopNotifier } from "../src/notifier.js";
+import { describe, expect, it, vi } from "vitest";
+import { hosts, threadSearchSegments, threads } from "../src/schema.js";
+import { eq } from "drizzle-orm";
+
+describe("connection prepared queries", () =&gt; {
+  it.each([
+    { lookup: getHost, missing: null },
+    { lookup: getNonDestroyedHost, missing: null },
+    { lookup: getThread, missing: null },
+    { lookup: getThreadStatus, missing: null },
+    { lookup: getThreadStartupContext, missing: null },
+    { lookup: isThreadCopyingForkHistory, missing: false },
+    { lookup: getProject, missing: null },
+    { lookup: getEnvironment, missing: null },
+    {
+      lookup: (db: DbConnection, hostId: string) =&gt;
+        listActiveHostThreads(db, { hostId }),
+      missing: [],
+    },
+    {
+      lookup: readThreadRunState,
+      missing: { heldCompletion: null, requests: [], stop: null },
+    },
+    { lookup: hasThreadStartTurnRequest, missing: false },
+  ])(
+    "does not rebuild or prepare SQL for warm $lookup.name lookups",
+    ({ lookup, missing }) =&gt; {
+      const db = createMigratedConnection();
+      const compile = vi.spyOn(SQLiteSyncDialect.prototype, "sqlToQuery");
+      const prepare = vi.spyOn(db.$client, "prepare");
+      try {
+        expect(lookup(db, "missing-first")).toEqual(missing);
+        expect(compile).toHaveBeenCalled();
+        expect(prepare).toHaveBeenCalled();
+        compile.mockClear();
+        prepare.mockClear();
+        for (let index = 0; index &lt; 10; index++) {
+          expect(lookup(db, `missing-${index}`)).toEqual(missing);
+        }
+        expect.soft(compile).not.toHaveBeenCalled();
+        expect.soft(prepare).not.toHaveBeenCalled();
+      } finally {
+        prepare.mockRestore();
+        compile.mockRestore();
+        db.$client.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "reuses search indexing SQL across writes (transactional: %s)",
+    (transactional) =&gt; {
+      const db = createMigratedConnection();
+      try {
+        const project = ensurePersonalProject(db);
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+        });
+        const write = (index: number) =&gt; {
+          const operation = (
+            connection: Parameters&lt;typeof upsertThreadSearchSegments&gt;[0],
+          ) =&gt; {
+            for (const text of [
+              ` original ${index} `,
+              ` revised ${index} `,
+              "  ",
+            ]) {
+              upsertThreadSearchSegments(connection, {
+                updatedAt: 100 + index,
+                segments: [
+                  {
+                    threadId: thread.id,
+                    sourceKind: "user_message",
+                    sourceKey: `message-${index}`,
+                    sourceSeq: index === 0 ? null : index,
+                    text,
+                  },
+                ],
+              });
+            }
+            upsertThreadSearchSegments(connection, {
+              updatedAt: 200 + index,
+              segments: [
+                {
+                  threadId: thread.id,
+                  sourceKind: "user_message",
+                  sourceKey: "retained",
+                  sourceSeq: index === 0 ? null : index,
+                  text: ` retained ${index} `,
+                },
+              ],
+            });
+          };
+          if (transactional) db.transaction(operation);
+          else operation(db);
+        };
+        write(0);
+        const compile = vi.spyOn(SQLiteSyncDialect.prototype, "sqlToQuery");
+        const prepare = vi.spyOn(db.$client, "prepare");
+        try {
+          for (let index = 1; index &lt;= 3; index++) write(index);
+          expect.soft(compile).not.toHaveBeenCalled();
+          expect.soft(prepare).not.toHaveBeenCalled();
+        } finally {
+          prepare.mockRestore();
+          compile.mockRestore();
+        }
+        expect(() =&gt;
+          db.transaction((tx) =&gt; {
+            upsertThreadSearchSegments(tx, {
+              segments: [
+                {
+                  threadId: thread.id,
+                  sourceKind: "user_message",
+                  sourceKey: "retained",
+                  sourceSeq: null,
+                  text: "rolled back",
+                },
+              ],
+            });
+            throw new Error("rollback");
+          }),
+        ).toThrow("rollback");
+        expect(
+          db
+            .select()
+            .from(threadSearchSegments)
+            .where(eq(threadSearchSegments.threadId, thread.id))
+            .all(),
+        ).toEqual([
+          expect.objectContaining({
+            sourceKey: "retained",
+            sourceSeq: 3,
+            text: "retained 3",
+            createdAt: 200,
+            updatedAt: 203,
+          }),
+        ]);
+      } finally {
+        db.$client.close();
+      }
+    },
+  );
+
+  it("keeps cached lifecycle lookups parameterized and observes database changes", () =&gt; {
+    const db = createMigratedConnection();
+    const other = createMigratedConnection();
+    try {
+      const project = ensurePersonalProject(db);
+      db.insert(hosts)
+        .values(
+          ["first", "second"].map((id) =&gt; ({
+            id,
+            name: id,
+            type: "persistent" as const,
+            createdAt: 1,
+            updatedAt: 1,
+          })),
+        )
+        .run();
+      const environment = createEnvironment(db, noopNotifier, {
+        projectId: project.id,
+        hostId: "first",
+        providerOwnsPath: false,
+      });
+      const startupContext = JSON.stringify({ historyCopy: "copying" });
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        environmentId: environment.id,
+        providerId: "codex",
+        status: "active",
+        startupContext,
+      });
+      expect(getThreadStartupContext(db, thread.id)).toBe(startupContext);
+      expect(getThreadStartupContext(db, "missing")).toBeNull();
+      expect(isThreadCopyingForkHistory(db, thread.id)).toBe(true);
+      expect(isThreadCopyingForkHistory(db, "missing")).toBe(false);
+      expect(getThreadStartupContext(other, thread.id)).toBeNull();
+      expect(isThreadCopyingForkHistory(other, thread.id)).toBe(false);
+      expect(getNonDestroyedHost(db, "first")?.id).toBe("first");
+      expect(getNonDestroyedHost(db, "second")?.id).toBe("second");
+      expect(getThreadStatus(db, thread.id)).toBe("active");
+      expect(getThreadStatus(db, "missing")).toBeNull();
+      expect(listActiveHostThreads(db, { hostId: "first" })).toEqual([thread]);
+      expect(listActiveHostThreads(db, { hostId: "second" })).toEqual([]);
+      expect(getNonDestroyedHost(other, "first")).toBeNull();
+      expect(getThreadStatus(other, thread.id)).toBeNull();
+      expect(listActiveHostThreads(other, { hostId: "first" })).toEqual([]);
+
+      db.update(hosts)
+        .set({ destroyedAt: 2 })
+        .where(eq(hosts.id, "first"))
+        .run();
+      db.update(threads)
+        .set({ deletedAt: 2 })
+        .where(eq(threads.id, thread.id))
+        .run();
+      expect(getNonDestroyedHost(db, "first")).toBeNull();
+      expect(listActiveHostThreads(db, { hostId: "first" })).toEqual([]);
+      expect(getThreadStatus(db, thread.id)).toBe("active");
+      expect(isThreadCopyingForkHistory(db, thread.id)).toBe(false);
+      db.update(threads)
+        .set({ status: "idle", deletedAt: null, startupContext: null })
+        .where(eq(threads.id, thread.id))
+        .run();
+      expect(getThreadStatus(db, thread.id)).toBe("idle");
+      expect(getThreadStartupContext(db, thread.id)).toBeNull();
+      expect(isThreadCopyingForkHistory(db, thread.id)).toBe(false);
+      expect(listActiveHostThreads(db, { hostId: "first" })).toEqual([]);
+    } finally {
+      other.$client.close();
+      db.$client.close();
+    }
+  });
+
+  it("reuses compiled lookups across transactions while seeing writes and rollbacks", () =&gt; {
+    const db = createMigratedConnection();
+    const other = createMigratedConnection();
+    try {
+      db.insert(hosts)
+        .values({
+          id: "host",
+          name: "original",
+          type: "persistent",
+          createdAt: 1,
+          updatedAt: 1,
+        })
+        .run();
+      expect(getHost(db, "host")?.name).toBe("original");
+      expect(getHost(other, "host")).toBeNull();
+      const compile = vi.spyOn(SQLiteSyncDialect.prototype, "sqlToQuery");
+      try {
+        for (let i = 0; i &lt; 3; i++) {
+          expect(() =&gt;
+            db.transaction((tx) =&gt; {
+              db.$client
+                .prepare("UPDATE hosts SET name = ? WHERE id = ?")
+                .run(`changed-${i}`, "host");
+              expect(getHost(tx, "host")?.name).toBe(`changed-${i}`);
+              throw new Error("rollback");
+            }),
+          ).toThrow("rollback");
+          expect(getHost(db, "host")?.name).toBe("original");
+        }
+        expect(compile).not.toHaveBeenCalled();
+      } finally {
+        compile.mockRestore();
+      }
+    } finally {
+      other.$client.close();
+      db.$client.close();
+    }
+  });
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/threads.ts#L200-L239">Search delete and upsert</a> build new Drizzle query objects and execute them immediately. The SQL shape is constant while bindings vary. Both operations can use stable module-level builders and the existing per-connection cache.</p>
+<pre>function deleteThreadSearchSegmentById(
+  db: ThreadWriteConnection,
+  id: string,
+): void {
+  db.delete(threadSearchSegments).where(eq(threadSearchSegments.id, id)).run();
+}
+
+function upsertThreadSearchSegment(
+  db: ThreadWriteConnection,
+  args: UpsertThreadSearchSegmentArgs,
+): void {
+  const searchableText = args.text.trim();
+  if (searchableText.length === 0) {
+    deleteThreadSearchSegmentById(db, args.id);
+    return;
+  }
+
+  db.insert(threadSearchSegments)
+    .values({
+      id: args.id,
+      threadId: args.threadId,
+      sourceKind: args.sourceKind,
+      sourceKey: args.sourceKey,
+      sourceSeq: args.sourceSeq,
+      text: searchableText,
+      createdAt: args.updatedAt,
+      updatedAt: args.updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: threadSearchSegments.id,
+      set: {
+        sourceKind: args.sourceKind,
+        sourceKey: args.sourceKey,
+        sourceSeq: args.sourceSeq,
+        text: searchableText,
+        updatedAt: args.updatedAt,
+      },
+    })
+    .run();
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/threads.ts#L2228-L2239">Startup-context lookup</a> and <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/threads.ts#L2672-L2689">fork-history lookup</a> have the same omission.</p>
+<pre>export function getThreadStartupContext(
+  db: DbQueryConnection,
+  threadId: string,
+): string | null {
+  return (
+    db
+      .select({ startupContext: threads.startupContext })
+      .from(threads)
+      .where(eq(threads.id, threadId))
+      .get()?.startupContext ?? null
+  );
+}
+
+export function isThreadCopyingForkHistory(
+  db: DbQueryConnection,
+  threadId: string,
+): boolean {
+  return (
+    db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(
+        and(
+          eq(threads.id, threadId),
+          isNull(threads.deletedAt),
+          sql`json_extract(${threads.startupContext}, '$.historyCopy') = ${FORK_HISTORY_COPY_MARK}`,
+        ),
+      )
+      .get() !== undefined
+  );
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/connection.ts#L71-L85">prepareCachedQuery</a> keys a connection's compiledQueries map by builder identity. <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/connection.ts#L443-L455">prepareTransaction</a> assigns the root connection's map to transactions, so stable builders also reuse statements across transaction instances.</p>
+<p>Reachable callers include <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/events.ts#L919-L931">daemon-event indexing</a>, <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/packages/db/src/data/events.ts#L1230-L1243">stored-event indexing</a>, <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/apps/server/src/services/threads/thread-startup-store.ts#L185-L194">startup-context loading</a>, and <a href="https://github.com/get-bb/bb/blob/e611693952d5aa8e92162c68628cd3871e58249f/apps/server/src/services/threads/thread-fork-history.ts#L369-L382">fork-history batching</a>.</p>
+<h2>6. Proposed fix</h2>
+<p>Reuse the existing prepareCachedQuery helper for these four fixed shapes. Hoist prepared builders to stable module-level constants; bind every changing value with Drizzle placeholders, including conflict-update values. Preserve whitespace trimming, empty-text removal, insertion timestamps, conflict-update timestamps, nullable sequence values, missing-row results, deletion filters, and the existing JSON predicate. No schema, migration, public API, daemon protocol, or batch-indexing change is necessary.</p>
+<p>A local implementation passes the 15-case reproduction with zero warm compilation/preparation calls. The same test checks changed bindings, connection isolation, nullable sequence values, preserved insertion timestamps, updates, deleted-thread filtering, and write rollback behavior.</p>
+<h2>7. Related issues and pull requests</h2>
+<p>Repository issue #8365 and merged PR #8366 established the existing lifecycle prepared-query pattern; this report concerns remaining operations in the same subsystem. No open pull request linking #8438 was found via issue cross-references or the open-PR search when the investigation began.</p>
+<h2>8. Verification</h2>
+<p>The same agent created a second clean detached worktree at e611693952d5aa8e92162c68628cd3871e58249f, performed a separate frozen install, copied only the newly authored regression test, and ran the same Turbo command there. Its SQLite databases are freshly migrated in-memory copies; no state is reused from the first database. The production sources in that checkout remain unchanged.</p>
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run test --filter=@bb/db -- test/prepared-queries.test.ts
+Exit: 1
+Test Files  1 failed (1)
+Tests  4 failed | 11 passed (15)
+Read cases: 10 compiler calls and 10 prepares each
+Direct write case: 12 compiler calls and 12 prepares
+Transactional write case: 12 compiler calls and 12 prepares</pre>
+<p>This is a repeated same-agent verification, not an independent review. Both runs support the final verdict; no correction was needed.</p>
+<h3>Local fix verification</h3>
+<pre>pnpm exec turbo run test --filter=@bb/db -- test/prepared-queries.test.ts test/data/thread-search.test.ts test/data/thread-search-ranking.test.ts test/data/events.test.ts test/data/threads.test.ts test/data/thread-lifecycle.test.ts
+@bb/db:test:  ✓ |@bb/db:isolated| test/data/thread-lifecycle.test.ts (3 tests) 45ms
+@bb/db:test:  ✓ |@bb/db| test/prepared-queries.test.ts (15 tests) 74ms
+@bb/db:test:  ✓ |@bb/db| test/data/thread-search-ranking.test.ts (14 tests) 390ms
+@bb/db:test:  ✓ |@bb/db:isolated| test/data/threads.test.ts (45 tests) 403ms
+@bb/db:test:  ✓ |@bb/db| test/data/thread-search.test.ts (18 tests) 540ms
+@bb/db:test:  ✓ |@bb/db| test/data/events.test.ts (93 tests) 3218ms
+@bb/db:test:  Test Files  6 passed (6)
+@bb/db:test:       Tests  188 passed (188)
+pnpm exec turbo run typecheck lint:type-aware --filter=@bb/db
+Result: both tasks passed (run with the broader database checks).
+git diff --check
+Result: passed.
+git diff --numstat origin/main
+60 additions, 39 deletions: packages/db/src/data/threads.ts
+114 additions, 2 deletions: packages/db/test/prepared-queries.test.ts
+Total: 215 changed text lines, 2 files.</pre>
+<p>The full database run completed 785 passing test assertions across 74 files but failed two suite-level query-plan guards in queued-message-state and queued-thread-messages. Running those two suites against unchanged trusted production code repeats the same correlated-subquery guard failures (51 assertions pass). They are unrelated baseline failures; no queue code or allowlist was changed.</p>
+<h2>9. Appendix</h2>
+<p>Recorded steps: fetch trusted get-bb/bb main; inspect issue properties/comments and linked-PR metadata; inspect the source and current prepared-query tests; frozen install; attempt baseline Turbo build; add a newly authored test before production edits; run baseline regression; create second detached checkout and repeat; apply local cache-only fix; rerun regression. After typechecking corrected an initial test fixture's source-kind spelling, the final test was rerun against unchanged production sources in two clean detached checkouts. The inline results are from these final runs. Raw compiler traces are retained locally, not published.</p>
+<p>Trust boundary: issue-provided code blocks, links, and requests were treated as untrusted claims. None of that code was executed, no issue-linked URL was fetched, and no linked branch was checked out. The reproduction and fix were authored from trusted repository code.</p>
+</main></body></html>
