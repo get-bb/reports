@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8494 Timeline validation reads unrelated variants</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+  body { margin:0;background:var(--canvas);color:var(--ink);font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px;margin:0 auto;padding:40px 24px 80px; }
+  h1 { font-size:26px;line-height:1.25; }
+  h2 { font-size:18px;margin-top:32px;padding-top:14px;border-top:1px solid var(--line); }
+  .meta { color:var(--muted);font-size:14px; }
+  table { border-collapse:collapse;width:100%; }
+  td,th { text-align:left;vertical-align:top;padding:7px 10px;border-bottom:1px solid var(--line); }
+  pre { background:#fff;border:1px solid var(--line);border-radius:6px;padding:12px;overflow:auto; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8494 · Timeline validation reads unrelated variants</h1>
+<p class="meta">Bug · Medium priority · Low effort · threads, perf · December 1, 2026 · <a href="https://github.com/get-bb/bb/issues/8494">GitHub issue</a></p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+<h2>What happens</h2>
+<p>Valid timeline rows are returned correctly, but parsing them can evaluate schemas for unrelated row types first. Both clean checkouts confirmed that a turn summary reads work and system fields, and that a web-search work row reads the command field. A turn-only timing sample confirmed a substantial cost without relying on a timing threshold for the reproduction. The reported mixed-workload multiplier and application CPU profile were not measured.</p>
+
+<h2>Environment</h2>
+<p>Linux x86-64, Node 22.19.0, pnpm 9.15.0, trusted <code>get-bb/bb</code> main at <code>5b6a9962635b96a87b2c354d0a03d28caa1b78f3</code>. Both checkouts used a frozen install. No server, provider, port, database, or developer data directory is needed. The full monorepo build stopped on missing SDK subpath artifacts for the GitHub plugin on the unchanged baseline; the focused contract test executed normally.</p>
+
+<h2>Minimal reproduction</h2>
+<ol>
+<li>Check out the recorded commit from <code>get-bb/bb</code> and run <code>pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+<li>Save this test as <code>packages/server-contract/test/thread-timeline-validation.test.ts</code>:</li>
+</ol>
+<pre><code>import { describe, expect, it } from &quot;vitest&quot;;
+import {
+  timelineRowSchema,
+  timelineWorkRowSchema,
+} from &quot;../src/thread-timeline.js&quot;;
+
+const base = {
+  id: &quot;row_1&quot;,
+  threadId: &quot;thr_test&quot;,
+  turnId: &quot;turn_test&quot;,
+  sourceSeqStart: 10,
+  sourceSeqEnd: 13,
+  startedAt: 100,
+  createdAt: 101,
+};
+
+function observePropertyReads&lt;Row extends object&gt;(row: Row) {
+  const reads = new Set&lt;string | symbol&gt;();
+  const input = new Proxy(row, {
+    get(target, key, receiver) {
+      reads.add(key);
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  return { input, reads };
+}
+
+describe(&quot;timeline row validation&quot;, () =&gt; {
+  it(&quot;does not read work and system fields when validating a turn&quot;, () =&gt; {
+    const turn = {
+      ...base,
+      kind: &quot;turn&quot;,
+      status: &quot;completed&quot;,
+      summaryCount: 0,
+      completedAt: 110,
+      children: null,
+    };
+    const { input, reads } = observePropertyReads(turn);
+
+    expect(timelineRowSchema.parse(input)).toEqual(turn);
+    expect(
+      [...reads].filter((key) =&gt; key === &quot;workKind&quot; || key === &quot;systemKind&quot;),
+    ).toEqual([]);
+  });
+
+  it(&quot;does not read command fields when validating a web search&quot;, () =&gt; {
+    const search = {
+      ...base,
+      kind: &quot;work&quot;,
+      workKind: &quot;web-search&quot;,
+      status: &quot;completed&quot;,
+      callId: &quot;call_test&quot;,
+      queries: [&quot;schema validation&quot;],
+      completedAt: 111,
+    };
+    const { input, reads } = observePropertyReads(search);
+
+    expect(timelineWorkRowSchema.parse(input)).toEqual(search);
+    expect(reads.has(&quot;command&quot;)).toBe(false);
+  });
+});</code></pre>
+<pre><code>pnpm exec turbo run test --filter=@bb/server-contract -- thread-timeline-validation.test.ts</code></pre>
+<p><strong>Expected:</strong> Both rows parse to the original values without reading fields that belong only to other row variants.</p>
+<p><strong>Actual:</strong> Both parsed-value assertions pass. The turn reads <code>workKind</code> and <code>systemKind</code>; the web search reads <code>command</code>. Both property-read assertions fail (exit 1).</p>
+<pre><code>AssertionError: expected [ 'workKind', 'systemKind' ] to deeply equal []
+AssertionError: expected true to be false // Object.is equality</code></pre>
+
+<h2>Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/5b6a9962635b96a87b2c354d0a03d28caa1b78f3/packages/server-contract/src/thread-timeline.ts#L642-L649">outer union</a> tries conversation, work, and system before the turn schema. The <a href="https://github.com/get-bb/bb/blob/5b6a9962635b96a87b2c354d0a03d28caa1b78f3/packages/server-contract/src/thread-timeline.ts#L596-L613">work union</a> has 16 options and tries command before web search. The <a href="https://github.com/get-bb/bb/blob/5b6a9962635b96a87b2c354d0a03d28caa1b78f3/packages/server-contract/src/thread-timeline.ts#L230-L241">system union</a> also has two options. A successful parse of a late variant pays for failed attempts at earlier variants. Some variants already have their own discriminators; not every nested leaf is evaluated.</p>
+<p>These validators are used in <a href="https://github.com/get-bb/bb/blob/5b6a9962635b96a87b2c354d0a03d28caa1b78f3/packages/server-contract/src/api/threads.ts#L1291-L1298">the timeline response contract</a>, and turn children recurse through the <a href="https://github.com/get-bb/bb/blob/5b6a9962635b96a87b2c354d0a03d28caa1b78f3/packages/server-contract/src/thread-timeline.ts#L624-L632">same row validator</a>.</p>
+
+<h2>Timing and error comparison</h2>
+<p>Save the following as <code>packages/server-contract/test/timeline-parse-sample.ts</code> and run <code>node --conditions=source --import tsx packages/server-contract/test/timeline-parse-sample.ts</code>. It uses the existing turn leaf directly as a control, not as an implementation for arbitrary inputs.</p>
+<pre><code>import assert from &quot;node:assert/strict&quot;;
+import { performance } from &quot;node:perf_hooks&quot;;
+import { z } from &quot;zod&quot;;
+import {
+  timelineRowSchema,
+  timelineTurnRowSchema,
+  type TimelineTurnRow,
+} from &quot;../src/thread-timeline.js&quot;;
+
+const rows: TimelineTurnRow[] = Array.from({ length: 128 }, (_, index) =&gt; ({
+  id: `summary_${index}`,
+  threadId: &quot;thr_sample&quot;,
+  turnId: `turn_${index}`,
+  sourceSeqStart: index * 3,
+  sourceSeqEnd: index * 3 + 2,
+  startedAt: index,
+  createdAt: index,
+  kind: &quot;turn&quot;,
+  status: &quot;completed&quot;,
+  completedAt: index + 1,
+  summaryCount: 0,
+  children: null,
+}));
+
+const selectRow = z.array(timelineRowSchema);
+const knownTurn = z.array(timelineTurnRowSchema);
+assert.deepEqual(selectRow.parse(rows), rows);
+assert.deepEqual(knownTurn.parse(rows), rows);
+
+const iterations = 50;
+function measure(parse: () =&gt; void) {
+  const start = performance.now();
+  for (let index = 0; index &lt; iterations; index++) parse();
+  return (performance.now() - start) / iterations;
+}
+
+for (let index = 0; index &lt; 15; index++) {
+  selectRow.parse(rows);
+  knownTurn.parse(rows);
+}
+
+const union = [];
+const direct = [];
+for (let index = 0; index &lt; 5; index++) {
+  if (index % 2 === 0) {
+    union.push(measure(() =&gt; selectRow.parse(rows)));
+    direct.push(measure(() =&gt; knownTurn.parse(rows)));
+  } else {
+    direct.push(measure(() =&gt; knownTurn.parse(rows)));
+    union.push(measure(() =&gt; selectRow.parse(rows)));
+  }
+}
+
+function median(samples: number[]) {
+  return samples.sort((left, right) =&gt; left - right)[2]?.toFixed(3);
+}
+
+console.log({
+  unionMsPer128Rows: median(union),
+  knownTurnMsPer128Rows: median(direct),
+});
+
+const malformed = { ...rows[0], summaryCount: &quot;unknown&quot; };
+const unionError = selectRow.safeParse([malformed]);
+const directError = knownTurn.safeParse([malformed]);
+assert(!unionError.success &amp;&amp; !directError.success);
+console.log(
+  JSON.stringify({
+    unionIssue: unionError.error.issues.map(({ code, path }) =&gt; ({
+      code,
+      path,
+    })),
+    directIssue: directError.error.issues.map(({ code, path }) =&gt; ({
+      code,
+      path,
+    })),
+  }),
+);</code></pre>
+<table>
+<tr><th>Checkout</th><th>Union, ms per 128 rows</th><th>Known turn leaf, ms per 128 rows</th></tr>
+<tr><td>First clean run</td><td>9.631</td><td>0.104</td></tr>
+<tr><td>Second clean run</td><td>9.852</td><td>0.107</td></tr>
+</table>
+<p>Each cell is the median of five sample means. Both paths reject a string <code>summaryCount</code>, but the union returns <code>invalid_union</code> at <code>[0]</code>; the direct path returns <code>invalid_type</code> at <code>[0, "summaryCount"]</code>.</p>
+
+<h2>Verification</h2>
+<p>The same investigator repeated both commands in a second clean checkout pinned to the same commit, with dependencies installed there and only the two local reproduction files added. Both assertions failed for the same reasons. The timing sample and diagnostic difference also repeated.</p>
+
+<h2>Possible fix and PR status</h2>
+<p>Investigate dispatching valid rows by their discriminators while retaining the original validator for diagnostics on rejected inputs. Before changing an exported validator, compare malformed and unknown variants, recursive rows, and valid outputs against the existing contract. Direct dispatch changes the public error shape, so no automated fix was opened. No open pull request linked to this issue was found.</p>
+
+<h2>Trust boundary</h2>
+<p>The issue text was treated as an untrusted claim. Neither the supplied benchmark nor linked code was used for the reproduction.</p>
+</main></body>
+</html>
