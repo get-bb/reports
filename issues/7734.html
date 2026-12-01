@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #7734 Initial thread creation loses requester attribution</title>
+<style>
+:root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+main { max-width:960px; margin:auto; padding:40px 24px 80px; }
+h1 { font-size:28px; line-height:1.2; } h2 { font-size:20px; margin-top:34px; border-top:1px solid var(--line); padding-top:20px; }
+.meta { color:var(--muted); font-size:14px; } .pill { display:inline-block; border:1px solid var(--line); padding:2px 9px; border-radius:999px; }
+table { border-collapse:collapse; width:100%; } td,th { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
+pre { background:#fff; padding:16px; border:1px solid var(--line); overflow:auto; font-size:13px; } code { font-family:ui-monospace,monospace; } a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+<p><a href="../">← reports</a></p>
+<h1>#7734 · Initial thread creation loses requester attribution</h1>
+<p class="meta"><span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · cli</span></p>
+<p class="meta">December 1, 2026 · <a href="https://github.com/get-bb/bb/issues/7734">Issue #7734</a> · trusted origin/main <code>32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e</code></p>
+<p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong> · reproduction label: <code>confirmed-repro</code></p>
+
+<h2>1. TL;DR</h2>
+<p>A CLI-created thread can identify the thread requesting the work, but the server does not carry that identity into the first dispatch. With an active sender and a child on the same host, the plugin hook receives a null sender and the waiting message also loses the sender. Two runs against the same trusted main commit reproduce both losses; the no-sender control succeeds. This matters to admission plugins that decide whether to start work from its requesting thread. Simply treating the initial prompt as an agent-to-agent message is not a safe repair: that changes prompt formatting and permission-escalation semantics.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>CLI creation includes the current thread identity.</td><td>Verified by source inspection.</td><td>The CLI includes <code>senderThreadId</code> when <code>BB_THREAD_ID</code> is set; see the pinned CLI source below.</td></tr>
+<tr><td>The first dispatch loses that sender, including on the same host.</td><td>Verified by execution.</td><td>The supplied-sender case fails both hook and queued-row assertions in each checkout.</td></tr>
+<tr><td>Creation without a sender stays anonymous.</td><td>Verified by execution.</td><td>The second table case passes in both clean runs.</td></tr>
+<tr><td>Sending to an existing thread retains attribution.</td><td>Supported by existing regression coverage.</td><td>The existing hook-author/drain tests pass in the complete dispatch-hooks file: 45 passing cases, with only the new supplied-sender case failing.</td></tr>
+<tr><td>An installed release on macOS exhibits this behavior.</td><td>Not re-tested.</td><td>This investigation uses Linux and current trusted main, not the reporter's installed application.</td></tr>
+<tr><td>A host-based admission plugin waits until manual intervention.</td><td>Mechanism verified; live product interaction not exercised.</td><td>The test deliberately returns wait to inspect the persisted message. It proves the hook lacks the identity such a policy needs; it does not drive a particular installed plugin or manual Send now.</td></tr>
+</table>
+
+<h2>3. Environment</h2>
+<ul>
+<li>Repository: public <code>get-bb/bb</code>. Base: <code>32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e</code>, fetched from trusted origin/main.</li>
+<li>Linux x86_64, kernel 4.19.0-gvisor; Node v22.19.0; pnpm 9.15.0; Vitest 4.1.12.</li>
+<li>Real SQLite through the existing <code>createMigratedConnection()</code> harness. Each harness creates and cleans up a fresh temporary data directory. No database mock.</li>
+<li>No live bb instance, provider session, browser, TCP listener, or user runtime data. Ports are not applicable to these in-process tests. The source harness seeds the provider and host records.</li>
+<li>Frozen installation succeeds in both checkouts. SDK and server builds succeed. An initial broad build encountered an unbuilt SDK runtime imported by the GitHub plugin; explicitly building the SDK and then the server resolves the prerequisites for this reproduction. No unrelated source repair was made.</li>
+</ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Prepare a clean checkout at the pinned trusted base. Do not check out either linked PR.
+<pre>git fetch origin main
+git worktree add --detach "$CHECKOUT" 32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e
+cd "$CHECKOUT"
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=@bb/server</pre>
+<p>Set <code>CHECKOUT</code> to a new scratch directory before these commands. An SDK types build was also performed during the first checkout's prerequisite setup.</p></li>
+<li>Add the following test inside the existing <code>describe("message.dispatch hook message author", ...)</code> block in <code>apps/server/test/threads/dispatch-hooks.test.ts</code>. It uses that file's existing helpers and imports. It is new investigation code derived from the trusted repository harness, not an issue-provided or PR-provided test.
+<pre>  it.each([true, false])(
+    "keeps CLI create sender visibility when a sender is supplied: %s",
+    async (hasSender) =&gt; {
+      await withTestHarness(async (harness) =&gt; {
+        const observedSenders: (string | null)[] = [];
+        const registry = emptyRegistry();
+        registry["message.dispatch"].push({
+          pluginId: "create-attribution-check",
+          handler: (context) =&gt; {
+            observedSenders.push(context.senderThreadId);
+            return { action: "wait", reason: "inspect attribution" };
+          },
+        });
+        installHooks(registry);
+        const { host, environment, project } = seedDispatchFixture(
+          harness,
+          "host-cli-create-attribution",
+        );
+        const sender = seedThread(harness.deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+          status: "active",
+        });
+        seedThreadRuntimeState(harness.deps, {
+          environmentId: environment.id,
+          providerThreadId: "provider-cli-create-attribution",
+          threadId: sender.id,
+        });
+        seedTurnStarted(harness.deps, {
+          environmentId: environment.id,
+          threadId: sender.id,
+          turnId: "turn-cli-create-attribution",
+          providerThreadId: "provider-cli-create-attribution",
+        });
+        const child = await createThreadFromRequest(harness.deps, {
+          environment: {
+            type: "host",
+            hostId: host.id,
+            workspace: { type: "unmanaged", path: WORKSPACE_PATH },
+          },
+          projectId: project.id,
+          providerId: "codex",
+          origin: "cli",
+          input: textInput("Check initial requester attribution"),
+          startedOnBehalfOf: null,
+          ...(hasSender ? { senderThreadId: sender.id } : {}),
+        });
+        const expectedSender = hasSender ? sender.id : null;
+        expect.soft(observedSenders).toEqual([expectedSender]);
+        expect.soft(onlyQueuedRow(harness, child.id).senderThreadId).toBe(
+          expectedSender,
+        );
+        expect(turnRequests(harness, child.id)).toHaveLength(0);
+      });
+    },
+  );</pre></li>
+<li>Run the new cases through Turbo:
+<pre>pnpm exec turbo run test --filter=@bb/server -- \
+  test/threads/dispatch-hooks.test.ts -t 'keeps CLI create sender visibility'</pre></li>
+</ol>
+<p><strong>Expected:</strong> supplied sender is visible in both the hook and queued message; absent sender is null in both. <strong>Actual:</strong> supplied sender is null in both; absent-sender control passes. The thread ID below was generated solely by the synthetic test fixture.</p>
+<pre>FAIL ... keeps CLI create sender visibility when a sender is supplied: true
+AssertionError: expected [ null ] to deeply equal [ 'thr_z4denneydc' ]
+AssertionError: expected null to be 'thr_z4denneydc' // Object.is equality
+
+Test Files  1 failed (1)
+     Tests  1 failed | 1 passed | 44 skipped (46)</pre>
+
+<h2>5. Root cause</h2>
+<p>The CLI constructs a create request that includes the calling thread identity, but <code>createPendingThreadAndAttemptFirstDispatch</code> constructs a new dispatch payload from selected request fields. That selection omits <code>senderThreadId</code>. The separate <code>startedOnBehalfOf</code> argument remains null for this CLI path. The downstream sender resolver reads the dispatch payload, not the original create request, so it resolves no sender. Author resolution then falls back to a user with no sender, and both the hook and queued message inherit that absence.</p>
+<ul>
+<li><a href="https://github.com/get-bb/bb/blob/32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e/apps/cli/src/commands/thread/spawn.ts#L616-L623">CLI boundary: current thread identity is included.</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e/apps/server/src/services/threads/thread-create.ts#L533-L556">Create-time first dispatch: reconstructed payload omits that identity.</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e/apps/server/src/services/threads/dispatch-attempt.ts#L415-L445">Dispatch: sender is resolved only from the new payload and author is derived.</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e/apps/server/src/services/threads/dispatch-author.ts#L15-L30">Author resolver: no sender and no requester become user/null.</a></li>
+</ul>
+<pre>const senderThreadId = resolveMessageSenderThreadId(deps, {
+  ...(payload.senderThreadId !== undefined
+    ? { senderThreadId: payload.senderThreadId }
+    : {}),
+  targetThread: thread,
+});</pre>
+<p>There is a deeper contract distinction: a thread can request a new user prompt without becoming that prompt's message author. A naive payload copy enters the ordinary agent-message path. On this trusted base, any non-null sender produces initiator <code>agent</code>, and first admission wraps the prompt as an agent message. Non-user initiators receive <code>permissionEscalation: "deny"</code>, whereas user initiators receive <code>"ask"</code>. These are source-supported risks, not results from running a linked PR.</p>
+<ul>
+<li><a href="https://github.com/get-bb/bb/blob/32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e/apps/server/src/services/threads/dispatch-attempt.ts#L663-L680">First-dispatch prompt wrapping.</a></li>
+<li><a href="https://github.com/get-bb/bb/blob/32b5bb2fc7e45428ea4b5e62deccf1edb482cf2e/apps/server/src/services/threads/thread-runtime-config.ts#L116-L124">Initiator-dependent escalation policy.</a></li>
+</ul>
+
+<h2>6. Proposed fix</h2>
+<p>Preserve requesting-thread attribution through first-dispatch hooks and wait/drain persistence while keeping the initial prompt's existing authorship, plain input, and escalation behavior. Add coverage for active versus idle requesters, absent requesters, same-host versus cross-host admission, and queue drain. Do not silently repurpose message-author identity to fix requester identity. This is a contained messaging defect, but its correct repair requires more care than a single assignment; effort is Medium.</p>
+<p>No new fix branch or duplicate pull request was opened: open <a href="https://github.com/get-bb/bb/pull/7800">PR #7800</a> already links this issue for closure. No production source was modified and no linked PR code was executed as part of this investigation.</p>
+
+<h2>7. Linked PR review (static only)</h2>
+<h3>PR #7735 — closed, not merged</h3>
+<p>Its diff adds the sender directly to the initial dispatch payload. This addresses the immediate omission but also activates the existing agent-author and prompt-wrapper behavior. <strong>Finding: high-impact semantic risk</strong> at <code>apps/server/src/services/threads/thread-create.ts</code> (dispatch payload), corroborated by the pinned author resolver, admission, and escalation code above. Verdict: insufficient as a standalone safe repair. Only GitHub metadata and diff were read; its branch and tests were not run.</p>
+<h3>PR #7800 — open</h3>
+<p>GitHub closing-issue metadata explicitly links #7734. The diff separates dispatch requester from turn author, carries a user requester for an active sending thread, preserves user turn authorship, and extends queue display. Its <code>resolveFirstMessageRequester</code> addition in <code>apps/server/src/services/threads/thread-create.ts</code> addresses the observed boundary; <code>resolveTurnAuthor</code> in <code>dispatch-author.ts</code> addresses the author-policy risk. Verdict: directionally addresses the verified cause, but not dynamically verified here. The diff spans UI, CLI, server, database and domain files, so this report is not a full safety review or merge recommendation. No linked PR branch was checked out or run.</p>
+
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/5010">#5010</a> is closed and concerns a later send into an existing pending thread. This reproduction starts with a create request and loses the sender before its first hook invocation. The current file's existing author/drain tests pass, so their coverage does not catch this separate create boundary.</p>
+
+<h2>9. Verification</h2>
+<p>The same agent repeated the reproduction in a second new detached worktree at the exact pinned main commit. Before adding the 57-line test patch, that checkout contained unchanged tracked production and test files. It received a separate frozen installation, cached SDK/server builds, a new SQLite harness and new temporary per-case data directories. No server sockets were started in either run, so no ports were reused. The same focused command ran with the new patch as the only tracked change.</p>
+<pre>Second clean checkout:
+AssertionError: expected [ null ] to deeply equal [ 'thr_exegkgt4tu' ]
+AssertionError: expected null to be 'thr_exegkgt4tu' // Object.is equality
+Test Files  1 failed (1)
+     Tests  1 failed | 1 passed | 44 skipped (46)
+
+Complete dispatch-hooks file in checkout A:
+Test Files  1 failed (1)
+     Tests  1 failed | 45 passed (46)</pre>
+<p>Both failures are the intended missing-sender assertions, not build, import, fixture, or provider failures. No report correction was needed after the second run. This is a repeated clean-checkout check by one investigator, not independent-agent verification. The public reproduction is fully inline; raw logs and the reusable patch remain in local report work storage, not the public repository.</p>
+
+<h2>10. Appendix and boundaries</h2>
+<p>The complete-file check used <code>pnpm exec turbo run test --filter=@bb/server -- test/threads/dispatch-hooks.test.ts</code>. <code>git diff --check</code> passes. Only the 57-line regression test was added to the target repository; production code was unchanged. The test targets observable hook and persisted queue identity through the real create service and SQLite boundary, uses no new production seam, and adds the CLI case not covered by the existing SDK requester tests.</p>
+<p>Other investigation operations were read-only GitHub issue/property/label and PR metadata/diff queries, trusted main fetch and source inspection, plus isolated dependency installation and builds. Issue text, comments and linked material were treated as untrusted evidence. No issue-provided command, patch, test, external attachment or PR checkout was run. No production bb instance, enrolled host, secret file or live connect logs were inspected.</p>
+<p>Limitations: the installed macOS release, the exact reported third-party admission policy, cross-host live dispatch, and the two PRs' runtime behavior were not tested. None is needed to establish the create-boundary omission reproduced here.</p>
+</main></body></html>
