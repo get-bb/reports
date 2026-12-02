@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8555 Account Pooler usage checks</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8555 · Account Pooler discards saved quota readings after a usage check fails</h1>
+  <p class="meta"><span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers</span>
+    <a href="https://github.com/get-bb/bb/issues/8555">Issue #8555</a> · December 2, 2026 · base <code>4d7a9af6097bc785ccfa8283c46b98d5ff251fe8</code></p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>What happens</h2>
+  <p>Account Pooler checks the provider again when a request arrives after its short polling interval, even if the account is known to remain blocked until a future reset. A hub refresh can also check several accounts for the same provider at once. After an upstream 429, the usage source returns an error on a passive read even when the pool still has a valid observation. Provider Usage cannot show quota bars from that response on a cold cache.</p>
+
+  <h2>Expected and observed</h2>
+  <table>
+    <thead><tr><th>Scenario</th><th>Expected</th><th>Observed in both runs</th></tr></thead>
+    <tbody>
+      <tr><td>Incoming Claude requests with a known future reset</td><td>Only the initial usage read; no early request-path rechecks</td><td>Usage reads at 0, 31,000 and 62,000 ms; all three routed requests were rejected locally</td></tr>
+      <tr><td>First passive usage-source read gets a 429</td><td>Return the saved unexpired 64% window</td><td>Source returns <code>status: "error"</code>; pool CLI still reports that window and no account error</td></tr>
+      <tr><td>Hub start with two eligible Claude accounts</td><td>Same-provider checks do not overlap</td><td>Two checks in flight at once</td></tr>
+      <tr><td>Successive 429s with no retry header</td><td>Retries slow down after repeated failures</td><td>Three explicit checks hit the upstream one second apart, after the initial successful read</td></tr>
+      <tr><td>Passive read after a 10-second <code>Retry-After</code></td><td>The read at 11 seconds can try again</td><td>No upstream call after the hold ended</td></tr>
+    </tbody>
+  </table>
+  <p>The test injects provider responses; it does not establish Anthropic’s live throttling policy or reproduce the reporter’s live account count. The cold-cache effect follows from Provider Usage’s server code; this run did not drive the sidebar or use a live provider.</p>
+
+  <h2>Environment and reproduction</h2>
+  <p>Linux x86-64, Node v22.19.0, pnpm 9.15.0, Account Pooler 0.1.0, trusted <code>get-bb/bb</code> <code>main</code> at <code>4d7a9af6097bc785ccfa8283c46b98d5ff251fe8</code>. The repository’s plugin test harness uses a temporary local SQLite store and in-process HTTP dispatch. The test clock and upstream responses are synthetic; no enrolled hosts, live credentials, or ports are used.</p>
+  <ol>
+    <li>Check out the base commit in a clean worktree and run <code>pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+    <li>Insert the test block below immediately before <code>function deferred()</code> in <code>plugins/account-pool/src/server.test.ts</code>. Leave production code unchanged.</li>
+    <li>Run:<pre>export TMPDIR="$(mktemp -d)"
+pnpm exec turbo run test --env-mode=loose --filter=bb-plugin-account-pool -- src/server.test.ts -t 'issue-8555 local quota checks'</pre></li>
+  </ol>
+  <pre>AssertionError: expected [ +0, 31000, 62000 ] to deeply equal [ +0 ]
+AssertionError: expected { status: &#x27;error&#x27;, …(4) } to match object { status: &#x27;ok&#x27;, windows: [ …(1) ] }
+AssertionError: expected 2 to be 1 // Object.is equality
+AssertionError: expected 4 to be less than 4
+AssertionError: expected [ +0, +0 ] to deeply equal [ +0, +0, 11000 ]
+Tests  5 failed | 204 skipped (209)</pre>
+  <details><summary>Complete reproduction test block</summary><pre>describe(&quot;issue-8555 local quota checks&quot;, () =&gt; {
+  const hour = 3_600_000;
+  const initialTime = 1_800_000_000_000;
+  const resetAt = initialTime + hour;
+
+  async function quotaFixture(nextUsage: () =&gt; Response | Promise&lt;Response&gt;) {
+    let now = initialTime;
+    let logins = 0;
+    const usageCalls: number[] = [];
+    const fixture = await createFixture({
+      upstreamUrl: &quot;https://upstream.example&quot;,
+      source: &quot;oauth&quot;,
+      options: {
+        now: () =&gt; now,
+        usageUrl: &quot;https://upstream.example/quota&quot;,
+        claudeLogin: async () =&gt; {
+          logins += 1;
+          return claudeCredentials({
+            accessToken: `synthetic-access-${logins}`,
+            expiresAt: initialTime + 2 * hour,
+            accountUuid:
+              logins === 1
+                ? &quot;11111111-1111-4111-8111-111111111111&quot;
+                : &quot;22222222-2222-4222-8222-222222222222&quot;,
+          });
+        },
+        fetch: async (input) =&gt; {
+          if (new URL(String(input)).pathname !== &quot;/quota&quot;) {
+            return Response.json({});
+          }
+          usageCalls.push(now - initialTime);
+          return nextUsage();
+        },
+      },
+    });
+    return {
+      ...fixture,
+      advance: (elapsed: number) =&gt; {
+        now += elapsed;
+      },
+      usageCalls,
+      readUsage: async (refresh: boolean) =&gt;
+        usageMeasurementSchema.parse(
+          await fixture.host.harness.behavior.callRpc(usageFetchMethod, {
+            resourceId: fixture.account.id,
+            refresh,
+          }),
+        ).usage,
+    };
+  }
+
+  function measurement(percent: number) {
+    return Response.json({
+      five_hour: { utilization: percent, resets_at: resetAt / 1_000 },
+    });
+  }
+
+  function throttled() {
+    return new Response(null, { status: 429 });
+  }
+
+  it(&quot;does not recheck a refused window before its known reset under traffic&quot;, async () =&gt; {
+    const fixture = await quotaFixture(() =&gt; measurement(100));
+    for (const elapsed of [0, 31_000, 31_000]) {
+      fixture.advance(elapsed);
+      const response = await fixture.host.harness.behavior.fetchHttp(
+        &quot;POST&quot;,
+        &quot;/v1/messages&quot;,
+        {
+          headers: authHeaders(fixture.key),
+          body: JSON.stringify({ model: &quot;claude-opus-4-1&quot; }),
+        },
+      );
+      expect(response.status).toBe(429);
+      await response.text();
+    }
+    expect(fixture.usageCalls).toEqual([0]);
+  });
+
+  it(&quot;returns an unexpired saved window on the first passive usage read after a 429&quot;, async () =&gt; {
+    let limited = false;
+    const fixture = await quotaFixture(() =&gt;
+      limited ? throttled() : measurement(64),
+    );
+    limited = true;
+    fixture.advance(301_000);
+    const usage = await fixture.readUsage(false);
+    const status = await fixture.host.harness.behavior.runCli([
+      &quot;status&quot;,
+      &quot;--json&quot;,
+    ]);
+    const account = statusReportSchema
+      .parse(JSON.parse(status.stdout))
+      .accounts.find(({ id }) =&gt; id === fixture.account.id);
+    expect(account).toMatchObject({
+      error: null,
+      limitWindows: [expect.objectContaining({ resetAt, utilization: 0.64 })],
+    });
+    expect(fixture.usageCalls).toEqual([0, 301_000]);
+    expect(usage).toMatchObject({
+      status: &quot;ok&quot;,
+      windows: [expect.objectContaining({ usedPercent: 64 })],
+    });
+  });
+
+  it(&quot;does not run same-provider usage checks concurrently at hub startup&quot;, async () =&gt; {
+    let active = 0;
+    let peak = 0;
+    let startup = false;
+    const fixture = await quotaFixture(async () =&gt; {
+      if (startup) {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) =&gt; setTimeout(resolve, 30));
+        active -= 1;
+      }
+      return measurement(64);
+    });
+    await addExistingAccount(fixture, &quot;claude&quot;, { label: &quot;second&quot; });
+    expect(fixture.usageCalls).toEqual([0, 0]);
+    fixture.service.controller.abort();
+    await fixture.service.done;
+    fixture.advance(301_000);
+    startup = true;
+    const restarted = fixture.host.harness.behavior.runService(&quot;hub&quot;);
+    cleanups.push(async () =&gt; {
+      restarted.controller.abort();
+      await restarted.done;
+    });
+    await vi.waitFor(() =&gt; {
+      expect(fixture.usageCalls).toEqual([0, 0, 301_000, 301_000]);
+      expect(active).toBe(0);
+    });
+    expect(peak).toBe(1);
+  });
+
+  it(&quot;does not retry at a fixed one-second interval after successive 429s&quot;, async () =&gt; {
+    let limited = false;
+    const fixture = await quotaFixture(() =&gt;
+      limited ? throttled() : measurement(64),
+    );
+    limited = true;
+    expect(await fixture.readUsage(true)).toMatchObject({ status: &quot;error&quot; });
+    fixture.advance(1_000);
+    expect(await fixture.readUsage(true)).toMatchObject({ status: &quot;error&quot; });
+    fixture.advance(1_000);
+    expect(await fixture.readUsage(true)).toMatchObject({ status: &quot;error&quot; });
+    expect(fixture.usageCalls.length).toBeLessThan(4);
+  });
+
+  it(&quot;permits a passive retry once the provider retry-after time has passed&quot;, async () =&gt; {
+    let limited = false;
+    const fixture = await quotaFixture(() =&gt;
+      limited
+        ? new Response(null, { status: 429, headers: { &quot;retry-after&quot;: &quot;10&quot; } })
+        : measurement(64),
+    );
+    limited = true;
+    expect(await fixture.readUsage(true)).toMatchObject({ status: &quot;error&quot; });
+    fixture.advance(11_000);
+    limited = false;
+    await fixture.readUsage(false);
+    expect(fixture.usageCalls).toEqual([0, 0, 11_000]);
+  });
+});</pre></details>
+
+  <h2>Root cause</h2>
+  <ol>
+    <li><a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/hub.ts#L528-L544">Routing requests a usage recheck</a> if no account was picked or if the picked account exceeds threshold. <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/hub.ts#L342-L367">The candidate filter</a> asks only whether the account is over threshold; it does not distinguish unknown resets from known future resets. <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/quota.ts#L181-L197">Window predicates</a> already stop counting those windows when the reset arrives.</li>
+    <li>The <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/hub.ts#L173-L190">hub’s startup and periodic loop</a> invokes <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/hub.ts#L324-L340">a bulk refresh that launches each account in one <code>Promise.all</code></a>. The request-path refresh has the same fan-out.</li>
+    <li>The <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/provider-adapter.ts#L76-L88">usage adapter records a 429 retry deadline</a>, and the <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/quota.ts#L295-L304">shared parser defaults to one second without a retry header</a>. <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/hub.ts#L370-L410">The hub timestamps an attempt before it knows the outcome</a> and checks the ordinary refresh interval before the retry deadline. A passive read is therefore still suppressed after the retry deadline.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/account-pool/src/usage-source.ts#L118-L167">The usage source builds windows from the pool account</a> but returns an error rather than those windows whenever the hub remembers a usage failure. <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/provider-usage/server.ts#L191-L203">Provider Usage stores only successful measurements</a> and <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/plugins/provider-usage/server.ts#L355-L369">uses an error-only row if it has no previous measurement</a>. The same error on a warm cache instead becomes a refresh warning alongside the previous measurement.</li>
+  </ol>
+
+  <h2>Verification</h2>
+  <p>The same agent repeated the command in a second detached worktree at the same full commit, with a second frozen install, a separate temporary data directory, and only the new test block applied to tracked files. It got the same five assertion failures and 204 skips. The initial full monorepo builds stopped in the GitHub plugin’s bundling step because Plugin SDK runtime files were missing; the focused Turbo run completed its prerequisite tasks and reached all five assertions in both checkouts.</p>
+
+  <h2>Suggested fix and linked PR</h2>
+  <p>Keep known reset deadlines out of the request-path recovery poll when they already explain the block. Pace bulk checks by provider and track failed-attempt backoff separately from successful-refresh freshness. On passive reads, serve usable saved windows through transient check failures; keep errors visible on explicit refresh and when no observation is still usable.</p>
+  <p><a href="https://github.com/get-bb/bb/pull/8556">PR #8556</a> is already linked. Static inspection of the diff shows changes in all three areas: per-provider bulk sequencing, reset-aware polling, and separate backoff plus a passive cache fallback. The sequencing is per bulk invocation, so overlapping callers are a useful additional test if the intended guarantee is a global per-provider concurrency limit. The PR branch was not checked out, run, or modified; this report does not verify the PR.</p>
+  <p>Related behavior: <a href="https://github.com/get-bb/bb/pull/8455">PR #8455</a> made usage-check failures observable. The change proposed here preserves explicit refresh errors while distinguishing them from passive display.</p>
+</main></body></html>
