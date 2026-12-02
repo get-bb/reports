@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8516 Deadline sweep stops a working foreground turn</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8516 · Deadline sweep stops a working foreground turn</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · provider-codex</span>
+    <a href="https://github.com/get-bb/bb/issues/8516">open on GitHub</a>
+    <span>2026-12-02 · base <code>4d7a9af609</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for the server stop decision</p>
+
+  <h2>1. TL;DR</h2>
+  <p>BB can stop a turn that is still producing output and tell the user the provider never started. The reproduction gives a delegated turn a start record without a parent link, but records its output as delegated. After that turn finishes, the server overlooks the still-open foreground turn, even though it accepted the latest request and reported more output.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+    <tr><td>A delegated turn can mask an open foreground turn.</td><td class="ok">Verified in replay</td><td>The delegate is recorded with a root-looking start, nested output, and a completion; the foreground turn never completes.</td></tr>
+    <tr><td>Acceptance and recent foreground output do not prevent the deadline error.</td><td class="ok">Verified in replay</td><td>The periodic sweep appends one <code>provider_turn_start_deadline</code> error instead of zero on both runs.</td></tr>
+    <tr><td>A live Codex session can emit this event order.</td><td class="unv">Not verified</td><td>No live Codex process was used. The report does not establish the upstream notification sequence or reproduce the separate runtime start watchdog.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <p>Trusted <code>main</code> at <code>4d7a9af6097bc785ccfa8283c46b98d5ff251fe8</code>; Linux x86-64, Node.js 22.19.0, pnpm 9.15.0, Vitest 4.1.12. The server test harness uses isolated migrated SQLite state and captured host commands; no external server port, Codex installation, or user data directory is used.</p>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Check out the base commit and install the frozen dependencies. Apply the test-only diff below from the repository root.</li>
+    <li>Run the test. It advances the server clock instead of sleeping for five minutes.</li>
+  </ol>
+  <pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build
+pnpm exec turbo run test --filter=@bb/server -- test/threads/turn-start-deadline.test.ts -t 'does not issue a deadline stop'</pre>
+  <details><summary>Complete test-only diff</summary><pre>diff --git a/apps/server/test/threads/turn-start-deadline.test.ts b/apps/server/test/threads/turn-start-deadline.test.ts
+index f150bd39fd..34bc29580e 100644
+--- a/apps/server/test/threads/turn-start-deadline.test.ts
++++ b/apps/server/test/threads/turn-start-deadline.test.ts
+@@ -1,5 +1,6 @@
+ import { getThread, updateThread } from &quot;@bb/db&quot;;
+ import {
++  encodeClientTurnRequestIdNumber,
+   threadSchema,
+   threadScope,
+   turnRequestEventDataSchema,
+@@ -268,6 +269,109 @@ describe(&quot;turn start deadline&quot;, () =&gt; {
+     });
+   });
+ 
++  it(&quot;does not issue a deadline stop for a foreground turn that accepted more input&quot;, async () =&gt; {
++    vi.useFakeTimers({ toFake: [&quot;Date&quot;] });
++    await withTestHarness(async (harness) =&gt; {
++      const fixture = seedIdleThread(harness, 14);
++      const startedAt = Date.now();
++      await sendTurnThatNeverStarts(harness, fixture, &quot;Run a check&quot;);
++      const context = {
++        threadId: fixture.thread.id,
++        environmentId: fixture.environment.id,
++        providerThreadId: fixture.providerThreadId,
++      };
++      const foregroundId = &quot;turn-check&quot;;
++      const delegatedId = &quot;turn-worker&quot;;
++      const foreground = turnScope(foregroundId);
++      const delegated = turnScope(delegatedId);
++      seedTurnStarted(harness.deps, { ...context, turnId: foregroundId });
++      seedTurnStarted(harness.deps, { ...context, turnId: delegatedId });
++      seedEvent(harness.deps, {
++        ...context,
++        sequence: 100,
++        type: &quot;item/completed&quot;,
++        scope: delegated,
++        data: {
++          item: {
++            id: &quot;worker-result&quot;,
++            type: &quot;agentMessage&quot;,
++            text: &quot;Check returned&quot;,
++            parentToolCallId: &quot;delegate-check&quot;,
++          },
++        },
++      });
++      seedEvent(harness.deps, {
++        ...context,
++        sequence: 101,
++        type: &quot;turn/completed&quot;,
++        scope: delegated,
++        data: {
++          providerThreadId: context.providerThreadId,
++          status: &quot;completed&quot;,
++        },
++      });
++
++      const requestId = encodeClientTurnRequestIdNumber({ value: 102 });
++      seedEvent(harness.deps, {
++        ...context,
++        sequence: 102,
++        type: &quot;client/turn/requested&quot;,
++        scope: threadScope(),
++        data: {
++          direction: &quot;outbound&quot;,
++          requestId,
++          input: textInput(&quot;Also check the output&quot;),
++          target: { kind: &quot;steer&quot;, expectedTurnId: foregroundId },
++          initiator: &quot;user&quot;,
++          senderThreadId: null,
++          request: { method: &quot;turn/start&quot;, params: {} },
++          execution: {
++            model: &quot;gpt-5&quot;,
++            serviceTier: &quot;default&quot;,
++            reasoningLevel: &quot;medium&quot;,
++            permissionMode: &quot;full&quot;,
++            source: &quot;client/turn/requested&quot;,
++          },
++          source: &quot;tell&quot;,
++        },
++      });
++      seedEvent(harness.deps, {
++        ...context,
++        sequence: 103,
++        type: &quot;turn/input/accepted&quot;,
++        scope: foreground,
++        data: {
++          providerThreadId: context.providerThreadId,
++          clientRequestId: requestId,
++        },
++      });
++
++      const sweepTime = startedAt + TURN_START_DEADLINE_MS + 30_000;
++      vi.setSystemTime(sweepTime - 2_000);
++      seedEvent(harness.deps, {
++        ...context,
++        sequence: 104,
++        type: &quot;item/completed&quot;,
++        scope: foreground,
++        data: {
++          item: {
++            id: &quot;check-output&quot;,
++            type: &quot;agentMessage&quot;,
++            text: &quot;Output checked&quot;,
++          },
++        },
++      });
++
++      await sweepAt(harness, sweepTime);
++
++      expect(deadlineErrorCount(harness, fixture.thread.id)).toBe(0);
++      expect(
++        listQueuedThreadCommands(harness, &quot;thread.stop&quot;, fixture.thread.id),
++      ).toEqual([]);
++      expect(getThread(harness.db, fixture.thread.id)?.status).toBe(&quot;active&quot;);
++    });
++  });
++
+   it(&quot;leaves a long run alone between a completed turn and its next start&quot;, async () =&gt; {
+     vi.useFakeTimers({ toFake: [&quot;Date&quot;] });
+     await withTestHarness(async (harness) =&gt; {
+</pre></details>
+  <p><strong>Expected:</strong> zero deadline errors, no stop command, and an active foreground turn.</p>
+  <p><strong>Actual:</strong> the first assertion fails because the sweep records a deadline error.</p>
+  <pre>AssertionError: expected 1 to be +0 // Object.is equality
+
+- Expected
++ Received
+
+- 0
++ 1</pre>
+
+  <h2>5. Root cause</h2>
+  <p>The <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/packages/db/src/data/threads.ts#L2734-L2747">candidate predicate</a> checks the age of the thread status and the most recent completion of any turn. Both are old enough in the replay. New output on an older open turn does not change that predicate.</p>
+  <p>The lifecycle loads its <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/threads/lifecycle/run.ts#L81-L96">active turn from persisted events</a>. The <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/packages/db/src/data/events.ts#L4715-L4757">active-turn lookup</a> picks the latest root-looking start and checks completion only for that turn: <code>return completed ? null : latestStarted.turnId;</code> It never checks the earlier turn that accepted the follow-up. The delegate's start has no parent marker, so this lookup returns null even though the foreground turn remains open.</p>
+  <p>The <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/threads/thread-lifecycle.ts#L711-L755">deadline sweep</a> rechecks the candidate in a write transaction; the <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/threads/lifecycle/machine.ts#L1061-L1074">overdue transition</a> then treats the missing active turn as proof that it can stop the thread. Neither check weighs the acceptance and recent work from the earlier turn.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>At the final stop check, recognize a still-open foreground turn that accepted the latest request and has completed foreground work since the deadline cutoff. Keep the existing timeout when acceptance belongs to a different request or recent output comes only from a delegate. This addresses the verified stop decision without guessing how to classify every incomplete Codex turn start.</p>
+
+  <h2>7. Related behavior</h2>
+  <p>The adjacent never-started and just-completed tests cover different conditions: a truly missing start and a completion inside the sweep's grace window. Here the foreground turn had started and never completed.</p>
+
+  <h2>8. Verification</h2>
+  <p>The same agent repeated the frozen install, full Turbo build, and focused test in a second clean detached checkout at the same commit, with its own temporary directory and database fixture. Both builds succeeded (74 tasks each). Both test invocations exited 1 with the same assertion: one deadline error received, zero expected. No production files were changed for either run.</p>
+
+  <h2>9. Appendix</h2>
+  <p>The issue text was treated as an untrusted description of the symptoms. The test above was written against the repository's own server harness and event schema. No linked test, patch, branch, or external attachment was used.</p>
+</main></body></html>
