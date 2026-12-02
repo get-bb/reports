@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8566 ACP worker shutdown stalls with a connected tool client</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .pill { padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  table { border-collapse:collapse; width:100%; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8566 · ACP worker shutdown stalls with a connected tool client</h1>
+  <p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Low</span><span class="pill">providers</span><span class="pill">provider-acp</span><a href="https://github.com/get-bb/bb/issues/8566">GitHub issue</a><time datetime="2026-12-02">December 2, 2026</time></p>
+  <p><strong>REPRODUCED</strong> · Root-cause confidence: <strong>high</strong> · Base: <code>2f766f523f448b2e2167a5cf8370448e1ab93406</code></p>
+
+  <h2>TL;DR</h2>
+  <p>Closing the ACP bridge worker’s input should stop the worker after it shuts down its sessions. With a dynamic-tool client connection still open, the agent exits but the worker misses the shutdown deadline. It stops accepting new connections but waits for the remaining client to disconnect before it calls <code>process.exit(0)</code>.</p>
+
+  <h2>Claims vs. findings</h2>
+  <table><thead><tr><th>Claim</th><th>Finding</th></tr></thead><tbody>
+    <tr><td>A remaining dynamic-tool connection blocks shutdown.</td><td><strong>Verified.</strong> The fixture connected, the agent exited, and the bridge failed to exit within the next ten seconds in both runs.</td></tr>
+    <tr><td>The agent’s continued existence is necessary for the hang.</td><td><strong>Not necessary.</strong> The fixture kept the connection open separately and observed the agent exiting before it started the shutdown deadline. This run does not demonstrate orphaned agent children.</td></tr>
+    <tr><td>The suggested HTTP bulk-close API applies to this listener.</td><td><strong>Not applicable.</strong> The listener is a <code>node:net</code> server, so it must close the accepted TCP sockets it owns.</td></tr>
+  </tbody></table>
+
+  <h2>Environment</h2>
+  <p>Trusted public <code>get-bb/bb</code> <code>main</code> at the commit above, Linux, Node.js 22.19.0, pnpm 9.15.0, Vitest 4.1.12. The tests spawn the real ACP bridge worker with a local fixture agent, a fresh temporary directory, and an OS-assigned loopback port. No BB dev app, real accounts, or stored runtime data are needed.</p>
+
+  <h2>Minimal reproduction</h2>
+  <ol>
+    <li>Check out the pinned commit and install the locked dependencies.</li>
+    <li>Save the patch below as <code>repro.patch</code> at the repository root and apply it. It changes only the shutdown test.</li>
+    <li>Run the single new case. It starts a session with a dynamic tool, keeps its test client connected, closes worker stdin, waits for the agent to exit, then waits up to ten seconds for the worker to exit.</li>
+  </ol>
+  <pre>git switch --detach 2f766f523f448b2e2167a5cf8370448e1ab93406
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/provider-bridge-acp
+git apply repro.patch
+pnpm exec turbo run test --filter=@bb/provider-bridge-acp -- shutdown.test.ts -t 'dynamic tool session'</pre>
+  <details><summary>Reproduction patch</summary><pre>diff --git a/packages/provider-bridge-acp/src/bridge/shutdown.test.ts b/packages/provider-bridge-acp/src/bridge/shutdown.test.ts
+index ebd929b097..c7c0e385d4 100644
+--- a/packages/provider-bridge-acp/src/bridge/shutdown.test.ts
++++ b/packages/provider-bridge-acp/src/bridge/shutdown.test.ts
+@@ -1,5 +1,13 @@
+ import { spawn } from &quot;node:child_process&quot;;
+-import { existsSync, mkdtempSync, rmSync, writeFileSync } from &quot;node:fs&quot;;
++import { once } from &quot;node:events&quot;;
++import {
++  existsSync,
++  mkdtempSync,
++  readFileSync,
++  rmSync,
++  writeFileSync,
++} from &quot;node:fs&quot;;
++import { createConnection, type Socket } from &quot;node:net&quot;;
+ import { tmpdir } from &quot;node:os&quot;;
+ import { join } from &quot;node:path&quot;;
+ import { fileURLToPath } from &quot;node:url&quot;;
+@@ -29,17 +37,19 @@ const shutdowns = ([&quot;SIGTERM&quot;, &quot;SIGINT&quot;, &quot;stdin&quot;] as const).filter(
+ );
+ const connections = [&quot;session&quot;, &quot;discovery&quot;] as const;
+&#32;
+-it.each(
+-  connections.flatMap((connection) =&gt;
++it.each([
++  ...connections.flatMap((connection) =&gt;
+     shutdowns.map((shutdown) =&gt; ({ connection, shutdown })),
+   ),
+-)(
++  { connection: &quot;dynamic tool session&quot;, shutdown: &quot;stdin&quot; } as const,
++])(
+   &quot;reaps $connection agents on $shutdown and refuses new agents during shutdown&quot;,
+   async ({ connection, shutdown }) =&gt; {
+     const dir = mkdtempSync(join(tmpdir(), &quot;bb-acp-shutdown-&quot;));
+     const readyFile = join(dir, &quot;ready&quot;);
+     const stoppingFile = join(dir, &quot;stopping&quot;);
+     const lateFile = join(dir, &quot;late&quot;);
++    const toolPortFile = join(dir, &quot;tool-port&quot;);
+     const agentFile = join(dir, &quot;agent.mjs&quot;);
+     const lifeline = await createProcessLifeline();
+     onTestFinished(() =&gt; lifeline.close());
+@@ -60,6 +70,9 @@ input.on(&quot;line&quot;, (line) =&gt; {
+     process.stdout.write(JSON.stringify({ jsonrpc: &quot;2.0&quot;, id: message.id, result: { protocolVersion: 1 } }) + &quot;\\n&quot;);
+   }
+   if (message.method === &quot;session/new&quot;) {
++    const toolPort = message.params.mcpServers.flatMap((server) =&gt; server.env ?? [])
++      .find(({ name }) =&gt; name === &quot;BB_ACP_DYNAMIC_TOOL_PORT&quot;);
++    if (toolPort) writeFileSync(process.env.TOOL_PORT_FILE, toolPort.value);
+     process.stdout.write(JSON.stringify({ jsonrpc: &quot;2.0&quot;, id: message.id, result: { sessionId: &quot;shutdown-session&quot; } }) + &quot;\\n&quot;);
+   }
+ });
+@@ -98,6 +111,7 @@ input.on(&quot;line&quot;, (line) =&gt; {
+           args: [agentFile],
+           env: {
+             READY_FILE: ready,
++            TOOL_PORT_FILE: toolPortFile,
+             STOPPING_FILE: stoppingFile,
+             HANG_INITIALIZE: hang ? &quot;1&quot; : &quot;0&quot;,
+           },
+@@ -109,14 +123,25 @@ input.on(&quot;line&quot;, (line) =&gt; {
+         JSON.stringify({ jsonrpc: &quot;2.0&quot;, id, method, params }) + &quot;\n&quot;,
+       );
+     }
++    const withDynamicTool = connection === &quot;dynamic tool session&quot;;
++    let toolSocket: Socket | undefined;
+     try {
+-      if (connection === &quot;session&quot;) {
++      if (connection !== &quot;discovery&quot;) {
+         send(
+           &quot;thread/start&quot;,
+           {
+             threadId: &quot;shutdown-thread&quot;,
+             cwd: dir,
+             instructionMode: &quot;append&quot;,
++            ...(withDynamicTool &amp;&amp; {
++              dynamicTools: [
++                {
++                  name: &quot;example&quot;,
++                  description: &quot;Example tool&quot;,
++                  inputSchema: { type: &quot;object&quot; },
++                },
++              ],
++            }),
+             options: {
+               permissionMode: &quot;full&quot;,
+               permissionScope: &quot;full&quot;,
+@@ -139,6 +164,12 @@ input.on(&quot;line&quot;, (line) =&gt; {
+       await waitFor(() =&gt; existsSync(readyFile));
+       const [agent] = await lifeline.waitForHolders(1);
+       expect(agent?.alive()).toBe(true);
++      if (withDynamicTool) {
++        const port = Number(readFileSync(toolPortFile, &quot;utf8&quot;));
++        toolSocket = createConnection({ host: &quot;127.0.0.1&quot;, port });
++        toolSocket.on(&quot;error&quot;, () =&gt; {});
++        await once(toolSocket, &quot;connect&quot;);
++      }
+       if (shutdown === &quot;stdin&quot;) worker.stdin.end();
+       else worker.kill(shutdown);
+       await waitFor(
+@@ -158,6 +189,7 @@ input.on(&quot;line&quot;, (line) =&gt; {
+           2,
+         );
+       }
++      if (withDynamicTool) await waitFor(() =&gt; !agent?.alive());
+       await Promise.race([
+         exited,
+         delay(10_000).then(() =&gt; {
+@@ -168,6 +200,7 @@ input.on(&quot;line&quot;, (line) =&gt; {
+       expect(existsSync(lateFile), &quot;shutdown admitted a new agent&quot;).toBe(false);
+       expect(worker.exitCode, stderr).toBe(0);
+     } finally {
++      toolSocket?.destroy();
+       worker.stdin.destroy();
+       if (worker.exitCode === null &amp;&amp; worker.signalCode === null)
+         worker.kill(&quot;SIGKILL&quot;);
+</pre></details>
+  <p><strong>Expected:</strong> The agent and worker exit, the worker returns status 0, and Vitest reports one passing test.</p>
+  <p><strong>Actual:</strong> The agent exits, but the worker stays alive past the ten-second deadline. Both runs returned exit status 1 and printed:</p>
+  <pre>FAIL  |@bb/provider-bridge-acp| src/bridge/shutdown.test.ts &gt; reaps 'dynamic tool session' agents on 'stdin' and refuses new agents during shutdown
+Error: Bridge did not exit</pre>
+
+  <h2>Root cause</h2>
+  <p>The <a href="https://github.com/get-bb/bb/blob/2f766f523f448b2e2167a5cf8370448e1ab93406/packages/provider-bridge-acp/src/bridge/bridge.ts#L588-L610">TCP server’s setup</a> hands each accepted socket to a handler but does not retain it for shutdown. <a href="https://github.com/get-bb/bb/blob/2f766f523f448b2e2167a5cf8370448e1ab93406/packages/provider-bridge-acp/src/bridge/bridge.ts#L4564-L4608">Shutdown awaits the listener’s close callback</a> after agent cleanup. That callback cannot run while an accepted connection remains open, so shutdown never reaches the final process exit while that connection stays open.</p>
+
+  <h2>Proposed fix</h2>
+  <p>Track accepted tool sockets until they close. On shutdown, stop accepting new connections, destroy any remaining sockets, and keep waiting for the listener’s close callback. This preserves agent cleanup ordering and avoids using a timer to skip socket cleanup.</p>
+
+  <h2>Verification</h2>
+  <p>I repeated the test in a second, clean detached worktree at the same commit, with a separate frozen install and generated prerequisites. I applied only the patch above and reran the same Turbo command. The worker again missed the ten-second deadline after the agent exited. The fixture created a separate temporary directory and an OS-assigned loopback port on each run.</p>
+
+  <h2>Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/5371">#5371</a> also concerns ACP shutdown, but concerns agent processes that outlive the worker. This case isolates a worker that stays alive after the agent exits.</p>
+
+  <h2>Evidence notes</h2>
+  <p>The report evaluated the issue’s technical claims without executing anything supplied in the issue. The patch above was written from the trusted checkout’s existing shutdown test. No external links from the issue or linked branches were used.</p>
+</main></body>
+</html>
