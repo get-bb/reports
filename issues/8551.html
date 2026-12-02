@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8551 Retry incomplete selected-model reasoning discovery</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8551 · Retry incomplete selected-model reasoning discovery</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers, provider-acp</span>
+    <a href="https://github.com/get-bb/bb/issues/8551">open on GitHub</a>
+    <span>2026-12-02 · base <code>4d7a9af6097b</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>When you select a model, bb can ask the provider what reasoning levels it supports. A provider can return a valid catalog without finding an answer for the selected model. The server treats that response as final anyway and never asks again for the same cache entry. In two clean checkouts, a model stayed unknown even after the normal retry window and after the host was ready to return its reasoning levels.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table>
+    <tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>A successful catalog response can still leave the selected model unknown.</td><td class="ok">Verified</td><td>The execution-options test sends this exact result shape over the host RPC boundary and sees an unknown model.</td></tr>
+    <tr><td>A subsequent read cannot recover after the cooldown.</td><td class="ok">Verified</td><td>The first post-cooldown read still returns the original unknown model even though the host fixture now supplies a known model with reasoning levels.</td></tr>
+    <tr><td>Refreshing the full catalog does not clear the selected-model cache.</td><td class="ok">Verified in source</td><td>The full-refresh settlement updates the catalog without clearing the selected-model entries.</td></tr>
+    <tr><td>The custom ACP agent timed out and then recovered in the reported desktop and CLI setup.</td><td class="unv">Not run</td><td>The ACP bridge source shows how a failed configuration switch can leave support unknown. This test covers the downstream server behavior, not that agent, the app, or command timing.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul>
+    <li>Trusted <code>get-bb/bb</code> main commit <code>4d7a9af6097bc785ccfa8283c46b98d5ff251fe8</code>; Debian 12, Node v22.19.0, pnpm 9.15.0.</li>
+    <li>Server execution-options tests with a migrated test database and an isolated host RPC responder; no live provider, desktop process, HTTP ports, or real bb data directory. Each run used its own scratch checkout and temporary-data directory.</li>
+  </ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Prepare a checkout and install from the lockfile:
+    <pre>git clone https://github.com/get-bb/bb.git
+cd bb
+git checkout --detach 4d7a9af6097bc785ccfa8283c46b98d5ff251fe8
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build build:types --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+    <li>Save the patch below as <code>repro.patch</code>, then apply it. It adds just the regression test, not the fix.
+    <pre>diff --git a/apps/server/test/providers/provider-model-catalog-store.test.ts b/apps/server/test/providers/provider-model-catalog-store.test.ts
+index 6e4fc007bb..19c576d0a6 100644
+--- a/apps/server/test/providers/provider-model-catalog-store.test.ts
++++ b/apps/server/test/providers/provider-model-catalog-store.test.ts
+@@ -284,6 +284,34 @@ describe(&quot;provider model catalog store&quot;, () =&gt; {
+     });
+   });
+ 
++  it(&quot;retries a selected-model probe that leaves reasoning unknown after the cooldown&quot;, async () =&gt; {
++    await withTestHarness(async (harness) =&gt; {
++      const host = setupCatalogHost(harness, { id: &quot;host-retry-unknown&quot; });
++      const unknown = modelList(&quot;a&quot;).map((model) =&gt; ({
++        ...model,
++        reasoningDiscovery: &quot;unknown&quot; as const,
++        supportedReasoningEfforts: [],
++      }));
++      host.setAnswer(() =&gt; catalogAnswer(unknown));
++      await host.read(&quot;codex&quot;);
++      const readSelected = async () =&gt;
++        (await host.read(&quot;codex&quot;, undefined, &quot;a&quot;)).models[0];
++      expect(await readSelected()).toMatchObject({
++        reasoningDiscovery: &quot;unknown&quot;,
++        supportedReasoningEfforts: [],
++      });
++
++      host.setAnswer((command) =&gt;
++        catalogAnswer(command.selectedModel ? modelList(&quot;a&quot;) : unknown),
++      );
++      host.clock.now += 29 * SECOND;
++      expect((await readSelected())?.reasoningDiscovery).toBe(&quot;unknown&quot;);
++
++      host.clock.now += SECOND;
++      expect(await readSelected()).toEqual(modelList(&quot;a&quot;)[0]);
++    });
++  });
++
+   it(&quot;retains confirmed empty reasoning without probing it again after the failure cooldown&quot;, async () =&gt; {
+     await withTestHarness(async (harness) =&gt; {
+       const host = setupCatalogHost(harness, { id: &quot;host-known-empty&quot; });</pre></li>
+    <li>Run the focused test:
+    <pre>git apply repro.patch
+export TMPDIR="$(mktemp -d)"
+pnpm exec turbo run test --filter=@bb/server -- \
+  test/providers/provider-model-catalog-store.test.ts \
+  -t 'retries a selected-model probe that leaves reasoning unknown after the cooldown'</pre></li>
+  </ol>
+  <p><strong>Expected:</strong> The selected model is still unknown at 29 seconds, then matches the recovered, known model at 30 seconds. The test passes.</p>
+  <p><strong>Actual:</strong> The 29-second assertion passes. The 30-second read fails the equality assertion:</p>
+  <pre>AssertionError: expected { id: &#x27;a&#x27;, model: &#x27;a&#x27;, …(6) } to deeply equal { id: &#x27;a&#x27;, model: &#x27;a&#x27;, …(6) }
+
+- Expected
++ Received
+
+@@ -3,13 +3,8 @@
+    &quot;description&quot;: &quot;&quot;,
+    &quot;displayName&quot;: &quot;a&quot;,
+    &quot;id&quot;: &quot;a&quot;,
+    &quot;isDefault&quot;: false,
+    &quot;model&quot;: &quot;a&quot;,
+-   &quot;reasoningDiscovery&quot;: &quot;known&quot;,
+-   &quot;supportedReasoningEfforts&quot;: [
+-     {
+-       &quot;description&quot;: &quot;&quot;,
+-       &quot;reasoningEffort&quot;: &quot;low&quot;,
+-     },
+-   ],
++   &quot;reasoningDiscovery&quot;: &quot;unknown&quot;,
++   &quot;supportedReasoningEfforts&quot;: [],
+  }
+
+ ❯ test/providers/provider-model-catalog-store.test.ts:311:36</pre>
+
+  <h2>5. Root cause</h2>
+  <p>The <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/packages/provider-bridge-acp/src/bridge/bridge.ts#L1437-L1474">ACP bridge catches a model-switch error</a> and returns the support it has without requiring the selected model to have been discovered. The server <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/providers/provider-model-catalog-store.ts#L676-L701">marks the probe answered before checking for a matching known result</a>. In the no-discovery case, the early return still runs the <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/providers/provider-model-catalog-store.ts#L725-L729">cleanup that assigns infinite expiry</a> rather than the failure cooldown.</p>
+  <p>The next selection <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/providers/provider-model-catalog-store.ts#L640-L652">reuses that already-completed probe</a> for the same launch fingerprint. A <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/server/src/services/providers/provider-model-catalog-store.ts#L523-L545">successful full refresh</a> can update the catalog but does not invalidate the selected probe; if that catalog still says unknown, the selected probe remains stuck.</p>
+  <pre>answered = true;
+…
+if (discovered.length === 0 || current?.reasoningDiscovery !== "unknown")
+  return;
+…
+refresh.expiresAt = answered ? Infinity : options.now() + FAILURE_TTL_MS;</pre>
+
+  <h2>6. Proposed fix</h2>
+  <p>Keep in-flight deduplication, but mark the selected probe successful only when it updates the cached model with known reasoning support. An incomplete reply should get the same 30-second cooldown as a failed RPC. A known result with zero reasoning levels is complete and should not be retried.</p>
+
+  <h2>7. Verification</h2>
+  <p>The same investigator ran the test from two clean detached checkouts at the base commit. Only the test patch was applied, and each run used a separate temporary-data directory. Both commands exited with status 1 at the same final assertion. No correction to the server diagnosis was needed; the report is limited to the server behavior and does not claim a live ACP timeout reproduction.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/8009">#8009</a> concerns a model already classified as known with an empty effort list. Here the model is never classified as known.</p>
+
+  <h2>9. Appendix</h2>
+  <p>Classification and pull-request linkage were checked through GitHub metadata. No linked open pull request was found during investigation. The reproduction uses the repository’s own host RPC fixture and no issue-supplied commands, binaries, or attachments.</p>
+</main></body></html>
