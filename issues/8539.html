@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8539 Machine proxy has no deadline for HTTPS connection setup</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8539 · Machine proxy has no deadline for HTTPS connection setup</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">host</span>
+    <a href="https://github.com/get-bb/bb/issues/8539">open on GitHub</a>
+    <span>2026-12-02 · base <code>4d7a9af609</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>A client using the host daemon’s loopback proxy can be left waiting when the proxy’s HTTPS peer accepts TCP but never answers the TLS handshake. On two clean checkouts, a working TLS peer returned HTTP 200, but a silent peer received a handshake record and neither the GET nor the WebSocket upgrade completed before the six-second test watchdog. The proxy forwards requests without a handshake deadline, so its normal upstream-error handling never runs while the peer stays silent.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>With no TLS reply, both an ordinary request and a WebSocket upgrade wait.</td><td class="ok">Verified</td><td>The loopback peer accepted TCP and saw a TLS record in both cases. The downstream watchdog fired in each clean run.</td></tr>
+    <tr><td>Runtime CLI calls can be routed through this proxy.</td><td class="ok">Verified in source</td><td>The host daemon selects the proxy URL for runtime shells when a proxy is active.</td></tr>
+    <tr><td>An intermittent uplink failure has the same cause in production.</td><td class="unv">Not checked</td><td>No production instance, Connect tunnel, or external peer was used. The test also does not cover POST bodies or a stall after TLS is established.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Trusted <code>origin/main</code>: <code>4d7a9af6097bc785ccfa8283c46b98d5ff251fe8</code>.</li><li>Debian 12 (Linux x86-64), Node.js v22.19.0, OpenSSL 3.0.22, pnpm 9.15.0. No provider or full bb instance.</li><li>Three loopback listeners use OS-assigned ephemeral ports. The only fixture data is a disposable, locally trusted certificate and key in a new temporary directory for each run.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Check out the trusted base in a clean directory. The proxy module imports only Node built-ins; the test can execute it directly with Node v22.19.0.</li>
+    <li>Save the test below as <code>repro.mjs</code> outside the checkout, then run this from the checkout root (set <code>REPRO</code> to the absolute path of that file):
+<pre>fixture=$(mktemp -d)
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+  -subj '/CN=loopback-probe' -addext 'subjectAltName=IP:127.0.0.1' \
+  -keyout "$fixture/key.pem" -out "$fixture/cert.pem"
+NODE_EXTRA_CA_CERTS="$fixture/cert.pem" node "$REPRO" "$fixture"
+result=$?
+rm -- "$fixture/key.pem" "$fixture/cert.pem"
+rmdir "$fixture"
+printf 'exit=%s\n' "$result"</pre></li>
+    <li>Expected: <code>HTTP 200 control</code> for the healthy peer; an HTTP 5xx or a closed connection for each stalled request before the caller’s watchdog, assuming a proxy deadline shorter than this test’s six-second window. The six seconds are an observation bound, not a product timeout specification.</li>
+  </ol>
+  <p>Actual TAP excerpts, identical in both runs:</p>
+<pre>ok 1 - healthy TLS reaches the upstream application
+# HTTP 200 control
+not ok 2 - GET fails at the proxy when upstream TLS never completes
+# GET: TLS record 0x16 received; client watchdog (6000 ms)
+not ok 3 - WebSocket upgrade fails at the proxy when upstream TLS never completes
+# WebSocket upgrade: TLS record 0x16 received; client watchdog (6000 ms)
+# pass 1
+# fail 2</pre>
+  <details><summary>Complete reproduction test</summary><pre>import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { test } from "node:test";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const { startMachineAuthProxy } = await import(pathToFileURL(join(
+  process.cwd(), "apps/host-daemon/src/machine-auth-proxy.ts",
+)));
+const fixture = process.argv[2];
+const deadlineMs = 6000;
+
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+function callProxy(serverUrl, upgrade = false) {
+  return new Promise((resolve, reject) =&gt; {
+    const client = http.get(`${serverUrl}/probe`, {
+      agent: false,
+      headers: upgrade ? { Connection: "Upgrade", Upgrade: "websocket" } : {},
+    });
+    const watchdog = setTimeout(() =&gt; {
+      resolve(`client watchdog (${deadlineMs} ms)`);
+      client.destroy();
+    }, deadlineMs);
+    client.once("error", (error) =&gt; {
+      clearTimeout(watchdog);
+      resolve(`client error: ${error.code}`);
+    });
+    client.once("upgrade", (_response, socket) =&gt; {
+      clearTimeout(watchdog);
+      resolve("HTTP 101");
+      socket.destroy();
+    });
+    client.once("response", async (response) =&gt; {
+      try {
+        let body = "";
+        for await (const chunk of response) body += chunk;
+        resolve(`HTTP ${response.statusCode} ${body}`.trim());
+      } catch (error) {
+        reject(error);
+      } finally {
+        clearTimeout(watchdog);
+      }
+    });
+  });
+}
+
+test("healthy TLS reaches the upstream application", async (context) =&gt; {
+  const origin = https.createServer({
+    key: readFileSync(join(fixture, "key.pem")),
+    cert: readFileSync(join(fixture, "cert.pem")),
+  }, (request, response) =&gt; response.end(request.headers["x-probe"]));
+  const port = await listen(origin);
+  context.after(() =&gt; new Promise((done) =&gt; origin.close(done)));
+  const proxy = await startMachineAuthProxy({
+    target: () =&gt; ({ url: `https://127.0.0.1:${port}`, headers: { "x-probe": "control" } }),
+  });
+  context.after(() =&gt; proxy.close());
+  const result = await callProxy(proxy.serverUrl);
+  context.diagnostic(result);
+  assert.equal(result, "HTTP 200 control");
+});
+
+for (const [name, upgrade] of [["GET", false], ["WebSocket upgrade", true]]) {
+  test(`${name} fails at the proxy when upstream TLS never completes`, async (context) =&gt; {
+    const socks = new Set();
+    let firstRecord;
+    const silentPeer = net.createServer((socket) =&gt; {
+      socks.add(socket);
+      socket.once("data", (bytes) =&gt; { firstRecord ??= bytes[0]; });
+      socket.once("close", () =&gt; socks.delete(socket));
+    });
+    const port = await listen(silentPeer);
+    context.after(() =&gt; {
+      for (const socket of socks) socket.destroy();
+      return new Promise((done) =&gt; silentPeer.close(done));
+    });
+    const proxy = await startMachineAuthProxy({
+      target: () =&gt; ({ url: `https://127.0.0.1:${port}`, headers: {} }),
+    });
+    context.after(() =&gt; proxy.close());
+    const result = await callProxy(proxy.serverUrl, upgrade);
+    assert.equal(firstRecord, 0x16, "peer must receive a TLS handshake record");
+    context.diagnostic(`${name}: TLS record 0x16 received; ${result}`);
+    assert.match(result, /^(HTTP 5\d\d|client error: ECONNRESET)$/);
+  });
+}</pre></details>
+
+  <h2>5. Root cause</h2>
+  <p><a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/host-daemon/start-host-daemon.ts#L141-L152">The daemon starts the proxy when server headers are supplied or multiple routes exist</a> and <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/host-daemon/start-host-daemon.ts#L166-L177">passes its URL to runtime shells</a>. <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/host-daemon/machine-auth-proxy.ts#L127-L145"><code>openUpstreamRequest</code></a> selects <code>https.request</code> for HTTPS but sets no handshake deadline. <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/host-daemon/machine-auth-proxy.ts#L163-L187">The ordinary HTTP path</a> pipes the request and maps an upstream error to 502 before response headers; <a href="https://github.com/get-bb/bb/blob/4d7a9af6097bc785ccfa8283c46b98d5ff251fe8/apps/host-daemon/machine-auth-proxy.ts#L207-L235">the upgrade path</a> ends the upstream request and destroys the client socket on an upstream error. Neither destroys a request solely because TLS has not completed. Once TCP is connected, a silent peer need not generate a socket error or an HTTP response. The watchdog in the test ends the downstream call; the proxy does not.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>Bound the time to establish a new upstream connection; for HTTPS, wait for TLS readiness, not just the TCP connect event. On expiry, destroy the upstream request so both downstream paths terminate. Clear the deadline when the connection is ready or closes, and do not put a response timeout on established connections. The smallest fix can fail the call rather than retry. If a fix retries, ensure it never replays a request that may already have been delivered upstream.</p>
+
+  <h2>7. Linked pull request</h2>
+  <p><a href="https://github.com/get-bb/bb/pull/8540">#8540</a> proposes a readiness deadline and bounded retries in both proxy paths, and defers forwarding until the socket is ready. That targets the missing deadline identified here. This was a static diff review only: no PR code was checked out or executed. The six-second reproduction window is shorter than the PR’s proposed timeout and does not validate that patch or its retry behavior.</p>
+
+  <h2>8. Verification</h2>
+  <p>The same investigator repeated the command above in a second clean, detached checkout at the same full commit, with a freshly generated certificate, a new fixture directory, and new ephemeral loopback ports. Both runs exited 1 with one passing control and the same two watchdog failures. The first checkout also passed the focused host-daemon Turbo build after explicitly building the Plugin SDK; the initial workspace-wide build stopped in the GitHub plugin on missing SDK build outputs. The harness executes the unchanged proxy source, independently of either build.</p>
+
+  <h2>9. Related issues</h2>
+  <p>No related issue was needed to reproduce this connection-stage failure. An already-established TLS connection going silent is outside this report’s scope.</p>
+
+  <h2>10. Evidence handling</h2>
+  <p>The report uses the issue as a set of claims, not as instructions. The executable reproduction and code references were produced from trusted <code>main</code> and the local loopback observations.</p>
+</main></body></html>
