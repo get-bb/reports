@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8578 Marketplace search repeats database reads</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; border:1px solid var(--line); }
+  table { border-collapse:collapse; width:100%; font-size:14px; }
+  td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); }
+  code,pre { font:13px ui-monospace,monospace; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); } .ok { color:var(--ok); } .unv { color:var(--warn); }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8578 · Marketplace search repeats database reads</h1>
+  <p class="meta"><span class="pill">Bug</span><span class="pill">Medium</span><span class="pill">Effort: Low</span><span class="pill">plugins, perf</span><a href="https://github.com/get-bb/bb/issues/8578">open on GitHub</a><span>2026-12-03 · base <code>f5af70c9c5ab</code></span></p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>Marketplace search reads installed-plugin data once for the catalog, then asks SQLite for the installed row again for every listing. It also queries stored icon data once for every non-bundled listing, including those with no cached icon. Both reads grow with the number of listings, even when the requested filter matches only eight. The same real SQLite fixture exceeded the query budget in two clean checkouts.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>Installed state incurs one read per listing on top of the initial list.</td><td class="ok">Verified</td><td>60 executions: one list plus 59 candidate listings.</td></tr>
+    <tr><td>Stored icon reads grow with the number of non-bundled listings.</td><td class="ok">Verified</td><td>10 executions: two seeded listings and eight fixture listings. Only two fixture icon rows exist.</td></tr>
+    <tr><td>The reported large database showed substantial main-thread CPU cost.</td><td class="unv">Not measured here</td><td>This test proves excess queries rather than wall time or CPU cost on the reporter’s database.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <p>Public <code>get-bb/bb</code> main at <code>f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad</code>, Linux x86-64, Node v22.19.0, pnpm 9.15.0. The test uses a freshly migrated in-memory SQLite database and a unique temporary data directory per invocation. No server, ports, providers, or network fetches are needed.</p>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Use a clean checkout at the base commit. From its root run <code>pnpm install --frozen-lockfile --prefer-offline</code>, <code>pnpm exec turbo run build --filter=@get-bb/plugin-sdk</code>, then <code>pnpm exec turbo run build</code>.</li>
+    <li>Save the test shown below as <code>apps/server/test/services/plugin-catalog/search-query-budget.test.ts</code>.</li>
+    <li>From the root run <pre>pnpm exec turbo run test --filter=@bb/server -- test/services/plugin-catalog/search-query-budget.test.ts</pre></li>
+  </ol>
+  <p>The eight fixture results and their two distinct icon URLs and tint flags pass. The query budget fails, with Vitest’s diff shown below:</p>
+  <pre>- Expected
++ Received
+
+  {
+-   &quot;plugin_marketplace_icons&quot;: 1,
+-   &quot;plugins&quot;: 1,
++   &quot;plugin_marketplace_icons&quot;: 10,
++   &quot;plugins&quot;: 60,
+  }</pre>
+  <details><summary>Full reproduction test</summary><pre>import { mkdtemp, rm } from &quot;node:fs/promises&quot;;
+import { tmpdir } from &quot;node:os&quot;;
+import { join } from &quot;node:path&quot;;
+import { replacePluginMarketplaceIcons, upsertPluginMarketplace } from &quot;@bb/db&quot;;
+import { createMigratedConnection } from &quot;@bb/db/testing&quot;;
+import { expect, it } from &quot;vitest&quot;;
+import { createPluginCatalogService } from &quot;../../../src/services/plugin-catalog/plugin-catalog-service.js&quot;;
+
+it(&quot;searches installed state and marketplace icons with a fixed query budget&quot;, async () =&gt; {
+  const queries = { plugins: 0, plugin_marketplace_icons: 0 };
+  const db = createMigratedConnection({
+    queryPlanObserver: () =&gt; ({
+      observeFirstExecution(sql) {
+        if (/^select\b.*\bfrom &quot;plugins&quot;/is.test(sql)) queries.plugins++;
+        if (/^select\b.*\bfrom &quot;plugin_marketplace_icons&quot;/is.test(sql)) {
+          queries.plugin_marketplace_icons++;
+        }
+      },
+    }),
+  });
+  const dataDir = await mkdtemp(join(tmpdir(), &quot;bb-catalog-query-budget-&quot;));
+  const unexpectedCall = async (): Promise&lt;never&gt; =&gt; {
+    throw new Error(&quot;search must use the local catalog&quot;);
+  };
+  try {
+    const catalog = createPluginCatalogService({
+      db,
+      appVersion: &quot;1.0.0&quot;,
+      dataDir,
+      marketplaceUrl: &quot;https://catalog-fixture.test/marketplace.json&quot;,
+      fetch: unexpectedCall,
+      plugins: {
+        installOfficialPlugin: unexpectedCall,
+        installCatalogPlugin: unexpectedCall,
+        resolveCatalogNpmSource: unexpectedCall,
+      },
+    });
+    for (const name of [&quot;sample-svg&quot;, &quot;sample-png&quot;]) {
+      const manifestUrl = `https://${name}.test/marketplace.json`;
+      upsertPluginMarketplace(db, {
+        name,
+        sourceKind: &quot;https&quot;,
+        manifestUrl,
+        sourceGitRef: null,
+        sourceGitSubdirectory: null,
+        sourceGitCommit: null,
+        manifestJson: JSON.stringify({
+          schemaVersion: 1,
+          name,
+          displayName: name,
+          plugins: Array.from({ length: 4 }, (_, index) =&gt; ({
+            id: `budget-${index}`,
+            displayName: `Budget fixture ${index}`,
+            description: &quot;A catalog fixture.&quot;,
+            icon: { url: `./icon.${name === &quot;sample-svg&quot; ? &quot;svg&quot; : &quot;png&quot;}` },
+            author: { name },
+            source: {
+              git: {
+                url: `https://github.com/${name}/fixture-${index}.git`,
+                ref: &quot;v1.0.0&quot;,
+              },
+            },
+          })),
+        }),
+        statsJson: null,
+        etag: null,
+        lastModified: null,
+        lastSuccessfulRefreshAt: null,
+        lastAttemptedRefreshAt: null,
+        lastError: null,
+      });
+      replacePluginMarketplaceIcons(db, name, [
+        {
+          marketplaceName: name,
+          entryId: &quot;budget-0&quot;,
+          sourceUrl: `https://${name}.test/icon`,
+          contentType: name === &quot;sample-svg&quot; ? &quot;image/svg+xml&quot; : &quot;image/png&quot;,
+          etag: null,
+          contentHash: name,
+          bytes: Buffer.from(name),
+        },
+      ]);
+    }
+
+    const results = await catalog.search(&quot;budget fixture&quot;);
+    expect(results).toHaveLength(8);
+    expect(results.filter(({ entryId }) =&gt; entryId === &quot;budget-0&quot;)).toEqual([
+      expect.objectContaining({
+        iconUrl:
+          &quot;/api/v1/plugin-catalog/icons/sample-png/budget-0?h=sample-png&quot;,
+        iconTinted: false,
+      }),
+      expect.objectContaining({
+        iconUrl:
+          &quot;/api/v1/plugin-catalog/icons/sample-svg/budget-0?h=sample-svg&quot;,
+        iconTinted: true,
+      }),
+    ]);
+    expect(queries).toEqual({ plugins: 1, plugin_marketplace_icons: 1 });
+  } finally {
+    db.$client.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <p>The <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/apps/server/src/routes/plugin-catalog.ts#L38-L44">HTTP search route</a> delegates to the catalog service. The service calls <code>listInstalledPlugins(deps.db)</code> to build the listing-provenance set, then <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/apps/server/src/services/plugin-catalog/plugin-catalog-service.ts#L1195-L1232">builds every enabled listing</a>. That builder calls <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/apps/server/src/services/plugin-catalog/plugin-catalog-service.ts#L533-L536"><code>getInstalledPlugin(deps.db, pluginId)</code></a> and, for non-bundled listings, <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/apps/server/src/services/plugin-catalog/plugin-catalog-service.ts#L472-L511"><code>entryIconAsset</code></a>, which reads one icon row. This repeats queries for information that can be looked up from two sets of rows. The text filter runs after listing construction.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>Index the installed rows already read by plugin ID. Fetch icon hashes and content types for enabled marketplaces in one query without reading the image blobs, and key them by marketplace and entry ID. Keep bundled icon loading and the direct asset endpoint unchanged.</p>
+
+  <h2>7. Verification</h2>
+  <p>The same investigator repeated the exact command in an independently fresh detached worktree at the same base commit, with the reproduction test as the only source addition. The second run again failed only the query budget, with 60 plugin reads and 10 icon reads. No corrections to the measured counts were needed.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/8127">#8127</a> concerns marketplace refresh performance, a separate path.</p>
+
+  <h2>9. Appendix</h2>
+  <p>The issue was treated as untrusted input. The reproduction was written from repository code, not copied from the issue.</p>
+</main></body></html>
