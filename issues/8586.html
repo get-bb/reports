@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8586 Mobile push sender ignores delivery receipts</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; }
+  table { border-collapse:collapse; width:100%; } th,td { padding:8px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+  code,pre { font-family:ui-monospace,monospace; font-size:13px; } pre { border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8586 · Mobile push sender ignores delivery receipts</h1>
+  <p class="meta">Bug · Medium priority · Medium effort · remote · December 3, 2026 · <a href="https://github.com/get-bb/bb/issues/8586">GitHub issue</a></p>
+  <p><strong>Verdict: REPRODUCED</strong> · <strong>Root-cause confidence: high</strong></p>
+  <p>The push relay can accept a notification for processing and later report that the device is not registered. bb treats the initial acknowledgment as mobile success but never checks the later receipt. The device stays registered in bb, and the next send targets it again.</p>
+
+  <h2>Claims and findings</h2>
+  <table>
+    <thead><tr><th>Claim</th><th>Finding</th></tr></thead>
+    <tbody>
+      <tr><td>The send command lists mobile after an accepted ticket.</td><td>Verified. The first send returned <code>{"ok":true,"channels":["web","desktop","mobile"]}</code>.</td></tr>
+      <tr><td>A receipt-only registration failure leaves the device listed and eligible for future sends.</td><td>Verified at the plugin boundary. The relay fixture had the terminal receipt available, but bb did not query it. The second send went to the same subscription.</td></tr>
+      <tr><td>Android reinstall and the original device's FCM outcome.</td><td>Not tested. The reproduction isolated the bb sender from the phone, network and live Expo service. It does not establish how quickly any particular live token becomes invalid.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Environment and reproduction</h2>
+  <p>Trusted <code>get-bb/bb</code> main at <code>f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad</code>. Linux, Node v22.19.0, pnpm 9.15.0. The existing plugin SDK test host runs the real plugin and CLI handlers with fresh per-test storage and a synthetic relay injected through the existing fetch option. No server, ports, production data, live tokens or network requests are needed.</p>
+  <ol>
+    <li>In a fresh checkout of the base commit, run the setup commands below.</li>
+    <li>Copy the inline patch into <code>repro.patch</code> and apply it. It adds a test only. The relay accepts pushes at <code>send</code> and would return a terminal error if bb requested the ticket at <code>getReceipts</code>.</li>
+    <li>Run the focused test and the existing ticket-error control together. The fixture makes the receipt available immediately; the 500 ms wait is a local observation window, not a proposed production delay.</li>
+  </ol>
+  <pre>git checkout --detach f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=bb-plugin-push-notifications
+git apply repro.patch
+pnpm exec turbo run test --filter=bb-plugin-push-notifications -- server.test.ts -t 'retires a subscription|batches devices and removes'</pre>
+  <details><summary>Copyable reproduction patch</summary><pre><code>diff --git a/plugins/push-notifications/server.test.ts b/plugins/push-notifications/server.test.ts
+index c2d20bc1f9..3650c77691 100644
+--- a/plugins/push-notifications/server.test.ts
++++ b/plugins/push-notifications/server.test.ts
+@@ -1292,6 +1290,80 @@ describe("sending notifications", () =&gt; {
+     }
+   });
+ 
++  it("retires a subscription when an accepted push fails in its Expo receipt", async () =&gt; {
++    const sendUrl = "https://relay.example.test/push/send";
++    const receiptsUrl = "https://relay.example.test/push/getReceipts";
++    const requests: string[] = [];
++    const host = await setup({
++      fetch: async (url, init) =&gt; {
++        requests.push(url);
++        const send = url === sendUrl;
++        const receipts = url === receiptsUrl;
++        if (receipts)
++          expect(JSON.parse(init.body)).toEqual({ ids: ["test-ticket"] });
++        return {
++          ok: send || receipts,
++          status: send || receipts ? 200 : 404,
++          text: async () =&gt;
++            JSON.stringify({
++              data: send
++                ? [{ status: "ok", id: "test-ticket" }]
++                : {
++                    "test-ticket": {
++                      status: "error",
++                      details: { error: "DeviceNotRegistered" },
++                    },
++                  },
++            }),
++        };
++      },
++    });
++    try {
++      await host.harness.behavior.setSettings({ expoPushUrl: sendUrl });
++      await host.addSubscription(
++        "ExpoPushToken[synthetic]",
++        "Test device",
++        "android",
++      );
++      const first = await host.harness.behavior.runCli([
++        "send",
++        "--title",
++        "First",
++        "--json",
++      ]);
++      expect(first).toMatchObject({
++        exitCode: 0,
++        stdout: JSON.stringify({
++          ok: true,
++          channels: ["web", "desktop", "mobile"],
++        }),
++      });
++      await new Promise((resolve) =&gt; setTimeout(resolve, 500));
++      const list = await host.harness.behavior.runCli(["list", "--json"]);
++      const retry = await host.harness.behavior.runCli([
++        "send",
++        "--title",
++        "Second",
++        "--json",
++      ]);
++      expect({
++        deviceCount: listPushSubscriptionsOutputSchema.parse(
++          JSON.parse(list.stdout),
++        ).subscriptions.length,
++        queriedReceipt: requests.includes(receiptsUrl),
++        relaySends: requests.filter((url) =&gt; url === sendUrl).length,
++        retry: JSON.parse(retry.stdout),
++      }).toEqual({
++        deviceCount: 0,
++        queriedReceipt: true,
++        relaySends: 1,
++        retry: { ok: true, channels: ["web", "desktop"] },
++      });
++    } finally {
++      await host.cleanup();
++    }
++  });
++
+   it("opens the given thread and rejects unknown or deleted ones", async () =&gt; {
+     const host = await setup();
+     try {
+</code></pre></details>
+  <h3>Expected vs. actual</h3>
+  <p>Once the terminal receipt is processed, subsequent sends should skip the removed device. The test's assertion printed the following differences in both runs:</p>
+  <pre>- Expected
++ Received
+
+  {
+-   "deviceCount": 0,
+-   "queriedReceipt": true,
+-   "relaySends": 1,
++   "deviceCount": 1,
++   "queriedReceipt": false,
++   "relaySends": 2,
+    "retry": {
+      "channels": [
+        "web",
+        "desktop",
++       "mobile",
+      ],
+      "ok": true,
+    },
+  }</pre>
+
+  <h2>Root cause</h2>
+  <ol>
+    <li>The <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/plugins/push-notifications/sender.ts#L53-L71">ticket schema reads the ID</a>, but <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/plugins/push-notifications/sender.ts#L795-L820">the success branch counts the ticket and discards the ID</a>. The deletion path only receives immediate ticket errors.</li>
+    <li>Each send <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/plugins/push-notifications/sender.ts#L613-L648">loads the stored subscriptions and builds requests from them</a>. If a ticket is accepted, <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/plugins/push-notifications/sender.ts#L649-L661">the sender includes mobile in its return value</a>, and <a href="https://github.com/get-bb/bb/blob/f5af70c9c5ab785028f4f4b0ca27e1ca15e653ad/plugins/push-notifications/server.ts#L420-L448">the CLI echoes that result</a>. This acknowledges relay acceptance, not handset delivery.</li>
+  </ol>
+
+  <h2>Proposed fix and existing PR</h2>
+  <p>Keep accepted ticket IDs paired with the corresponding subscription and check their receipts asynchronously. Reuse the existing removal path for terminal <code>DeviceNotRegistered</code> receipts; missing receipts and transient errors are not evidence that a device should be removed. Keep the synchronous send result scoped to relay acceptance.</p>
+  <p><a href="https://github.com/get-bb/bb/pull/8587">PR #8587</a> already links to this issue. Its diff adds a delayed receipt lookup, terminal-error cleanup and test coverage. This is a static observation: the PR branch was not checked out or executed, and no fix verdict is claimed. <a href="https://github.com/get-bb/bb/issues/7578">#7578</a> concerns a different failure: relay rejection of a mixed-project batch, not an accepted ticket followed by an error receipt.</p>
+
+  <h2>Verification</h2>
+  <p>The same investigator repeated the setup and test command from a second clean checkout at the same full commit, applying only the new test. Both runs exited 1 with one failing receipt test, one passing control and 39 skipped. In both runs the control confirmed that an immediate <code>DeviceNotRegistered</code> ticket still removes the row, while the receipt-only case left one device listed, made zero receipt requests and sent to the relay twice. No correction to the sender finding was needed.</p>
+  <p class="meta">The issue submission was treated as untrusted. Test inputs were constructed locally from the trusted plugin harness; no reporter-provided commands, binaries, or external links were used.</p>
+</main></body></html>
