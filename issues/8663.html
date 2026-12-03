@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8663 Environment cleanup retries against a destroyed host</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8663 · Environment cleanup retries against a destroyed host</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">workspaces</span>
+    <a href="https://github.com/get-bb/bb/issues/8663">open on GitHub</a>
+    <span>2026-12-03 · base <code>4a18c2aa5f00</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. What happens</h2>
+  <p>After a machine is destroyed, an environment on that machine can remain in failed teardown even when it has no provider resource to release. The environment cleanup worker still calls the provider’s remove handler. A host-backed handler can’t reach a destroyed machine, so the worker schedules a retry instead of recording removal.</p>
+
+  <h2>2. Claims and findings</h2>
+  <table>
+    <tr><th>Claim</th><th>Finding</th></tr>
+    <tr><td>A resource-free environment can fail teardown after its machine is removed.</td><td class="ok">Verified in two clean checkouts.</td></tr>
+    <tr><td>Live hosts and resource-bearing environments should still use the provider.</td><td>Preservation criterion for a fix; not exercised by this baseline test.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <p>Public <code>get-bb/bb</code> main, commit <code>4a18c2aa5f0092ea1baeb7f3571359a992f16bc3</code>. Linux x86-64, Node 22.19.0, pnpm 9.15.0, Vitest 4.1.12. The server harness uses migrated SQLite and a fresh temporary data directory. No listener, live machine, or provider account is needed.</p>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Start from the trusted baseline and build the server:
+      <pre>git clone https://github.com/get-bb/bb.git
+cd bb
+git switch --detach 4a18c2aa5f0092ea1baeb7f3571359a992f16bc3
+pnpm install --frozen-lockfile
+pnpm exec turbo run build --filter=@bb/server --concurrency=2</pre>
+    </li>
+    <li>Save the following test-only patch as <code>repro.patch</code> and run <code>git apply repro.patch</code>. It seeds the post-removal host state, then runs the real teardown sweep and server host-RPC guard. It does not exercise the timing of machine removal itself.
+      <pre>diff --git a/apps/server/test/services/environments/provider-orchestration.test.ts b/apps/server/test/services/environments/provider-orchestration.test.ts
+index 93a12b2249..9f2b224b57 100644
+--- a/apps/server/test/services/environments/provider-orchestration.test.ts
++++ b/apps/server/test/services/environments/provider-orchestration.test.ts
+@@ -8,6 +8,7 @@ import {
+ } from &quot;../../../src/services/threads/thread-environment-placement.js&quot;;
+ import { createGitCheckoutInspector } from &quot;../../../src/services/environments/provider-availability.js&quot;;
+ import { withEnvironmentCleanupSlot } from &quot;../../../src/services/environments/cleanup-concurrency.js&quot;;
++import { callHostOnlineRpc } from &quot;../../../src/services/hosts/online-rpc.js&quot;;
+ import { reportEnvironmentHookProgress } from &quot;../../../src/services/environments/environment-hooks.js&quot;;
+ import { registerHostRpcResponder } from &quot;../../helpers/host-rpc.js&quot;;
+ import { registerTestHostRpcCapture } from &quot;../../helpers/commands.js&quot;;
+@@ -46,6 +47,7 @@ import {
+   reserveEnvironment,
+   updatePreparingEnvironment,
+   threads,
++  updateHost,
+   updateThread,
+ } from &quot;@bb/db&quot;;
+ import type { JsonValue } from &quot;@bb/domain&quot;;
+@@ -1595,6 +1597,56 @@ describe(&quot;core environment orchestration&quot;, () =&gt; {
+       }),
+   );
+&#32;
++  it(&quot;finalizes a resource-free environment after host destruction&quot;, async () =&gt; {
++    await withTestHarness(async (harness) =&gt; {
++      const fixture = setup(harness, {
++        policy: { retireGraceMs: 0 },
++        remove: async ({ hostId, signal }) =&gt; {
++          if (hostId === null) throw new Error(&quot;Expected an environment host&quot;);
++          await callHostOnlineRpc(harness.deps, {
++            hostId,
++            signal,
++            timeoutMs: 1000,
++            command: {
++              type: &quot;plugin.host.call&quot;,
++              contributedEnv: [],
++              pluginId: &quot;test&quot;,
++              generation: &quot;test-generation&quot;,
++              artifact: { digest: &quot;0&quot;.repeat(64), byteLength: 1 },
++              callId: &quot;test-remove&quot;,
++              method: &quot;remove&quot;,
++              input: null,
++              timeoutMs: 1000,
++            },
++          });
++          return { status: &quot;removed&quot; };
++        },
++      });
++      const environment = seedEnvironment(harness.deps, {
++        hostId: fixture.host.id,
++        projectId: fixture.thread.projectId,
++        environmentProviderId: fixture.record.provider.id,
++        environmentProviderPluginId: fixture.record.pluginId,
++        path: null,
++      });
++      expect(getEnvironment(harness.db, environment.id)?.resource).toBeNull();
++      updateHost(harness.db, harness.hub, fixture.host.id, {
++        destroyedAt: Date.now(),
++        phase: &quot;destroyed&quot;,
++        teardownStatus: &quot;removed&quot;,
++      });
++
++      await sweepProviderEnvironment(harness.deps, environment.id);
++
++      expect(getEnvironment(harness.db, environment.id)).toMatchObject({
++        status: &quot;destroyed&quot;,
++        teardownStatus: &quot;removed&quot;,
++        teardownMessage: null,
++        retireAt: null,
++      });
++    });
++  });
++
+   it(&quot;rejects cleanup of an unmanaged checkout&quot;, async () =&gt;
+     withTestHarness(async (harness) =&gt; {
+       const fixture = setup(harness);</pre>
+    </li>
+    <li>Run the focused test from the checkout root:
+      <pre>pnpm exec turbo run test --filter=@bb/server --concurrency=2 -- \
+  test/services/environments/provider-orchestration.test.ts \
+  -t 'finalizes a resource-free environment after host destruction'</pre>
+    </li>
+  </ol>
+  <p><strong>Expected:</strong> The environment reaches <code>destroyed</code> / <code>removed</code> without a retry. <strong>Actual:</strong> The teardown sweep leaves the environment in <code>error</code> / <code>failed</code>. The baseline exits 1. The assertion diff below is from the first run:</p>
+  <pre>- Expected
++ Received
+
+  {
+-   &quot;retireAt&quot;: null,
+-   &quot;status&quot;: &quot;destroyed&quot;,
+-   &quot;teardownMessage&quot;: null,
+-   &quot;teardownStatus&quot;: &quot;removed&quot;,
++   &quot;retireAt&quot;: 1796308271500,
++   &quot;status&quot;: &quot;error&quot;,
++   &quot;teardownMessage&quot;: &quot;Host is not connected&quot;,
++   &quot;teardownStatus&quot;: &quot;failed&quot;,
+  }</pre>
+
+  <h2>5. Root cause</h2>
+  <p><a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/machines/provider-orchestration.ts#L1334-L1353">Machine removal</a> expires sessions and records <code>phase: "destroyed"</code> and <code>destroyedAt</code>. <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/environments/environment-engine.ts#L1140-L1164"><code>runRemove</code></a> has no destroyed-host check before resolving a provider and entering host cleanup. It <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/environments/environment-engine.ts#L1199-L1224">invokes the provider even when <code>row.resource</code> is null</a>. For example, the <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/environment-git-worktree/server.ts#L759-L785">Git worktree provider dispatches a host call</a> even when there is no resource handle.</p>
+  <p>The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/hosts/online-rpc.ts#L142-L180">host-RPC guard</a> allows cleanup calls on a machine that is <em>removing</em>, not one that is already <em>destroyed</em>. It rejects the test’s provider call with <code>Host is not connected</code>. The engine <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/environments/environment-engine.ts#L1220-L1274">records the failure and schedules a retry</a>; the transaction that clears teardown state and records removal is never reached.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>When cleanup is due, the host is confirmed destroyed, and there is no remaining provider resource to release, use the existing transactional removal finalization and emit the same removal event. Keep provider teardown for live or merely disconnected hosts and for resource-bearing environments. Verify that the provider contract permits skipping host-independent cleanup before generalizing this to all providers with null resource handles.</p>
+
+  <h2>7. Related pull request</h2>
+  <h3><a href="https://github.com/get-bb/bb/pull/8664">#8664</a> · static review only</h3>
+  <p>The open PR adds a destroyed-host/null-resource shortcut in <code>runRemove</code> and reuses the normal finalization. That addresses the reproduced case by inspection. It does not cover a missing provider registration before <code>runRemove</code>: the <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/environments/environment-engine.ts#L1352-L1354">sweep resolves the provider first</a> and can return early. That is outside the reproduced case and should not be claimed fixed. No PR code or tests were run.</p>
+
+  <h2>8. Verification</h2>
+  <p>The same investigator repeated the reproduction in a second clean detached checkout at the identical baseline, with a separate temporary directory and a new harness database. No network listener was used. The server builds passed in both checkouts. The focused test actually executed in both and each reported <code>1 failed | 79 skipped (80)</code> with the same status, teardown status, and error message; only the retry timestamp differed. The test file was the only tracked change in either checkout.</p>
+
+  <h2>9. Scope and provenance</h2>
+  <p>This is environment teardown state, not deletion of thread storage. The issue text and linked PR were treated as untrusted evidence. The reproduction was authored from trusted main; no issue-supplied command, patch, or branch was used.</p>
+</main></body></html>
