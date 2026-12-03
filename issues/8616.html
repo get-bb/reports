@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8616 Redundant Git subprocesses in workspace reads</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px; margin:auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:12px; flex-wrap:wrap; }
+  .pill { padding:1px 8px; border:1px solid var(--line); border-radius:999px; }
+  table { border-collapse:collapse; width:100%; font-size:14px; }
+  td, th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font:13px/1.5 ui-monospace,monospace; }
+  pre { background:white; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← Reports</a></p>
+  <h1>#8616 · Redundant Git subprocesses in workspace reads</h1>
+  <p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Low</span><span class="pill">Effort: Medium</span><span class="pill">workspaces · perf</span><a href="https://github.com/get-bb/bb/issues/8616">GitHub issue</a><span>December 3, 2026</span></p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>BB shows changes relative to the common ancestor of a feature branch and its base branch. A status refresh redoes the entire comparison against the working tree when a single local file changes, even when the committed comparison is already cached. On the first Diff read, concurrent status and file-list requests also find the same ancestor twice, and status uses two separate Git calls for committed file names and line counts. The test reproduced unnecessary work, not incorrect status or diff results.</p>
+
+  <h2>2. Claims vs. findings</h2>
+  <table>
+    <thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead>
+    <tbody>
+      <tr><td>A single untracked file triggers a full merge-base diff on refresh.</td><td>Verified</td><td>Two refreshes with one untracked file triggered two unrestricted merge-base-to-working-tree numstats.</td></tr>
+      <tr><td>A single tracked edit triggers the same full comparison.</td><td>Verified</td><td>Two refreshes with one tracked edit triggered two unrestricted numstats.</td></tr>
+      <tr><td>Cold status runs separate three-dot diffs for names and line counts.</td><td>Verified</td><td>Two three-dot diff processes; the status code passes <code>--name-status</code> and <code>--numstat</code> separately.</td></tr>
+      <tr><td>Concurrent cold status and Diff file-list reads duplicate merge-base resolution.</td><td>Verified</td><td>Two <code>git merge-base</code> processes for the same commit pair.</td></tr>
+      <tr><td>Proposed savings in milliseconds and total process counts.</td><td>Not measured</td><td>Only untouched <code>main</code> ran. The test counts the targeted commands; it does not benchmark latency or a patch.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul>
+    <li><a href="https://github.com/get-bb/bb/commit/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3">Trusted main: <code>4a18c2aa5f0092ea1baeb7f3571359a992f16bc3</code></a>.</li>
+    <li>Linux x86_64, Node v22.19.0, pnpm 9.15.0, Git 2.39.5.</li>
+    <li>Direct invocation of the Git plugin’s host read methods with a real temporary Git repository. No app server, browser, ports or agent provider needed.</li>
+  </ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Check out the trusted commit above in a disposable checkout. Run <code>pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+    <li>Save the test below as <code>plugins/git/host/workspace-reads-perf-repro.test.ts</code>. It creates a branch with 500 committed files, performs the concurrent cold reads first, then checks two status refreshes each for a single untracked file and a single tracked edit.</li>
+    <li>From the checkout root, run the following. Use a dedicated scratch trace file: the test clears the file between phases.</li>
+  </ol>
+  <pre>trace=$(mktemp)
+GIT_TRACE2_EVENT="$trace" pnpm exec turbo run test --filter=bb-plugin-bb--git --env-mode=loose -- host/workspace-reads-perf-repro.test.ts
+rm -f "$trace"</pre>
+  <p>Expected process counts (no full-repository recompute for the warm refreshes; one of each targeted cold operation):</p>
+  <pre>{"untrackedRefreshFullDiffs":0,"trackedRefreshFullDiffs":0,"coldMergeBaseCalls":1,"coldThreeDotDiffs":1}</pre>
+  <p>Actual line emitted by the test in both checkouts; Vitest exited 1 at the process-count assertion:</p>
+  <pre>{"untrackedRefreshFullDiffs":2,"trackedRefreshFullDiffs":2,"coldMergeBaseCalls":2,"coldThreeDotDiffs":2}</pre>
+  <details><summary>Complete reproduction test</summary><pre>import fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { initRepo } from "@bb/test-helpers";
+import { runGit } from "bb-environment-provider-host/workspace-git";
+import { expect, it } from "vitest";
+import { WorkspaceReads } from "./workspace-reads.js";
+
+it("does not redo committed Git work on status refresh or cold diff open", async () =&gt; {
+  const trace = process.env.GIT_TRACE2_EVENT;
+  if (!trace || !path.isAbsolute(trace))
+    throw new Error("Set GIT_TRACE2_EVENT to a dedicated absolute file path");
+  const scratchRoot = await fs.mkdtemp(path.join(tmpdir(), "bb-git-repro-"));
+  const repo = path.join(scratchRoot, "repository");
+  try {
+    await fs.mkdir(repo);
+    await initRepo(repo);
+    const git = (args: string[]) =&gt; runGit(args, { cwd: repo });
+    const base = (await git(["rev-parse", "HEAD"])).stdout.trim();
+    await git(["switch", "-c", "feature"]);
+    const committedFiles = 500;
+    for (let index = 0; index &lt; committedFiles; index += 1) {
+      await fs.writeFile(
+        path.join(repo, `branch-${index}.txt`),
+        `branch ${index}\n`,
+      );
+    }
+    await git(["add", "."]);
+    await git(["commit", "-m", "Populate feature branch"]);
+
+    const traceStarts = async () =&gt; {
+      const contents = await fs.readFile(trace, "utf8");
+      return contents
+        .trim()
+        .split("\n")
+        .flatMap((line) =&gt; {
+          if (!line) return [];
+          const event: { event: string; argv?: string[] } = JSON.parse(line);
+          return event.event === "start" &amp;&amp; event.argv
+            ? [event.argv.slice(1)]
+            : [];
+        });
+    };
+    const fullBaseDiffs = async () =&gt;
+      (await traceStarts()).filter(
+        (args) =&gt;
+          args[0] === "diff" &amp;&amp;
+          args.includes("--numstat") &amp;&amp;
+          args.includes(base) &amp;&amp;
+          args.at(-1) === "--",
+      ).length;
+
+    const cold = new WorkspaceReads(repo, scratchRoot);
+    const freshness = { refs: "cold", work: "cold" };
+    await fs.writeFile(trace, "");
+    const [coldStatus, diff] = await Promise.all([
+      cold.getStatus({ freshness, mergeBaseBranch: "main", maxFiles: 5 }),
+      cold.diffFiles({
+        freshness,
+        target: { type: "all", mergeBaseBranch: "main" },
+        maxFiles: 5,
+        ignoreWhitespace: false,
+      }),
+    ]);
+    expect(coldStatus.mergeBase?.fileCount).toBe(committedFiles);
+    expect(coldStatus.mergeBase?.baseRef).toBe(base);
+    expect(diff).toMatchObject({ mergeBaseRef: base, truncated: true });
+    expect(diff.files).toHaveLength(5);
+    const coldCommands = await traceStarts();
+    await cold.dispose();
+
+    const workspace = new WorkspaceReads(repo, scratchRoot);
+    const status = (work: string) =&gt;
+      workspace.getStatus({
+        freshness: { refs: "refs", work },
+        mergeBaseBranch: "main",
+        maxFiles: 5,
+        maxUntrackedLineStatFiles: 10,
+        maxUntrackedLineStatBytes: 1024 * 1024,
+      });
+    expect((await status("warm")).mergeBase?.fileCount).toBe(committedFiles);
+
+    const scratch = path.join(repo, "scratch.txt");
+    await fs.writeFile(scratch, "untracked\n");
+    await fs.writeFile(trace, "");
+    for (const work of ["untracked-1", "untracked-2"]) {
+      expect((await status(work)).allChanges.fileCount).toBe(
+        committedFiles + 1,
+      );
+    }
+    const untrackedRefreshFullDiffs = await fullBaseDiffs();
+    await fs.unlink(scratch);
+
+    const readme = path.join(repo, "README.md");
+    await fs.appendFile(readme, "local edit\n");
+    await fs.writeFile(trace, "");
+    for (const work of ["tracked-1", "tracked-2"]) {
+      expect((await status(work)).allChanges.fileCount).toBe(
+        committedFiles + 1,
+      );
+    }
+    const trackedRefreshFullDiffs = await fullBaseDiffs();
+    await workspace.dispose();
+
+    const counts = {
+      untrackedRefreshFullDiffs,
+      trackedRefreshFullDiffs,
+      coldMergeBaseCalls: coldCommands.filter(
+        (args) =&gt; args[0] === "merge-base",
+      ).length,
+      coldThreeDotDiffs: coldCommands.filter(
+        (args) =&gt; args[0] === "diff" &amp;&amp; args.some((arg) =&gt; arg.includes("...")),
+      ).length,
+    };
+    console.error(JSON.stringify(counts));
+    expect(counts).toEqual({
+      untrackedRefreshFullDiffs: 0,
+      trackedRefreshFullDiffs: 0,
+      coldMergeBaseCalls: 1,
+      coldThreeDotDiffs: 1,
+    });
+  } finally {
+    await fs.rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <ul>
+    <li><strong>Warm status:</strong> <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/git/host/workspace-reads.ts#L1088-L1099"><code>getStatus</code> checks for any porcelain status entry</a> before starting <code>git diff --numstat -z &lt;merge-base&gt; --</code> without limiting paths. Even an untracked-only entry triggers a diff that cannot include that file. The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/git/host/workspace-reads.ts#L1499-L1528">committed comparison cache</a> is hit, but the worktree calculation does not reuse it for unaffected committed paths.</li>
+    <li><strong>Cold status:</strong> <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/git/host/workspace-reads.ts#L1547-L1582"><code>computeMergeBaseStatus</code></a> starts <code>git merge-base</code> and separate three-dot diffs for names and line counts. The Diff file-list read goes through <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/git/host/workspace-reads.ts#L2335-L2354"><code>resolveTrackedDiffRange</code></a> and resolves the same ancestor through <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/git/host/git.ts#L316-L332"><code>readMergeBaseRef</code></a>, not the status computation’s in-flight result.</li>
+  </ul>
+
+  <h2>6. Proposed fix</h2>
+  <p>Reuse committed totals for untracked-only refreshes, and recompute merge-base stats only for affected tracked paths in the ordinary tracked-edit case. Keep a correctness fallback for cases where rename pairs, deletes or reverts make path-local totals ambiguous. Share in-flight merge-base resolution keyed by the resolved revisions, without letting one caller’s cancellation poison the other. Read committed raw entries and numstat in one Git call and verify binary files, rename pairs, and truncated lists against current results.</p>
+
+  <h2>7. Linked pull request</h2>
+  <p><a href="https://github.com/get-bb/bb/pull/8617">Open PR #8617</a> is linked as a fix for this issue. Static inspection of its diff shows it targets these code paths: it retains committed per-path stats, scopes dirty comparisons, combines raw and numstat reads, and shares merge-base resolution. This is a scope check, not an approval or proof of equivalence. The PR branch was not checked out or run; the evidence here comes from <code>main</code> only. No duplicate fix was opened.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/8316">#8316</a> concerns cancellation of Git plugin reads, a separate behavior worth preserving when sharing in-flight work.</p>
+
+  <h2>9. Verification</h2>
+  <p>The same investigator repeated the test in a second clean detached checkout of the exact trusted commit, with a separate frozen install, scratch Git repository and Trace2 file. Both runs passed the functional preconditions: status counted all 500 committed files, the bounded Diff returned five files and the correct ancestor, and local refreshes counted 501 changed files. Both failed only at the process-count assertion with identical output. Neither checkout changed the production Git read code. No timing improvement is claimed.</p>
+</main></body>
+</html>
