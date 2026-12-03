@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8631 Permission mode inheritance</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  table { border-collapse:collapse; width:100%; font-size:14px; }
+  td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code,pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }
+  pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8631 · Permission mode inheritance across providers and turns</h1>
+  <p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Medium</span><span class="pill">providers · threads · automations</span><a href="https://github.com/get-bb/bb/issues/8631">GitHub issue</a></p>
+  <p class="meta">December 3, 2026 · trusted main <code>4a18c2aa5f0092ea1baeb7f3571359a992f16bc3</code></p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. Summary</h2>
+  <p>A remembered Full Access setting applies to the same provider but not to a different provider, even when the other provider supports it. On an existing thread, an automation that sends <code>auto</code> also makes <code>auto</code> the fallback for later messages that omit a mode. A queued message similarly carries its old mode past a newer turn that changed the mode. In all three cases, the server records or resolves <code>auto</code> where the proposed inheritance behavior would use <code>full</code>.</p>
+
+  <h2>2. Claims vs. findings</h2>
+  <table><thead><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr></thead><tbody>
+    <tr><td>A different provider drops the project's remembered mode.</td><td>Verified</td><td>The thread-create API recorded <code>auto</code> for Claude Code with a Codex <code>full</code> row. Same-provider and explicit-mode controls both recorded <code>full</code>.</td></tr>
+    <tr><td>A targeted automation with no mode flag sends <code>auto</code>, and later implicit sends inherit it.</td><td>Verified at the plugin and server boundaries</td><td>The plugin CLI/SDK harness observed the outgoing <code>auto</code> request. The server harness accepted an equivalent request on a thread whose latest mode was <code>full</code>; the recorded turn and subsequent implicit resolution became <code>auto</code>.</td></tr>
+    <tr><td>A queued send uses the mode from enqueue rather than the latest mode at dispatch.</td><td>Verified for a scheduled queue entry</td><td>A message enqueued without a mode stored <code>auto</code>. An intervening recorded <code>full</code> turn changed the implicit mode, but the dispatched turn still recorded <code>auto</code>. Ordinary queued sends share the replay payload by code inspection.</td></tr>
+    <tr><td>Production turn counts, composer display, and release history.</td><td>Not independently measured</td><td>The tests use trusted source and synthetic data. They do not measure the reporter's instance, run provider binaries, or check the composer or older releases.</td></tr>
+  </tbody></table>
+
+  <h2>3. Environment</h2>
+  <p>Linux x86-64, Node.js 22.19.0, pnpm 9.15.0, Vitest 4.1.12. The server harness uses migrated SQLite and fresh temporary data per test; the plugin harness captures SDK requests. Neither test starts a live listener or provider process. No production data or credentials were used.</p>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>In a clean checkout of <a href="https://github.com/get-bb/bb/tree/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3">the recorded main commit</a>, install the frozen dependencies: <code>pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+    <li>Save the first listing below as <code>apps/server/test/threads/permission-inheritance-repro.test.ts</code>. Run:
+      <pre>pnpm exec turbo run test --force --filter=@bb/server -- test/threads/permission-inheritance-repro.test.ts</pre>
+      The three assertions fail at the differing-provider start, the next implicit permission resolution, and queue dispatch, respectively. Actual Vitest output at each assertion:
+      <pre>AssertionError: expected 'auto' to be 'full' // Object.is equality
+
+Expected: "full"
+Received: "auto"</pre></li>
+    <li>To isolate the plugin contribution, insert the second listing in <code>plugins/automations/src/server-harness.test.ts</code> immediately before the test named <code>rejects an explicit mode the automation provider does not support</code>. Run:
+      <pre>pnpm exec turbo run test --force --filter=bb-plugin-automations -- src/server-harness.test.ts -t 'forwards auto from a targeted automation'</pre>
+      This test passes: creating the automation without the flag and running it immediately sends <code>permissionMode: "auto"</code> to the target thread.</li>
+  </ol>
+  <details id="server-test"><summary>Server reproduction test</summary><pre>import { getThread, upsertProjectExecutionDefaults } from &quot;@bb/db&quot;;
+import { listEvents } from &quot;@bb/db/testing&quot;;
+import {
+  threadSchema,
+  turnRequestEventDataSchema,
+  type PermissionMode,
+} from &quot;@bb/domain&quot;;
+import { describe, expect, it } from &quot;vitest&quot;;
+import { runQueuedMessageDispatch } from &quot;../../src/services/threads/queued-message-dispatch.js&quot;;
+import { resolveExistingThreadPermissionMode } from &quot;../../src/services/threads/thread-execution-plan.js&quot;;
+import { acceptThreadSendRequest } from &quot;../../src/services/threads/thread-send-request.js&quot;;
+import { availableModelFixture } from &quot;../helpers/available-models.js&quot;;
+import { registerProviderHostRpcResponder } from &quot;../helpers/host-rpc.js&quot;;
+import { textInput } from &quot;../helpers/prompt-input.js&quot;;
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+  seedThread,
+  seedThreadRuntimeState,
+} from &quot;../helpers/seed.js&quot;;
+import { withTestHarness, type TestAppHarness } from &quot;../helpers/test-app.js&quot;;
+
+function workspace(harness: TestAppHarness) {
+  const { host, session } = seedHostSession(harness.deps);
+  const path = &quot;/tmp/permission-inheritance-fixture&quot;;
+  const { project } = seedProjectWithSource(harness.deps, {
+    hostId: host.id,
+    path,
+  });
+  const environment = seedEnvironment(harness.deps, {
+    hostId: host.id,
+    projectId: project.id,
+    path,
+  });
+  upsertProjectExecutionDefaults(harness.db, {
+    projectId: project.id,
+    model: &quot;gpt-5&quot;,
+    permissionMode: &quot;full&quot;,
+    providerId: &quot;codex&quot;,
+    reasoningLevel: &quot;medium&quot;,
+    serviceTier: &quot;default&quot;,
+  });
+  return { host, session, project, environment };
+}
+
+function lastMode(harness: TestAppHarness, threadId: string) {
+  const event = listEvents(harness.db, { threadId }).findLast(
+    (entry) =&gt; entry.type === &quot;client/turn/requested&quot;,
+  );
+  if (!event) throw new Error(&quot;Expected a recorded turn request&quot;);
+  return turnRequestEventDataSchema.parse(JSON.parse(event.data)).execution
+    .permissionMode;
+}
+
+function seedIdleThread(
+  harness: TestAppHarness,
+  permissionMode: PermissionMode,
+) {
+  const { environment, project } = workspace(harness);
+  const thread = seedThread(harness.deps, {
+    environmentId: environment.id,
+    projectId: project.id,
+  });
+  const state = {
+    environmentId: environment.id,
+    providerThreadId: &quot;fixture-provider-thread&quot;,
+    threadId: thread.id,
+  };
+  seedThreadRuntimeState(harness.deps, { ...state, permissionMode });
+  return { thread, state };
+}
+
+describe(&quot;permission inheritance reproduction&quot;, () =&gt; {
+  it(&quot;applies a remembered supported mode to another provider&#x27;s first turn&quot;, async () =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const { host, session, project, environment } = workspace(harness);
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        restoreCommandCaptureAfterResponse: true,
+        modelsByProviderId: {
+          &quot;claude-code&quot;: {
+            models: [
+              availableModelFixture({
+                model: &quot;claude-sonnet-4-6&quot;,
+                isDefault: true,
+              }),
+            ],
+            selectedOnlyModels: [],
+          },
+        },
+      });
+      expect(
+        harness.deps.providerRegistry.getSupportedPermissionModes(
+          &quot;claude-code&quot;,
+        ),
+      ).toContain(&quot;full&quot;);
+      async function start(
+        providerId: string,
+        permissionMode?: PermissionMode,
+      ) {
+        const response = await harness.app.request(&quot;/api/v1/threads&quot;, {
+          method: &quot;POST&quot;,
+          headers: { &quot;content-type&quot;: &quot;application/json&quot; },
+          body: JSON.stringify({
+            origin: &quot;app&quot;,
+            projectId: project.id,
+            providerId,
+            permissionMode,
+            input: textInput(&quot;Inspect changes&quot;),
+            environment: { type: &quot;reuse&quot;, environmentId: environment.id },
+          }),
+        });
+        expect(response.status).toBe(201);
+        return lastMode(harness, threadSchema.parse(await response.json()).id);
+      }
+      expect(await start(&quot;codex&quot;)).toBe(&quot;full&quot;);
+      expect(await start(&quot;claude-code&quot;, &quot;full&quot;)).toBe(&quot;full&quot;);
+      expect(await start(&quot;claude-code&quot;)).toBe(&quot;full&quot;);
+    });
+  });
+
+  it(&quot;does not make an automation&#x27;s mode the next implicit mode&quot;, async () =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const { thread } = seedIdleThread(harness, &quot;full&quot;);
+      expect(resolveExistingThreadPermissionMode(harness.deps, thread.id)).toBe(
+        &quot;full&quot;,
+      );
+      const response = await acceptThreadSendRequest(harness.deps, {
+        thread,
+        payload: {
+          input: textInput(&quot;Scheduled inspection&quot;),
+          mode: &quot;steer-if-active&quot;,
+          originPluginId: &quot;automations&quot;,
+          permissionMode: &quot;auto&quot;,
+        },
+      });
+      expect(response.delivery).toBe(&quot;sent&quot;);
+      expect(lastMode(harness, thread.id)).toBe(&quot;auto&quot;);
+      expect(resolveExistingThreadPermissionMode(harness.deps, thread.id)).toBe(
+        &quot;full&quot;,
+      );
+    });
+  });
+
+  it(&quot;inherits at dispatch after the recorded mode changes&quot;, async () =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const { thread, state } = seedIdleThread(harness, &quot;auto&quot;);
+      const sendAt = Date.now() + 3_600_000;
+      const response = await acceptThreadSendRequest(harness.deps, {
+        thread,
+        payload: {
+          input: textInput(&quot;Delayed inspection&quot;),
+          mode: &quot;auto&quot;,
+          sendAt,
+        },
+      });
+      expect(response.delivery).toBe(&quot;queued&quot;);
+      if (response.delivery !== &quot;queued&quot;)
+        throw new Error(&quot;Expected a queued message&quot;);
+      expect(response.queuedMessage.permissionMode).toBe(&quot;auto&quot;);
+      seedThreadRuntimeState(harness.deps, {
+        ...state,
+        sequenceStart: 10,
+        permissionMode: &quot;full&quot;,
+      });
+      expect(resolveExistingThreadPermissionMode(harness.deps, thread.id)).toBe(
+        &quot;full&quot;,
+      );
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: &quot;time-reached&quot;,
+        now: sendAt + 1,
+      });
+      expect(getThread(harness.db, thread.id)?.status).toBe(&quot;active&quot;);
+      expect(lastMode(harness, thread.id)).toBe(&quot;full&quot;);
+    });
+  });
+});</pre></details>
+  <details id="plugin-test"><summary>Automation plugin reproduction test</summary><pre>  it(&quot;forwards auto from a targeted automation with no mode flag&quot;, async () =&gt; {
+    const { harness } = await bootAutomationsPlugin([&quot;auto&quot;, &quot;full&quot;]);
+    try {
+      const result = await harness.runCli([
+        &quot;create&quot;,
+        &quot;--project&quot;,
+        PROJECT_ID,
+        &quot;--name&quot;,
+        &quot;Inspect workspace&quot;,
+        &quot;--at&quot;,
+        new Date(Date.now() + 60_000).toISOString(),
+        &quot;--prompt&quot;,
+        &quot;Inspect changes&quot;,
+        &quot;--provider&quot;,
+        &quot;codex&quot;,
+        &quot;--model&quot;,
+        &quot;gpt-5&quot;,
+        &quot;--target-thread&quot;,
+        THREAD_ID,
+        &quot;--json&quot;,
+      ]);
+      expect(result.exitCode).toBe(0);
+      const automation = automationDetailResponseSchema.parse(
+        JSON.parse(result.stdout ?? &quot;&quot;),
+      );
+      expect(automation.execution).toMatchObject({ permissionMode: &quot;auto&quot; });
+      await harness.callRpc(&quot;automations_run&quot;, {
+        projectId: PROJECT_ID,
+        automationId: automation.id,
+      });
+      await vi.waitFor(() =&gt; {
+        expect(harness.sdk.callsTo(&quot;threads.send&quot;)[0]?.[0]).toMatchObject({
+          threadId: THREAD_ID,
+          permissionMode: &quot;auto&quot;,
+        });
+      });
+    } finally {
+      await harness.dispose();
+    }
+  });</pre></details>
+
+  <h2>5. Root cause</h2>
+  <ol>
+    <li><strong>One remembered row, gated by provider.</strong> <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/project-execution-defaults.ts#L51-L61">Eligible app creates</a> update the project row. <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/thread-default-policy.ts#L236-L263">The resolver</a> discards the entire row on a provider mismatch, including the permission mode. With no inherited parent mode it uses the provider-capability fallback, whose <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/thread-default-policy.ts#L38-L41">first choice is <code>auto</code></a>.</li>
+    <li><strong>Latest turn stands in for a durable preference.</strong> The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/automations/src/provider-permissions.ts#L26-L54">automation permission resolver</a> chooses <code>auto</code> when an omission meets a provider that supports it. The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/automations/src/run.ts#L226-L244">targeted run forwards that value</a>. The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/thread-execution-plan.ts#L108-L126">server's precedence</a> is explicit mode, latest recorded mode, then defaults, with host ceiling and provider validation still applied. This does not distinguish a temporary automation request from a new thread preference.</li>
+    <li><strong>Queue captures the resolved mode.</strong> <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/queued-messages.ts#L204-L227">Enqueue stores the effective permission mode</a>, not whether the sender supplied it. <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/queued-messages.ts#L354-L366">Replay sends it explicitly</a>, so the older value wins over the current implicit mode.</li>
+  </ol>
+
+  <h2>6. Proposed next step</h2>
+  <p>Decide whether the project mode is provider-specific or an intentionally cross-provider preference, and expose that scope in settings. For existing threads, define which user action sets a durable preference and distinguish that from per-turn overrides. Preserve omitted-mode intent for new queue entries while retaining explicitly set options, and decide how existing entries should behave. Any change needs coverage for the host ceiling, unsupported modes, explicit overrides, and values recorded under the current policy. No automated PR was opened: this requires a permission-policy decision, not a mechanical fix.</p>
+
+  <h2>7. Verification</h2>
+  <p>The same investigator repeated both commands in a second clean detached worktree at the recorded commit, after a separate frozen install. Only the reproduction tests were added. All three server assertions failed with the same expected/received values, and the targeted automation test passed. The harness made new temporary data directories; neither run needed ports. The first checkout also passed the full Turbo build (74 tasks).</p>
+
+  <h2>8. Related issue</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/7197">#7197</a> discusses global defaults and explaining the composer selection. This report tests permission selection on thread creation and subsequent server sends and dispatch. No open linked pull request was identified.</p>
+</main></body></html>
