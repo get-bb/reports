@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8645 Automatic PR refresh waits for the host</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --ok:#0e8a16; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,sans-serif; }
+  main { max-width:900px; margin:auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; }
+  h2 { font-size:18px; margin:32px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:10px; flex-wrap:wrap; }
+  .pill { padding:1px 8px; border:1px solid var(--line); border-radius:999px; }
+  .verdict { color:var(--ok); }
+  table { border-collapse:collapse; width:100%; font-size:14px; }
+  td,th { text-align:left; vertical-align:top; padding:6px 10px; border-bottom:1px solid var(--line); }
+  code,pre { font:13px/1.5 ui-monospace,monospace; }
+  pre { background:white; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8645 · Automatic PR refresh waits for the host</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Low</span><span class="pill">Effort: Medium</span><span class="pill">plugins · github · perf</span><a href="https://github.com/get-bb/bb/issues/8645">Open issue</a></p>
+<p>December 3, 2026 · trusted main: <code>4a18c2aa5f0092ea1baeb7f3571359a992f16bc3</code></p>
+<p><strong class="verdict">REPRODUCED</strong> at the plugin RPC boundary · <strong>Root-cause confidence:</strong> high</p>
+
+<h2>1. TL;DR</h2>
+<p>When the browser shows the thread’s PR status, it sends the same request used for a forced refresh. On main, that request ignores a fresh cached row and waits for the host’s PR lookup. We held the host reply open twice at the same simulated time: each request started a lookup and each remained pending until that lookup replied. This confirms a wait in the refresh request, not a blocked browser render or a slowdown in <code>bb thread show</code>.</p>
+
+<h2>2. Claims vs. findings</h2>
+<table><thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Thread visibility triggers a forced PR refresh.</td><td>Verified by source trace</td><td>The thread UI’s show callback invokes the plugin’s <code>refresh</code> mutation.</td></tr>
+<tr><td>Automatic refresh waits for the lookup, including immediately repeated shows.</td><td>Reproduced at RPC boundary</td><td>Two sequential requests with an unchanged clock started distinct host reads. Neither acknowledged before the held host reply.</td></tr>
+<tr><td>The proposed behavior preserves manual freshness and publishes changed state.</td><td>Not executed</td><td>The reproduction tests unmodified main; the linked PR was reviewed only as a diff.</td></tr>
+</tbody></table>
+
+<h2>3. Environment</h2>
+<p>Linux x86-64, Node 22.19.0, pnpm 9.15.0. Two detached worktrees of the trusted base, each with its own frozen install. The repository harness loads the real server plugin and controls only its host reply at the boundary under test. No browser, live GitHub API, listening ports, or real BB data were needed.</p>
+
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Start from a clean checkout of the trusted base and install repository dependencies:<pre>git clone https://github.com/get-bb/bb.git bb-pr-refresh-repro
+cd bb-pr-refresh-repro
+git checkout --detach 4a18c2aa5f0092ea1baeb7f3571359a992f16bc3
+pnpm install --frozen-lockfile</pre></li>
+<li>Add this test inside the existing <code>describe("GitHub PR Status server", …)</code> block in <code>plugins/github-pr-status/server.test.ts</code>. It reuses the fixture helpers in that file.
+<pre>  it("acknowledges successive automatic PR refreshes before the host replies", async () =&gt; {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const heldReads: Array&lt;ReturnType&lt;typeof Promise.withResolvers&lt;void&gt;&gt;&gt; = [];
+    let holdReads = false;
+    const fake = await setup({
+      callHost: async (call) =&gt; {
+        if (call.method !== "views") throw new Error("Expected a views read");
+        if (holdReads) {
+          const held = Promise.withResolvers&lt;void&gt;();
+          heldReads.push(held);
+          await held.promise;
+        }
+        return viewResults(call);
+      },
+    });
+
+    const pendingBeforeHostReply: boolean[] = [];
+    try {
+      await expect(
+        fake.harness.callRpc("pullRequests", { keys: ["env-1"] }),
+      ).resolves.toMatchObject({ "env-1": { outcome: "available" } });
+      holdReads = true;
+      for (const attempt of [1, 2]) {
+        let pending = true;
+        const response = fake.harness
+          .callRpc("refresh", { environmentId: "env-1" })
+          .finally(() =&gt; { pending = false; });
+        try {
+          await vi.waitFor(() =&gt; expect(heldReads).toHaveLength(attempt));
+          pendingBeforeHostReply.push(pending);
+        } finally {
+          heldReads.at(-1)?.resolve();
+          await expect(response).resolves.toEqual({ ok: true });
+        }
+      }
+    } finally {
+      await fake.harness.dispose();
+    }
+    expect(pendingBeforeHostReply).toEqual([false, false]);
+  });</pre></li>
+<li>Run the focused test:<pre>pnpm exec turbo run test --filter=bb-plugin-bb--github-pr-status --force -- server.test.ts -t 'acknowledges successive automatic PR refreshes'</pre></li>
+</ol>
+<p><strong>Expected:</strong> The automatic request can acknowledge without waiting for a host reply. The “pending before host reply” flags would be <code>[false, false]</code>. A later test of cooldown should allow a fresh-cache request to skip the read altogether.</p>
+<p><strong>Actual:</strong> Both requests were pending before the reply and returned <code>{ ok: true }</code> after it was released. The focused test exited 1 in both worktrees:</p>
+<pre>bb-plugin-bb--github-pr-status:test: AssertionError: expected [ true, true ] to deeply equal [ false, false ]
+bb-plugin-bb--github-pr-status:test:  Test Files  1 failed (1)
+bb-plugin-bb--github-pr-status:test:       Tests  1 failed | 22 skipped (23)</pre>
+
+<h2>5. Root cause</h2>
+<ol>
+<li><a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/ui/refetch-on-show.ts#L20-L41">The show hook</a> fires the refresh callback on the first mounted reader. The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/ui/queries.ts#L19-L49">PR query hook</a> sends <code>refresh</code> without awaiting it in the UI.</li>
+<li><a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/server.ts#L571-L586">The RPC handler</a> awaits <code>store.reread</code> before acknowledging. <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/store.ts#L306-L310">That method</a> makes the cached row stale even when it was just loaded, then reads as a non-viewer. <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/store.ts#L255-L274">A stale non-viewer read</a> awaits the load.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/server.ts#L287-L315">load waits on the host’s <code>views</code> RPC</a>. On an unchanged branch with a known PR, <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/plugins/github-pr-status/host.ts#L71-L91">the host reads by PR URL</a>. The fixture controls the host response rather than making a live GitHub request.</li>
+</ol>
+
+<h2>6. Proposed fix</h2>
+<p>Use the normal cached read and schedule revalidation for passive shows without waiting for the host. Let a fresh cache row or an in-flight read suppress duplicate work. Keep explicit refresh awaiting the host and ensure a changed result invalidates readers. Test the three behaviors separately: acknowledgement timing, duplicate work, and delivery of new state.</p>
+
+<h2>7. Linked PR review</h2>
+<p><a href="https://github.com/get-bb/bb/pull/8646">PR #8646</a> is open and already linked. The static diff separates the automatic request from the waiting refresh, adds a freshness cutoff, and handles invalidation after background reads. This addresses the verified wait in design; runtime behavior of the PR, including interleaving manual and background reads, was not tested. No duplicate PR was opened.</p>
+
+<h2>8. Verification</h2>
+<p>The same investigator repeated the frozen install and exact focused command in a second clean detached worktree at the same trusted commit. Only the local test was applied in either worktree; no production code differed. Both runs showed two held host reads and the identical <code>[true, true]</code> assertion failure. The report distinguishes request latency from browser render latency, which was not measured.</p>
+
+<h2>9. Trust boundary</h2>
+<p>The issue’s proposed branch, linked contribution, and test instructions were treated as untrusted. No contributor code or tests were fetched or executed. The test above was written against the trusted repository’s existing harness.</p>
+</main></body></html>
