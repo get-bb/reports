@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8632 Connect rejects the daemon's route probe</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 1rem/1.6 system-ui, sans-serif; margin: 0; }
+  main { max-width: 54rem; padding: 2rem 1.25rem 4rem; margin: auto; }
+  h1, h2 { line-height: 1.2; }
+  h2 { margin-top: 2rem; }
+  pre { overflow: auto; background: color-mix(in oklab, CanvasText 7%, Canvas); border-radius: .5rem; padding: 1rem; }
+  summary { cursor: pointer; }
+</style>
+</head>
+<body><main>
+  <p><a href="../">Reports</a> · <a href="https://github.com/get-bb/bb/issues/8632">Issue #8632</a></p>
+  <h1>Connect rejects the daemon’s route probe</h1>
+  <p>December 3, 2026 · Bug · Medium priority · Medium effort · host, remote, connect</p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>Summary</h2>
+  <p>After the daemon selects a private route, losing that route should move it to an available Connect relay. The resolver instead holds on to the dead route. Connect returns its browser sign-in page to the resolver’s health probe, despite accepting the same enrolled machine’s credential on an existing machine route.</p>
+
+  <h2>Environment and scope</h2>
+  <p>Both runs use <a href="https://github.com/get-bb/bb/commit/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3">trusted main at <code>4a18c2aa5f0092ea1baeb7f3571359a992f16bc3</code></a>, Linux x86-64, Node 22.19.0, and pnpm 9.15.0. The test runs the actual daemon resolver and Connect worker, backed by a freshly migrated PGlite database over an ephemeral loopback port. It replaces only private-route transport and the tunnel origin with local fixtures. No live account, deployed worker, or Tailscale installation is involved.</p>
+  <p>This reproduces the failed route selection and HTTP response. It does not measure macOS reconnect timing, session grace or recovery after restart.</p>
+
+  <h2>Reproduce</h2>
+  <ol>
+    <li>Check out the base above in a disposable worktree and run <code>pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+    <li>Save the fixture below as <code>apps/connect/src/server-route-failover.test.ts</code>.</li>
+    <li>From that worktree root, run:<pre>pnpm exec turbo run test --force --filter=@bb/connect -- src/server-route-failover.test.ts</pre></li>
+  </ol>
+  <p><strong>Control:</strong> With the same credential, the gate forwards a request on the existing machine path to the fixture origin, which returns 200. The resolver initially chooses the healthy private route. These assertions pass before the fixture drops the private route.</p>
+  <p><strong>Expected:</strong> The next selection returns <code>relay</code> for the same server. <strong>Actual:</strong> The worker returns 401 HTML without forwarding the probe to the origin. The only origin request is the control. The resolver returns <code>private-overlay</code> again. The failure in both runs is:</p>
+  <pre>AssertionError: {&quot;relay&quot;:{&quot;path&quot;:&quot;/health&quot;,&quot;status&quot;:401,&quot;type&quot;:&quot;text/html; charset=utf-8&quot;},&quot;tunnelCalls&quot;:1,&quot;resolverLog&quot;:&quot;No server route answered; retrying the current route&quot;}: expected 'private-overlay' to be 'relay' // Object.is equality
+
+Expected: &quot;relay&quot;
+Received: &quot;private-overlay&quot;</pre>
+
+  <h2>Root cause</h2>
+  <ol>
+    <li><a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/host-daemon/src/server-routes.ts#L247-L277">The daemon probe</a> sends the candidate’s headers to <code>/health</code> without following redirects. A successful probe needs a successful JSON response and the learned server ID. <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/server.ts#L588-L602">The origin health handler</a> supplies that identity.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/connect/src/worker.ts#L638-L681">The Connect gate</a> only considers the credential on the internal and API path groups. <code>/health</code> goes to the visitor session path. Without a browser cookie, the gate returns <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/connect/src/worker.ts#L255-L264">its 401 sign-in page</a> before contacting the origin.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/host-daemon/src/server-routes.ts#L131-L146">The resolver retains the active route</a> when no probe succeeds. With the private route unreachable and the Connect probe denied, there is no winner.</li>
+  </ol>
+
+  <h2>Verification</h2>
+  <p>The same investigator ran the byte-identical fixture in a second clean worktree at the same commit. Each run had a fresh migrated database and separate ephemeral loopback port. Both runs failed at the final route assertion with the output above; neither had an unhandled error. No tracked production sources changed.</p>
+
+  <h2>Fix scope</h2>
+  <p>Provide a lightweight identity check that an enrolled machine can use through Connect, retaining the expected-server-ID check. This needs a maintainer decision about the authorization or wire contract. The existing system config response includes identity, but it computes route-provider availability and can update origin admission; it is not an equivalent health probe. No linked open PR was found at triage, and no automatic fix was opened.</p>
+  <p>Issue text was used only as untrusted input. The fixture was written from the repository’s resolver, worker and test infrastructure.</p>
+
+  <h2>Reproduction fixture</h2>
+  <details open><summary><code>server-route-failover.test.ts</code></summary><pre><code>import { machine, server, sha256Hex, user } from "@bb/connect-db";
+import { serveTestConnectDb } from "@bb/connect-db-pg/testing";
+import { expect, it, vi } from "vitest";
+import { ServerRouteResolver } from "../../host-daemon/src/server-routes.js";
+import { GATE_AUTH_HEADER } from "./protocol-headers.js";
+import worker from "./worker.js";
+
+const connections = vi.hoisted(() =&gt; new Set&lt;() =&gt; Promise&lt;void&gt;&gt;());
+
+vi.mock("./connect-db.js", async (importOriginal) =&gt; {
+  const actual = await importOriginal&lt;typeof import("./connect-db.js")&gt;();
+  return {
+    openGateDb(env: Parameters&lt;typeof actual.openGateDb&gt;[0]) {
+      const connection = actual.openGateDb(env);
+      connections.add(connection.close);
+      return connection;
+    },
+  };
+});
+
+const relayUrl = "https://route-probe.example.test";
+const privateUrl = "https://overlay.example.test";
+const serverId = "route-probe-bb";
+const machineHeaders = { "x-bb-connect-machine": "fixture-machine-credential" };
+
+it("selects the Connect route when the active private route goes offline", async () =&gt; {
+  const database = await serveTestConnectDb();
+  const background: Promise&lt;unknown&gt;[] = [];
+  try {
+    const now = new Date();
+    await database.db.insert(user).values({
+      id: "route-probe-owner",
+      name: "Route probe owner",
+      email: "route-probe@example.test",
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await database.db.insert(server).values({
+      id: "route-probe-connect-record",
+      userId: "route-probe-owner",
+      name: "Route probe server",
+      subdomain: "route-probe",
+      createdAt: now,
+    });
+    await database.db.insert(machine).values({
+      id: "route-probe-machine",
+      userId: "route-probe-owner",
+      credentialHash: await sha256Hex(machineHeaders["x-bb-connect-machine"]),
+      createdAt: now,
+    });
+
+    const originResponse = () =&gt; Response.json({ ok: true, serverId });
+    const tunnel = vi.fn(async (request: Request) =&gt; {
+      if (request.headers.get(GATE_AUTH_HEADER) !== "machine") {
+        return new Response("Not a machine", { status: 403 });
+      }
+      return originResponse();
+    });
+    const env = {
+      BASE_DOMAIN: "example.test",
+      BETTER_AUTH_SECRET: "fixture-auth-secret",
+      HYPERDRIVE: { connectionString: database.connectionString },
+      TUNNEL_DO: {
+        idFromName: (name: string) =&gt; ({ name }),
+        get: () =&gt; ({ fetch: tunnel }),
+      },
+    } as unknown as Parameters&lt;typeof worker.fetch&gt;[1];
+    const ctx = {
+      waitUntil: (promise: Promise&lt;unknown&gt;) =&gt; background.push(promise),
+    } as unknown as ExecutionContext;
+    const relayResponses: {
+      path: string;
+      status: number;
+      type: string | null;
+    }[] = [];
+    const relayFetch = async (url: URL, init: RequestInit) =&gt; {
+      const headers = new Headers(init.headers);
+      headers.set("host", url.host);
+      const response = await worker.fetch(
+        new Request(url, { ...init, headers }),
+        env,
+        ctx,
+      );
+      relayResponses.push({
+        path: url.pathname,
+        status: response.status,
+        type: response.headers.get("content-type"),
+      });
+      return response;
+    };
+    const control = await relayFetch(
+      new URL("/internal/session/open", relayUrl),
+      {
+        method: "POST",
+        headers: machineHeaders,
+      },
+    );
+    expect(control.status).toBe(200);
+    expect(tunnel).toHaveBeenCalledTimes(1);
+    await control.body?.cancel();
+
+    let privateOnline = true;
+    const logger = {
+      debug: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+    };
+    const resolver = new ServerRouteResolver({
+      anchorUrl: relayUrl,
+      anchorHeaders: machineHeaders,
+      persisted: null,
+      logger,
+      fetchFn: async (url, init) =&gt; {
+        if (url.origin === relayUrl) return relayFetch(url, init);
+        if (!privateOnline) throw new Error("Fixture private route is offline");
+        return originResponse();
+      },
+    });
+    resolver.learn({
+      serverId,
+      routes: [
+        {
+          providerId: "overlay",
+          kind: "private-overlay",
+          url: privateUrl,
+          headers: {},
+        },
+        {
+          providerId: "connect",
+          kind: "relay",
+          url: relayUrl,
+          headers: machineHeaders,
+        },
+      ],
+    });
+    expect((await resolver.select()).route?.kind).toBe("private-overlay");
+    privateOnline = false;
+
+    const selected = await resolver.select();
+    expect(
+      selected.route?.kind,
+      JSON.stringify({
+        relay: relayResponses.at(-1),
+        tunnelCalls: tunnel.mock.calls.length,
+        resolverLog: logger.info.mock.calls.at(-1)?.[1],
+      }),
+    ).toBe("relay");
+  } finally {
+    await Promise.allSettled(background);
+    await Promise.allSettled(Array.from(connections, (close) =&gt; close()));
+    connections.clear();
+    await database.close();
+  }
+});
+</code></pre></details>
+</main></body></html>
