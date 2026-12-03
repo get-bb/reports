@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8614 Text-only prompt history makes avoidable SQLite reads</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8614 · Text-only prompt history makes avoidable SQLite reads</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Low</span> <span class="pill">Effort: Low</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/8614">open on GitHub</a>
+    <span>2026-12-03 · base <code>4a18c2aa5f</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Loading text-only prompt history makes the server look up the machine for prompts that do not need it. With 50 entries across 25 threads, the project endpoint made 100 extra reads, and the global endpoint made 50. Both prepared the same history statement again after warming up. The responses were correct; the bug is unnecessary work on the read path.</p>
+
+<h2>2. Claims vs findings</h2>
+<table>
+<tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>The project route repeats host lookups for entries on the same thread.</td><td class="ok">Verified</td><td>50 thread reads and 50 environment reads for 50 rows across 25 threads.</td></tr>
+<tr><td>Entries with no local attachment trigger host lookups on both routes.</td><td class="ok">Verified</td><td>The fixture used only text. The global route performed 25 thread and 25 environment reads on both the first and cursor pages.</td></tr>
+<tr><td>Both routes prepare the history SQL again on warm requests.</td><td class="ok">Verified</td><td>One fresh history statement prepare in each of the three request cases, including the cursor query.</td></tr>
+<tr><td>The proposed optimization improves latency by the reported percentages.</td><td class="unv">Not measured</td><td>This is a query-count regression on unmodified main, not a before/after benchmark. The test counts the three relevant tables, not total request statements, and uses a different fixture from the issue.</td></tr>
+</table>
+
+<h2>3. Environment</h2>
+<ul><li><code>get-bb/bb</code> <code>4a18c2aa5f0092ea1baeb7f3571359a992f16bc3</code> (main), December 3, 2026.</li>
+<li>Linux x86_64, Node 22.19.0, pnpm 9.15.0. No provider process or network listener. The server harness creates a separate temporary data directory and a real migrated SQLite database for each run.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>From a trusted checkout at the commit above, install and build the server and its build prerequisites:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save the <a href="8614/repro/prompt-history-operations.test.ts">reproduction test</a> at <code>apps/server/test/public/prompt-history-operations.test.ts</code>, then run:<pre>pnpm exec turbo run test --filter=@bb/server -- test/public/prompt-history-operations.test.ts</pre></li>
+<li>Expected on each warm request: HTTP 200 with the expected entries and <code>{"threadReads":0,"environmentReads":0,"historyReads":1,"historyPrepares":0}</code>. Actual: the HTTP and entry-count checks pass, but the SQL assertions fail:<pre>project: {&quot;threadReads&quot;:50,&quot;environmentReads&quot;:50,&quot;historyReads&quot;:1,&quot;historyPrepares&quot;:1}
+global: {&quot;threadReads&quot;:25,&quot;environmentReads&quot;:25,&quot;historyReads&quot;:1,&quot;historyPrepares&quot;:1}
+global with cursor: {&quot;threadReads&quot;:25,&quot;environmentReads&quot;:25,&quot;historyReads&quot;:1,&quot;historyPrepares&quot;:1}
+      Tests  1 failed (1)</pre></li>
+</ol>
+<details><summary>Full reproduction test</summary><pre>import { createPromptHistoryEntry } from &quot;@bb/db&quot;;
+import { promptHistoryListResponseSchema } from &quot;@bb/server-contract&quot;;
+import { expect, it, vi } from &quot;vitest&quot;;
+import { textInput } from &quot;../helpers/prompt-input.js&quot;;
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+  seedThread,
+} from &quot;../helpers/seed.js&quot;;
+import { withTestHarness } from &quot;../helpers/test-app.js&quot;;
+
+it(&quot;does not look up hosts or prepare history SQL on warm text-only requests&quot;, async () =&gt; {
+  await withTestHarness(
+    { seedFirstPartyProviders: false },
+    async ({ app, db, deps }) =&gt; {
+      const prepared: string[] = [];
+      const executed: string[] = [];
+      const prepare = db.$client.prepare.bind(db.$client);
+      const spy = vi.spyOn(db.$client, &quot;prepare&quot;).mockImplementation((sql) =&gt; {
+        prepared.push(sql);
+        const statement = prepare(sql);
+        if (statement.reader) {
+          for (const method of [&quot;all&quot;, &quot;get&quot;] as const) {
+            const read = statement[method].bind(statement);
+            statement[method] = (...params) =&gt; {
+              executed.push(sql);
+              return read(...params);
+            };
+          }
+        }
+        return statement;
+      });
+
+      try {
+        const { host } = seedHostSession(deps);
+        const { project } = seedProjectWithSource(deps, { hostId: host.id });
+        for (let index = 0; index &lt; 25; index += 1) {
+          const environment = seedEnvironment(deps, {
+            hostId: host.id,
+            projectId: project.id,
+            path: `/tmp/prompt-history-fixture-${index}`,
+          });
+          const thread = seedThread(deps, {
+            projectId: project.id,
+            environmentId: environment.id,
+          });
+          for (const requestSequence of [1, 2]) {
+            createPromptHistoryEntry(db, {
+              projectId: project.id,
+              threadId: thread.id,
+              scope: &quot;project&quot;,
+              requestSequence,
+              createdAt: 1_000 + index + 25 * requestSequence,
+              input: textInput(`text ${index}/${requestSequence}`),
+            });
+          }
+        }
+
+        async function request(path: string): Promise&lt;unknown&gt; {
+          const response = await app.request(path);
+          expect(response.status, path).toBe(200);
+          return response.json();
+        }
+
+        const cursorPage = promptHistoryListResponseSchema.parse(
+          await request(&quot;/api/v1/prompt-history?limit=25&quot;),
+        );
+        expect(cursorPage.nextCursor).toBeTruthy();
+        const cases = [
+          {
+            name: &quot;project&quot;,
+            path: `/api/v1/projects/${project.id}/prompt-history?limit=50`,
+            entries: 50,
+          },
+          {
+            name: &quot;global&quot;,
+            path: &quot;/api/v1/prompt-history?limit=50&quot;,
+            entries: 50,
+          },
+          {
+            name: &quot;global with cursor&quot;,
+            path: `/api/v1/prompt-history?limit=25&amp;cursor=${cursorPage.nextCursor}`,
+            entries: 25,
+          },
+        ];
+
+        for (const route of cases) {
+          const warm = await request(route.path);
+          prepared.length = 0;
+          executed.length = 0;
+          const body = await request(route.path);
+          expect(body).toEqual(warm);
+          const entries = Array.isArray(body)
+            ? body
+            : promptHistoryListResponseSchema.parse(body).entries;
+          expect(entries).toHaveLength(route.entries);
+          const sql = {
+            threadReads: executed.filter((query) =&gt;
+              /\bfrom &quot;threads&quot;/i.test(query),
+            ).length,
+            environmentReads: executed.filter((query) =&gt;
+              /\bfrom &quot;environments&quot;/i.test(query),
+            ).length,
+            historyReads: executed.filter((query) =&gt;
+              /\bfrom &quot;prompt_history_entries&quot;/i.test(query),
+            ).length,
+            historyPrepares: prepared.filter((query) =&gt;
+              /\bfrom &quot;prompt_history_entries&quot;/i.test(query),
+            ).length,
+          };
+          console.log(`${route.name}: ${JSON.stringify(sql)}`);
+          expect.soft(sql, route.name).toEqual({
+            threadReads: 0,
+            environmentReads: 0,
+            historyReads: 1,
+            historyPrepares: 0,
+          });
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+});
+</pre></details>
+
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/routes/projects.ts#L499-L514">project route</a> calls the service, which <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/prompt-history.ts#L234-L239">allocates a fresh lookup map inside the entry loop</a>. The <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/prompt-history.ts#L294-L318">global service</a> creates one map outside the loop, so repeated thread IDs benefit from caching. But both <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/prompt-history.ts#L155-L167">pass the result of calling the lookup</a> rather than letting the input mapping decide whether to call it.</p>
+<p>The input mapper <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/prompt-history.ts#L90-L113">only uses the host ID for runtime-readable local image or file paths</a>. By then, the lookup has already read the thread and <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/apps/server/src/services/threads/dispatch-attempt.ts#L201-L208">queried its environment</a> (the seeded case). Separately, both the <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/packages/db/src/data/prompt-history.ts#L106-L129">project query</a> and the <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/packages/db/src/data/prompt-history.ts#L160-L183">global page query</a> build and execute unprepared builders on each call, instead of reusing a statement as the <a href="https://github.com/get-bb/bb/blob/4a18c2aa5f0092ea1baeb7f3571359a992f16bc3/packages/db/src/data/prompt-history.ts#L131-L158">single-thread query</a> does.</p>
+
+<h2>6. Proposed fix</h2>
+<p>Resolve the source machine only when a runtime-readable local attachment needs it, and memoize that result by thread for the request. Cache the parameterized history reads per connection, keeping the first and cursor pages separate. Preserve attachment metadata, cursor ordering, and the existing project filters.</p>
+
+<h2>7. PR review</h2>
+<p><a href="https://github.com/get-bb/bb/pull/8615">#8615</a> is open and links to this issue. The static diff moves host resolution behind the local attachment branch, shares the project lookup across entries, and caches the project and both global query shapes. The project filters and three-part cursor comparison remain in the diff. It appears to address the reproduced mechanisms; no PR code or tests were run and this is not a runtime validation of the patch.</p>
+
+<h2>8. Related work</h2>
+<p>The trusted base includes <a href="https://github.com/get-bb/bb/pull/8490">#8490</a>, which added the cached single-thread history read. The project and global reads in this reproduction remain uncached.</p>
+
+<h2>9. Verification</h2>
+<p>I repeated the same test in a second clean detached worktree at the same SHA with a fresh frozen install, server build, and temporary database and data directory. The test ran via the same Turbo command (no ports). All three counter sets matched the first run and the same assertions failed. No report finding needed correction.</p>
+<pre>project: {&quot;threadReads&quot;:50,&quot;environmentReads&quot;:50,&quot;historyReads&quot;:1,&quot;historyPrepares&quot;:1}
+global: {&quot;threadReads&quot;:25,&quot;environmentReads&quot;:25,&quot;historyReads&quot;:1,&quot;historyPrepares&quot;:1}
+global with cursor: {&quot;threadReads&quot;:25,&quot;environmentReads&quot;:25,&quot;historyReads&quot;:1,&quot;historyPrepares&quot;:1}
+      Tests  1 failed (1)</pre>
+
+<h2>10. Appendix</h2>
+<p>The recorder intercepts statement preparation on the real SQLite connection and counts calls to its statement read methods. A project history statement joins the thread table but counts as one history read; the listed thread reads are separate lookup statements. No issue-supplied script, patch, branch, or test was used.</p>
+</main></body></html>
