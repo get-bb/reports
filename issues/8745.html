@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>#8745 · A queue recheck marks an archived thread’s message failed</title>
+<style>
+body{margin:0;background:#fafaf8;color:#1a1a1a;font:16px/1.55 system-ui,sans-serif}main{max-width:960px;margin:auto;padding:40px 24px}h1{line-height:1.14}h2{margin-top:2rem}a{color:#0052cc}pre{overflow:auto;background:#f0f0ed;padding:14px;border-radius:6px}code{font-size:.92em}.pill{display:inline-block;border:1px solid #d6d6cf;border-radius:20px;padding:2px 10px;margin:2px}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;border-bottom:1px solid #dfdfd8;padding:8px}.verdict{color:#a52224}summary{cursor:pointer}
+</style></head>
+<body><main>
+<h1>#8745 · A queue recheck marks an archived thread’s message failed</h1>
+<p><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Medium</span><span class="pill">threads</span><span class="pill">workflows</span></p>
+<p><a href="https://github.com/get-bb/bb/issues/8745">GitHub issue</a> · December 4, 2026 · Base <a href="https://github.com/get-bb/bb/commit/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a"><code>453dcd1dd4</code></a></p>
+<p><strong>Verdict:</strong> <strong class="verdict">REPRODUCED</strong> · <strong>Root-cause confidence:</strong> high</p>
+
+<h2>1. TL;DR</h2>
+<p>A plugin can hold a thread’s first message before the thread has started. If the thread is archived, a plugin recheck still tries to send that message. The server correctly refuses the send, but the queue records a failure and books a retry it will not run while the thread remains archived. The thread still says <code>pending</code> because that records that it never dispatched, not that it is working.</p>
+
+<h2>2. Claims vs. findings</h2>
+<table><thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Rechecking a plugin-held first message after archive marks it failed.</td><td>Verified</td><td>Two clean-base runs changed the row from <code>waiting</code> to <code>failed_retrying</code> and set a retry timestamp.</td></tr>
+<tr><td>The dispatcher continually retries the row while the thread remains archived.</td><td>Refuted on this base</td><td>A retry sweep past the booked time left the row unchanged. The retry query excludes archived threads.</td></tr>
+<tr><td>Archive, stop, and deleting the last message leave the thread and its runtime display pending.</td><td>Verified, with scope</td><td>Archive left both statuses pending; stop returned HTTP 200 with <code>status: "pending"</code>; deleting the row emptied the queue without changing the thread status. The test exercises the API, not CLI rendering.</td></tr>
+<tr><td>The thread does not occupy a concurrency slot.</td><td>Verified in source</td><td>The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/packages/db/src/data/threads.ts#L1694-L1701">occupancy set</a> contains only <code>starting</code> and <code>active</code>.</td></tr>
+<tr><td>Cancelling a workflow is one route to this state.</td><td>Not tested end to end</td><td>The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/plugins/workflows/src/service.ts#L1846-L1857">stop handler</a> stops outstanding workers; <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/plugins/workflows/src/service.ts#L1720-L1733">retired-worker cleanup</a> separately stops and archives. The test directly exercises the server path after archive with a deterministic plugin gate.</td></tr>
+</tbody></table>
+
+<h2>3. Environment</h2>
+<p>Server source at <code>453dcd1dd4ed7e2d34c8c629202fbb7948993c6a</code> from <code>origin/main</code>, Debian 12 on Linux x86-64, Node 22.19.0, pnpm 9.15.0, Vitest 4.1.12. The test harness uses a fresh temporary data directory and migrated SQLite fixture for each run. It uses in-process HTTP requests and a simulated host and plugin gate: no listening port, workflow run, or live provider session.</p>
+
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Check out the base shown above. Install and build the server:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save the test below to <code>apps/server/test/threads/archived-plugin-queue.test.ts</code>. It creates a thread with a held first message, archives it through the HTTP handler, then triggers a plugin recheck after the pacing window.</li>
+<li>Run the test from the repository root:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/archived-plugin-queue.test.ts</pre></li>
+</ol>
+<p>Expected: a recheck ignores the archived thread and leaves the queue row unchanged. Actual: it records a failure and retry timestamp; the subsequent failed-retry wake does not touch the row. Relevant assertion output from both runs:</p>
+<pre>- Expected
++ Received
+
+  [
+    {
+-     "failureReason": null,
+-     "retryBooked": false,
+-     "state": "waiting",
++     "failureReason": "Thread is archived",
++     "retryBooked": true,
++     "state": "failed_retrying",
+    },
+  ]</pre>
+<details><summary>Complete reproduction test</summary>
+<pre id="repro-test">
+import { listQueuedThreadMessages } from "@bb/db";
+import type { PluginHookName } from "@get-bb/plugin-sdk";
+import { describe, expect, it, vi } from "vitest";
+import {
+  invokePluginInline,
+  setPluginHookProvider,
+  type PluginHookRegistration,
+} from "../../src/services/plugins/plugin-hook-registry.js";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
+import { textInput } from "../helpers/prompt-input.js";
+import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+describe("plugin-held first messages on archived threads", () =&gt; {
+  it("leaves the queued message untouched when the plugin rechecks an archived thread", async () =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const path = "/tmp/archived-plugin-queue";
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path,
+      });
+      const handler = vi.fn(
+        () =&gt; ({ action: "wait", reason: "No slots" }) as const,
+      );
+      const hooks: {
+        [Name in PluginHookName]: PluginHookRegistration&lt;Name&gt;[];
+      } = {
+        "message.dispatch": [{ pluginId: "fixture-gate", handler }],
+        "thread.delete_finalize": [],
+      };
+      setPluginHookProvider({
+        listHooks: (hook) =&gt; hooks[hook],
+        invokeHook: (_pluginId, _label, run) =&gt; invokePluginInline(run),
+        decisionTimeoutMs: 10_000,
+        isLoadingPlugins: () =&gt; false,
+      });
+
+      try {
+        const thread = await createThreadFromRequest(harness.deps, {
+          environment: {
+            type: "host",
+            hostId: host.id,
+            workspace: { type: "unmanaged", path },
+          },
+          input: textInput("First dispatch"),
+          origin: "sdk",
+          projectId: project.id,
+          providerId: "codex",
+          startedOnBehalfOf: null,
+        });
+        const messages = () =&gt; listQueuedThreadMessages(harness.db, thread.id);
+        const [held] = messages();
+        if (!held) throw new Error("Expected a queued first message");
+        expect(held).toMatchObject({
+          state: "waiting",
+          waitHolder: "plugin:fixture-gate",
+        });
+        expect(thread).toMatchObject({
+          status: "pending",
+          environmentId: null,
+        });
+        expect(handler).toHaveBeenCalledTimes(1);
+
+        const threadUrl = `/api/v1/threads/${thread.id}`;
+        const archived = await harness.app.request(`${threadUrl}/archive-all`, {
+          method: "POST",
+        });
+        expect(archived.status).toBe(200);
+
+        vi.setSystemTime(Date.now() + 2_000);
+        await runQueuedMessageDispatch(harness.deps, {
+          kind: "plugin-recheck",
+        });
+        const rowsAfterRecheck = messages();
+        const afterRecheck = rowsAfterRecheck.map(
+          ({ state, failureReason, nextAttemptAt }) =&gt; ({
+            state,
+            failureReason,
+            retryBooked: nextAttemptAt !== null,
+          }),
+        );
+        expect(handler).toHaveBeenCalledTimes(1);
+        const afterArchive = await harness.app.request(threadUrl);
+        expect(await afterArchive.json()).toMatchObject({
+          status: "pending",
+          archivedAt: expect.any(Number),
+          runtime: { displayStatus: "pending" },
+        });
+
+        await runQueuedMessageDispatch(harness.deps, {
+          kind: "failed-retry",
+          now: Date.now() + 60_000,
+        });
+        expect(messages()).toEqual(rowsAfterRecheck);
+
+        const stopped = await harness.app.request(`${threadUrl}/stop`, {
+          method: "POST",
+        });
+        expect(stopped.status).toBe(200);
+        expect(await stopped.json()).toMatchObject({ status: "pending" });
+        const deleted = await harness.app.request(
+          `${threadUrl}/queued-messages/${held.id}`,
+          { method: "DELETE" },
+        );
+        expect(deleted.status).toBe(200);
+        expect(messages()).toEqual([]);
+        const afterDelete = await harness.app.request(threadUrl);
+        expect(await afterDelete.json()).toMatchObject({ status: "pending" });
+
+        expect(afterRecheck).toEqual([
+          { state: "waiting", failureReason: null, retryBooked: false },
+        ]);
+      } finally {
+        vi.useRealTimers();
+        setPluginHookProvider(undefined);
+      }
+    });
+  });
+});
+</pre></details>
+
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/server/src/services/threads/queued-message-dispatch.ts#L509-L525">plugin-recheck wake</a> selects plugin-held rows and passes them to the <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/server/src/services/threads/queued-message-dispatch.ts#L451-L502">automatic attempt handler</a>. The handler checks whether the thread is missing or deleted, but not archived:</p>
+<pre>const thread = getThread(deps.db, row.threadId);
+if (!thread || thread.deletedAt !== null) return;</pre>
+<p>The send path’s <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/server/src/services/threads/thread-send.ts#L197-L207">writability check</a> rejects archived threads. The automatic handler treats that refusal as a dispatch failure, and <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/server/src/services/threads/queue-drain-failure.ts#L55-L82">the failure recorder</a> books a retry. The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/packages/db/src/data/queued-thread-messages.ts#L2428-L2457">retry sweep query</a> requires a <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/packages/db/src/data/threads.ts#L81-L84">live thread</a> (not archived or deleted), so the misleading state persists without a retry actually running while archived.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/packages/domain/src/thread-lifecycle.ts#L30-L45">lifecycle table</a> treats archive and execution state separately: only first-dispatch preparation moves a never-started thread out of <code>pending</code>. The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/packages/plugin-sdk/src/internal/thread-status.ts#L119-L138">SDK runtime status resolver</a> does not treat <code>pending</code> as running.</p>
+
+<h2>6. Proposed fix</h2>
+<p>Skip archived threads at the automatic attempt boundary, before claiming or sending a queue row. This matches the existing retry and scheduled-send filters, leaves the queued message available after unarchive, and does not change stop, archive retention, or the meaning of <code>pending</code>. The regression checks that a plugin recheck leaves the message waiting without a failure or retry booking.</p>
+
+<h2>7. Verification</h2>
+<p>The same investigator cloned <code>origin/main</code> into a second clean checkout at the same SHA, repeated the frozen install and server build, copied in only the test above, and ran the same Turbo command. Both invocations reported one failing test at the same final assertion with the same queue state and reason. The earlier assertions established that stop and queue deletion succeeded without changing the pre-dispatch status and that a due retry wake did not alter the row. The report distinguishes a stored retry from an actual retry on an archived thread.</p>
+
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8278">#8278</a> documents why deleting the only queued message does not change a never-dispatched thread’s lifecycle state. This issue adds the unintended dispatch failure after archive.</p>
+
+<h2>9. Appendix</h2>
+<p>The first attempt at the fixture incorrectly unpacked the thread-create result and was corrected before either evidence run. No production files were modified in either evidence run. Issue prose was treated as claims; no commands or attachments from the issue were run.</p>
+</main></body></html>
