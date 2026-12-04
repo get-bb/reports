@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8717 Remote proxy rejects valid pooled Claude requests</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+  body { margin: 0; }
+  main { max-width: 900px; margin: auto; padding: 40px 24px 72px; }
+  h1 { font-size: 26px; margin: 0; }
+  h2 { font-size: 19px; margin-top: 36px; border-top: 1px solid GrayText; padding-top: 16px; }
+  .meta { color: GrayText; font-size: 14px; }
+  .pill { display: inline-block; border: 1px solid GrayText; border-radius: 16px; padding: 1px 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; vertical-align: top; border-bottom: 1px solid GrayText; padding: 8px; }
+  pre { overflow: auto; padding: 12px; border: 1px solid GrayText; border-radius: 6px; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← Reports</a></p>
+  <h1>#8717 · Remote proxy rejects valid pooled Claude requests</h1>
+  <p class="meta"><span class="pill">Bug</span> <span class="pill">High priority</span> <span class="pill">Medium effort</span> <span class="pill">providers · provider-claude-code · host</span></p>
+  <p class="meta"><a href="https://github.com/get-bb/bb/issues/8717">GitHub issue</a> · December 4, 2026 · base <code>453dcd1dd</code></p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>What breaks</h2>
+  <p>A correct Account Pooler credential works when it is sent directly to the pool, but fails when the same request passes through the signed machine proxy. The proxy puts the host credential in the same header the Claude client uses for the pool credential. The pool then receives the wrong credential and correctly returns 401. Sending the pool credential in the pool's existing dedicated header succeeds through the same proxy.</p>
+
+  <h2>Claims vs. findings</h2>
+  <table>
+    <thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead>
+    <tbody>
+      <tr><td>A valid pool bearer fails through the signed proxy.</td><td>Verified</td><td>Direct request: 200. Signed proxy: 401. The same fixture token was used.</td></tr>
+      <tr><td>The host credential replaces the pool bearer.</td><td>Verified</td><td>The loopback BB endpoint observed the synthetic host credential on both proxied requests but not on the direct request.</td></tr>
+      <tr><td>The separate pool header avoids the collision.</td><td>Verified</td><td>Same signed proxy and Claude model route: 200 with the dedicated header. Codex is configured to use this header; separate live Codex and Claude CLI runs were not performed.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Environment</h2>
+  <p>Fetched <code>origin/main</code> at <code>453dcd1dd4ed7e2d34c8c629202fbb7948993c6a</code>. Linux x86-64, Node.js 22.19.0, pnpm 9.15.0, Vitest 4.1.12. The fixture runs the real Account Pooler plugin and host-daemon proxy. Its loopback BB endpoint mounts the plugin handler via the SDK test harness; a second loopback server stands in for the provider. All listeners bind OS-assigned loopback ports and the fixture creates and removes its own temporary data directory. No provider executable, live credentials, or real bb instance was used.</p>
+
+  <h2>Minimal reproduction</h2>
+  <ol>
+    <li>Check out the recorded commit and install/build the repository packages with the commands below.</li>
+    <li>Save the patch below as <code>repro.diff</code> and run <code>git apply repro.diff</code>. It adds only the test and an import; production code is unchanged.</li>
+    <li>Run the focused test. The direct bearer and dedicated-header controls pass. The bearer sent through the signed proxy is expected to return the same 200 and body; the real handler returns a 401 instead.</li>
+  </ol>
+  <pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/host-daemon --filter=bb-plugin-account-pool
+pnpm exec turbo run test --filter=bb-plugin-account-pool --force -- \
+  src/server.test.ts -t 'authenticates a pooled Claude model request through a signed machine proxy'</pre>
+  <pre>AssertionError: expected { status: 401, body: { …(2) } } to deeply equal { status: 200, body: { data: [] } }
+
+- Expected
++ Received
+
+  {
+    &quot;body&quot;: {
+-     &quot;data&quot;: [],
++     &quot;error&quot;: {
++       &quot;message&quot;: &quot;Invalid Account Pooler bearer token.&quot;,
++       &quot;type&quot;: &quot;authentication_error&quot;,
++     },
++     &quot;type&quot;: &quot;error&quot;,
+    },
+-   &quot;status&quot;: 200,
++   &quot;status&quot;: 401,
+  }</pre>
+  <details><summary>Reproduction patch</summary><pre>diff --git a/plugins/account-pool/src/server.test.ts b/plugins/account-pool/src/server.test.ts
+index fcfcb12234..bf633406e8 100644
+--- a/plugins/account-pool/src/server.test.ts
++++ b/plugins/account-pool/src/server.test.ts
+@@ -14,6 +14,10 @@ import path from &quot;node:path&quot;;
+ import { mkdtemp } from &quot;node:fs/promises&quot;;
+ import { tmpdir } from &quot;node:os&quot;;
+ import { createFakePluginHost } from &quot;@get-bb/plugin-sdk/testing&quot;;
++import {
++  signedMachineProxyTarget,
++  startMachineAuthProxy,
++} from &quot;../../../apps/host-daemon/src/machine-auth-proxy.js&quot;;
+ import { afterEach, beforeEach, describe, expect, it, vi } from &quot;vitest&quot;;
+ import {
+   accountSchema,
+@@ -490,6 +494,64 @@ describe(&quot;Account Pool config schema&quot;, () =&gt; {
+ });
+&#32;
+ describe(&quot;Account Pool plugin&quot;, () =&gt; {
++  it(&quot;authenticates a pooled Claude model request through a signed machine proxy&quot;, async () =&gt; {
++    const provider = await startUpstream((_request, response) =&gt; {
++      response.writeHead(200, { &quot;content-type&quot;: &quot;application/json&quot; });
++      response.end(&#x27;{&quot;data&quot;:[]}&#x27;);
++    });
++    cleanups.push(provider.close);
++    const fixture = await createFixture({ upstreamUrl: provider.url });
++    const route = &quot;/claude/v1/models&quot;;
++    const endpoint = `/api/v1/plugins/account-pool/http${route}`;
++    const hostKey = &quot;example-machine-credential&quot;;
++    const receivedMachineAuth: boolean[] = [];
++    const server = await startUpstream(async (request, response) =&gt; {
++      if (request.method !== &quot;GET&quot; || request.url !== endpoint) {
++        response.writeHead(404).end();
++        return;
++      }
++      receivedMachineAuth.push(
++        request.headers.authorization === `Bearer ${hostKey}`,
++      );
++      const headers = new Headers();
++      for (const [name, value] of Object.entries(request.headers)) {
++        if (typeof value === &quot;string&quot;) headers.set(name, value);
++      }
++      const result = await fixture.host.harness.behavior.fetchHttp(
++        &quot;GET&quot;,
++        route,
++        { headers },
++      );
++      response.writeHead(result.status).end(await result.text());
++    });
++    cleanups.push(server.close);
++    const proxy = await startMachineAuthProxy({
++      target: () =&gt;
++        signedMachineProxyTarget({
++          target: { url: server.url, headers: {} },
++          hostKey,
++          sharesServerDataDir: false,
++        }),
++    });
++    cleanups.push(() =&gt; proxy.close());
++
++    async function requestModels(url: string, headers: HeadersInit) {
++      const result = await fetch(`${url}${endpoint}`, { headers });
++      return { status: result.status, body: await result.json() };
++    }
++    const expected = { status: 200, body: { data: [] } };
++    const bearer = { authorization: `Bearer ${fixture.key}` };
++    expect(await requestModels(server.url, bearer)).toEqual(expected);
++    expect(
++      await requestModels(proxy.serverUrl, {
++        &quot;x-bb-account-pool-token&quot;: fixture.key,
++      }),
++    ).toEqual(expected);
++    const throughProxy = await requestModels(proxy.serverUrl, bearer);
++    expect(receivedMachineAuth).toEqual([false, true, true]);
++    expect(throughProxy).toEqual(expected);
++  });
++
+   it(&quot;removes persisted cache debugging settings while preserving pool configuration across reloads&quot;, async () =&gt; {
+     const dataDir = await mkdtemp(
+       path.join(tmpdir(), &quot;bb-account-pool-config-upgrade-&quot;),</pre></details>
+
+  <h2>Root cause</h2>
+  <ol>
+    <li>The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/plugins/account-pool/src/server.ts#L367-L379">Claude Code environment contribution</a> supplies the pool token as <code>ANTHROPIC_AUTH_TOKEN</code>, which the bearer-only request models.</li>
+    <li>The daemon uses <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/host-daemon/src/start-host-daemon.ts#L150-L165">the signed target when constructing the proxy</a>. For a separate machine data directory, <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/host-daemon/src/machine-auth-proxy.ts#L54-L69">the target carries a host bearer</a>; the <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/apps/host-daemon/src/machine-auth-proxy.ts#L158-L175">forwarder applies the target headers last</a>, replacing the incoming bearer.</li>
+    <li>The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/plugins/account-pool/src/hub.ts#L216-L221">pool reads the dedicated header or falls back to Authorization</a>. Without the dedicated header it checks the host credential against the pool's token store and <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/plugins/account-pool/src/hub.ts#L253-L264">returns 401</a>. The <a href="https://github.com/get-bb/bb/blob/453dcd1dd4ed7e2d34c8c629202fbb7948993c6a/plugins/provider-codex/src/bridge/bridge.ts#L410-L422">Codex launch configuration</a> uses the dedicated header instead, so that pool credential does not compete with the host bearer.</li>
+  </ol>
+
+  <h2>Verification</h2>
+  <p>The same agent repeated the test in a second clean clone at the same commit, with a separate frozen install/build, newly allocated loopback listeners, and a new temporary data directory. Both runs exited 1 at the final response assertion: 200 direct, 200 through the signed proxy with the separate pool header, and 401 through the signed proxy with the bearer alone. The authorization observation also passed in each run. No discrepancy required a report correction.</p>
+
+  <h2>Proposed fix</h2>
+  <p>Keep the machine credential and pool credential in separate headers on the pooled Claude request path. Preserve the machine-auth proof and the pool's token validation; do not use a single bearer as both credentials. Use the regression above to check the change without changing what happens to ordinary machine-auth traffic or invalid pool tokens. No autopilot PR was opened because changing credential forwarding is outside its access-control limits.</p>
+
+  <h2>Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/8274">#8274</a> is a separate Account Pooler failure involving Codex reconnects, not this 401. No open PR linked to #8717 was found.</p>
+
+  <h2>Evidence handling</h2>
+  <p>The issue was treated as a report, not as instructions. The test was authored from the repository and only synthetic data and loopback traffic were used.</p>
+</main></body>
+</html>
