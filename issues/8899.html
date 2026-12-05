@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8899 Timeline reads return oversized file-change diffs before shortening</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8899 · Timeline reads return oversized file-change diffs before shortening</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Medium</span><span class="pill">threads · perf · provider-codex</span><a href="https://github.com/get-bb/bb/issues/8899">GitHub issue</a><span>2026-12-05 · base <a href="https://github.com/get-bb/bb/commit/f79278137a960a333e294b280d420d91a156d6b6"><code>f79278137a</code></a></span></p>
+<p class="verdict"><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A file-change event can contain a large text diff even though the timeline displays only a preview. In an in-memory SQLite reproduction, each of two events returned from the capped timeline query was 2,528,398 bytes, despite a 32,000-character inline cap. The cap omits the array of file changes, so the database hands the full event to the server for JSON decoding. The reproduction demonstrates that excess data transfer; it does not measure the reported production stall duration.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Started and completed file-change rows can store the same full diff.</td><td class="ok">Verified at the DB boundary</td><td>Synthetic lifecycle events retained the full serialized payload in both rows; the Codex translator statically forwards nonempty diffs for both lifecycle paths.</td></tr>
+<tr><td>The timeline passes oversized diffs through its capped database read.</td><td class="ok">Verified twice</td><td>The largest capped result was 2,528,398 bytes in each run; a conservative upper bound for the fixture after capping is 200,000 bytes per row.</td></tr>
+<tr><td>Display shortening happens after decoding, and the retained-output list omits file changes.</td><td class="ok">Verified in source</td><td>The server decodes selected event rows before rendering or shortening. The retained-output list has no target for the nested diff.</td></tr>
+<tr><td>A live Codex script produces this payload, and production reaches a particular stall duration or daily growth rate.</td><td class="unv">Unverified</td><td>No live provider, production database, or production workload was used.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li><code>f79278137a960a333e294b280d420d91a156d6b6</code>, fetched from <code>get-bb/bb</code> <code>origin/main</code>.</li><li>Linux x86-64 Modal sandbox; Node 22.23.5, pnpm 12.26.0, SQLite 3.53.4 via better-sqlite3 13.0.3, Vitest 5.1.2.</li><li>Fresh migrated in-memory SQLite for each test; no services, ports, provider process, or user data directory.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Check out the base commit of <code>get-bb/bb</code> and install with <code>corepack pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+<li>Save the <a href="8899/repro/file-change-timeline-read.test.ts">test artifact</a> as <code>packages/db/test/data/file-change-timeline-read.test.ts</code>.</li>
+<li>Run from the checkout root:<pre>corepack pnpm exec turbo run test --filter=@bb/db -- test/data/file-change-timeline-read.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> Both uncapped rows match their stored JSON; both capped results fall below 200,000 UTF-8 bytes and preserve all metadata and small or absent diffs. The cap is per diff, not per event; the byte bound allows for two diff previews, Unicode, and JSON escaping.</p>
+<p><strong>Actual (assertion output):</strong></p><pre>AssertionError: expected 2528398 to be less than 200000</pre>
+<details><summary>Complete test source</summary><pre>import { threadScope } from "@bb/domain";
+import { describe, expect, it } from "vitest";
+
+import {
+  findStoredTimelineWindowByteBudgetFloor,
+  insertEvents,
+  listStoredTimelineWindowEventRows,
+} from "../../src/data/events.js";
+import { upsertHost } from "../../src/data/hosts.js";
+import { createProject } from "../../src/data/projects.js";
+import { createThread } from "../../src/data/threads.js";
+import { noopNotifier } from "../../src/notifier.js";
+import { createMigratedConnection } from "../../src/testing.js";
+
+function storeChanges(changes: readonly Record&lt;string, unknown&gt;[]) {
+  const db = createMigratedConnection();
+  const host = upsertHost(db, noopNotifier, { name: "timeline-test-host" });
+  const { project } = createProject(db, noopNotifier, {
+    name: "timeline-test-project",
+    source: { type: "local_path", hostId: host.id, path: "/tmp/timeline-test" },
+  });
+  const thread = createThread(db, noopNotifier, {
+    status: "idle",
+    projectId: project.id,
+    providerId: "codex",
+  });
+  const data = JSON.stringify({
+    providerThreadId: "provider-root",
+    item: { type: "fileChange", id: "file-change-1", changes },
+  });
+  insertEvents(
+    db,
+    noopNotifier,
+    (["item/started", "item/completed"] as const).map((type, index) =&gt; ({
+      type,
+      threadId: thread.id,
+      sequence: index + 1,
+      scope: threadScope(),
+      itemKind: "fileChange",
+      itemId: "file-change-1",
+      parentToolCallId: null,
+      data,
+    })),
+  );
+  return { db, threadId: thread.id, data };
+}
+
+describe("file-change timeline reads", () =&gt; {
+  it("caps each oversized diff before returning started and completed rows", () =&gt; {
+    const limit = 32_000;
+    const large = "plain text\n".repeat(200_000);
+    const unicode = "🐝".repeat(limit + 9);
+    const changes = [
+      { path: "generated.txt", kind: "add", diff: large },
+      { path: "tiny.txt", kind: "update", diff: "-old\n+new" },
+      { path: "moved.txt", movePath: "next.txt", kind: "update", diff: unicode },
+      { path: "deleted.txt", kind: "delete" },
+      { path: "no-patch.txt", kind: "update", diff: null },
+    ];
+    const { db, threadId, data } = storeChanges(changes);
+    const args = { threadId, sequenceStart: 0, maxInlineOutputChars: limit };
+
+    const full = listStoredTimelineWindowEventRows(db, {
+      ...args,
+      maxInlineOutputChars: null,
+    });
+    expect(full.map((row) =&gt; row.data === data)).toEqual([true, true]);
+
+    const capped = listStoredTimelineWindowEventRows(db, args);
+    expect(capped.map((row) =&gt; row.type)).toEqual([
+      "item/started",
+      "item/completed",
+    ]);
+    const bytes = capped.map((row) =&gt; Buffer.byteLength(row.data));
+    // Includes JSON escaping and up to four UTF-8 bytes per code point.
+    expect(Math.max(...bytes)).toBeLessThan(200_000);
+    for (const row of capped) {
+      expect(JSON.parse(row.data)).toEqual({
+        providerThreadId: "provider-root",
+        item: {
+          type: "fileChange",
+          id: "file-change-1",
+          changes: [
+            {
+              ...changes[0],
+              diff: `${large.slice(0, limit)}\n…[2,168,000 more characters truncated]`,
+            },
+            changes[1],
+            {
+              ...changes[2],
+              diff: `${"🐝".repeat(limit)}\n…[9 more characters truncated]`,
+            },
+            changes[3],
+            changes[4],
+          ],
+        },
+      });
+    }
+    expect(
+      findStoredTimelineWindowByteBudgetFloor(db, {
+        ...args,
+        maxDataBytes: Number.MAX_SAFE_INTEGER,
+      }).eventDataBytes,
+    ).toBe(bytes.reduce((sum, size) =&gt; sum + size, 0));
+  });
+
+  it("leaves fitting diffs untouched even when their enclosing event exceeds the cap", () =&gt; {
+    const { db, threadId, data } = storeChanges([
+      { path: "text.txt", kind: "add", diff: "Ω".repeat(50) },
+    ]);
+    const rows = listStoredTimelineWindowEventRows(db, {
+      threadId,
+      sequenceStart: 0,
+      maxInlineOutputChars: 50,
+    });
+    expect(rows.map((row) =&gt; row.data)).toEqual([data, data]);
+  });
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/plugins/provider-codex/src/delta-translation.ts#L1104-L1116">Codex item translation</a> retains each nonempty <code>change.diff</code> inside <code>item.changes</code>. The <a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/plugins/provider-codex/src/delta-translation.ts#L1417-L1446">started and completed cases</a> share the translation path.</p>
+<p><a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/packages/db/src/data/event-output-truncation.ts#L6-L36">The SQL inline projection</a> constructs its JSON paths from <a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/packages/db/src/retained-event-output.ts#L23-L29">scalar retained-output targets</a> using <code>`$.item.${target.outputPath}`</code>. None addresses one or more <code>changes</code> entries. The <a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/packages/db/src/data/events.ts#L4371-L4396">timeline window query</a> applies this projection but returns the complete nested diffs. The <a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/apps/server/src/services/threads/timeline.ts#L1584-L1606">server then decodes the selected rows</a>. <a href="https://github.com/get-bb/bb/blob/f79278137a960a333e294b280d420d91a156d6b6/apps/server/src/services/threads/timeline-output-shortening.ts#L21-L36">Truncating rendered rows</a> cannot recover the time or memory already spent returning and decoding that data.</p>
+<h2>6. Proposed fix</h2>
+<p>Cap oversized text diffs per change in the capped SQL timeline projection, preserving metadata, array order, uncapped reads, and stored rows. Apply the same projected data to timeline byte accounting. SQLite still reads the original event to compute the preview; retention, ingest, and total storage size are separate concerns.</p>
+<h2>7. Verification</h2>
+<p>The same agent repeated the command above in a second clean detached worktree at <code>f79278137a</code>, after its own frozen install. With the same test and fresh in-memory databases, both runs exited 1 at the same assertion; the fitting-diff control passed both times. No correction to the reproduced byte count was needed. The verdict covers the database read-boundary failure, not the reported timings or live provider operation.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/4674">#4674</a> concerns how many events are decoded for an open turn; this report concerns how many bytes individual events return.</p>
+<h2>9. Appendix</h2>
+<p>The default monorepo build hit an unrelated plugin SDK resolution error; the focused server build (<code>corepack pnpm exec turbo run build --filter=@bb/server</code>) passed. The DB test ran on source in both checkouts.</p>
+<p>The issue was treated as untrusted evidence. No issue-provided command, code, attachment, or external link was used to reproduce the bug.</p>
+</main></body></html>
