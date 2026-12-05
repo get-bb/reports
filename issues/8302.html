@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8302 The timeline byte budget runs after diagnostic payload reads</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#8302 · The timeline byte budget runs after diagnostic payload reads</h1>
+<p class="meta"><span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">perf, threads</span> <a href="https://github.com/get-bb/bb/issues/8302">GitHub issue</a> <span>2026-12-05 · base <code>2dbf8efdfdc3b0886e1c487d3877af49ef9af23f</code></span></p>
+<p class="verdict"><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+<h2>1. TL;DR</h2>
+<p>A timeline page can return a small slice while the server still reads and decodes every diagnostic payload in the selected turn. In a migrated fixture, the first page contained about 1.52 MiB of serialized response data, but its selection supplied 12.03 MiB of stored event JSON to projection. Turning diagnostics off reduced that selection to two lifecycle rows. This verifies the pre-pagination read, not the cause of the reported heap failure.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>The initial event-count floor does not bound the subsequent payload read.</td><td class="ok">Verified</td><td>The floor was sequence 226 with a 32-event budget. The first page still selected all 258 rows in the turn.</td></tr>
+<tr><td>Response pagination does not bound the earlier decode input.</td><td class="ok">Verified</td><td>The stored JSON byte counter was 12,614,168 although the serialized service response was only 1,590,468 bytes. These counters do not measure heap or RSS.</td></tr>
+<tr><td>Excluding diagnostics avoids materializing their payloads in this fixture.</td><td class="ok">Verified</td><td>The control selected 24 bytes across the two lifecycle rows. This does not establish lower database scan latency.</td></tr>
+<tr><td>The reported production crash and HTTP probe timings follow from this read.</td><td class="unv">Unverified</td><td>No production instance, HTTP timing experiment, or heap-failure run was used. A raw sequence walk is not proof of conversation pagination equivalence.</td></tr>
+</table>
+
+<h2>3. Environment</h2>
+<ul><li><code>origin/main</code> at <code>2dbf8efdfdc3b0886e1c487d3877af49ef9af23f</code>; Linux x86-64, Node 22.23.5, pnpm 9.15.9, Vitest 4.1.12, better-sqlite3 12.11.1, Drizzle 0.45.4.</li>
+<li>The actual timeline service runs on an isolated SQLite fixture using real migrations. No app instance, listening ports, provider processes or user data are needed. A smaller event-count budget makes the fixture compact; the service's default 4 MiB pagination byte budget is unchanged.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Check out <code>2dbf8efdfdc3b0886e1c487d3877af49ef9af23f</code> in a development copy of <code>get-bb/bb</code>.</li>
+<li>From the checkout root, install and build the server using the repository toolchain:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save the <a href="#reproduction-source">test below</a> as <code>apps/server/test/services/threads/timeline-diagnostic-read-budget.test.ts</code> and run:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/services/threads/timeline-diagnostic-read-budget.test.ts</pre></li>
+</ol>
+<p><strong>Expected for this fixture:</strong> A nonempty page with a small response and at most 4,194,304 bytes of selected event JSON. The 4 MiB read threshold is a regression target for these individually small rows, not a claim that the shipped paginator guarantees a hard wire-size ceiling for every response.</p>
+<p><strong>Actual:</strong> The floor and response assertions pass. The pre-projection byte assertion fails:</p>
+<pre>{"floor":226,"responseBytes":1590468,"visibleRows":258,"visibleBytes":12614168,"hiddenRows":2,"hiddenBytes":24}
+AssertionError: expected 12614168 to be less than or equal to 4194304</pre>
+
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/routes/threads/data.ts#L241-L254">timeline endpoint</a> hands off to the window service. The <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/thread-timeline-windows.ts#L139-L158">window service reads diagnostic visibility</a> from settings and <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/thread-timeline-windows.ts#L175-L187">calls the profiled builder</a>. Its <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/timeline.ts#L1119-L1171">initial selection</a> computes a count floor and finds root turn IDs in the window. When a selected turn needs context, the <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/timeline.ts#L1260-L1271">turn expansion reads all matching rows back to the epoch boundary</a>:</p>
+<pre>...source.listTurnRows({
+  ...windowArgs,
+  sequenceStart: epochSequenceStart,
+  beforeSequence: maxSeq + 1,
+  turnIds,
+}),</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/packages/db/src/data/events.ts#L4182-L4218">SQLite reader</a> selects the data field and materializes the result with <code>.all()</code>; its cached statement and turn index do not limit the amount copied out. The <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/timeline-selection-decode.ts#L46-L58">decode loop</a> parses the selected rows and counts their UTF-8 data bytes. The builder <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/timeline.ts#L1591-L1609">records those bytes</a> before projecting the timeline. Only <a href="https://github.com/get-bb/bb/blob/2dbf8efdfdc3b0886e1c487d3877af49ef9af23f/apps/server/src/services/threads/timeline.ts#L1762-L1776">pagination on projected rows</a> applies the response budget, too late to prevent that read and decode.</p>
+
+<h2>6. Proposed fix</h2>
+<p>Keep turn context for grouping and stable cursors, but defer large diagnostic details until the page needs them; verify the complete cursor walk against a full projection. Do not replace the turn's context boundary with the output page boundary: lifecycle, grouping, and boundary-spanning items can depend on earlier events. Measure the amount read separately from the output size, and check that scrolling backward retrieves every row exactly once.</p>
+
+<h2>7. Linked PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/8500">#8500</a> · open, static review only</h3>
+<p>The diff preserves turn selection and substitutes lighter JSON for eligible large unhandled diagnostics in the DB results. The server then retrieves deferred details by sequence as pagination needs them. That targets the read before projection, not just the outgoing response. The deferral predicate is deliberately narrow (large valid rows with diagnostic params, with special cases excluded); it is not a general limit on turn-context payloads or SQLite scan work. Review follow-up: verify mixed diagnostics and conversation content across flat and collapsed cursor walks, including a single oversized diagnostic. The PR's code and tests were not run. No duplicate PR was opened.</p>
+
+<h2>8. Verification</h2>
+<p>The same agent installed frozen dependencies and built the scoped server in a second clean, detached checkout at the same SHA. The only test source added was the identical fixture below. The command in section 4 again exited 1 on the byte assertion, with the same six counters. No production source changed and no claims needed correction after the second run.</p>
+<p>On the base revision, the existing <code>timeline-event-budget</code>, <code>timeline-scrollback-byte-budget</code> and <code>public-thread-diagnostic-events</code> suites passed: 28 tests in three files. This is baseline evidence, not validation of the linked change.</p>
+
+<h2>9. Related history</h2>
+<p><a href="https://github.com/get-bb/bb/issues/1129">#1129</a> is a closed historical allocation report. For context see <a href="https://github.com/get-bb/bb/pull/1199">#1199</a> and <a href="https://github.com/get-bb/bb/pull/3325">#3325</a>. The verdict here is based on the current test, not on attributing an earlier crash.</p>
+
+<h2 id="reproduction-source">10. Appendix: reproduction source</h2>
+<pre>import { expect, it } from "vitest";
+import {
+  createProject,
+  createThread,
+  findTimelineWindowBudgetFloorSequence,
+  insertEvents,
+  noopNotifier,
+  upsertHost,
+} from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
+import { turnScope } from "@bb/domain";
+import { THREAD_TIMELINE_EXCLUDED_EVENT_TYPES } from "@bb/thread-view";
+import {
+  buildThreadTimelineWithProfile,
+  THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+} from "../../../src/services/threads/timeline.js";
+
+it("bounds diagnostic event data before projecting a latest timeline page", () =&gt; {
+  const db = createMigratedConnection();
+  try {
+    const host = upsertHost(db, noopNotifier, { name: "fixture" });
+    const { project } = createProject(db, noopNotifier, {
+      name: "fixture",
+      source: { type: "local_path", hostId: host.id, path: "/fixture" },
+    });
+    const thread = createThread(db, noopNotifier, {
+      projectId: project.id,
+      providerId: "codex",
+    });
+    const common = {
+      threadId: thread.id,
+      scope: turnScope("read-budget-turn"),
+      providerThreadId: "fixture-session",
+      itemId: null,
+      itemKind: null,
+      parentToolCallId: null,
+    };
+    const diagnosticData = JSON.stringify({
+      providerId: "codex",
+      rawType: "fixture/log",
+      rawEvent: {
+        jsonrpc: "2.0",
+        method: "fixture/log",
+        params: { message: "fixture ".repeat(6_144) },
+      },
+    });
+    const diagnosticCount = 256;
+    const maxSeq = diagnosticCount + 2;
+    insertEvents(db, noopNotifier, [
+      { ...common, sequence: 1, type: "turn/started", data: "{}" },
+      ...Array.from({ length: diagnosticCount }, (_, index) =&gt; ({
+        ...common,
+        sequence: index + 2,
+        type: "provider/unhandled" as const,
+        data: diagnosticData,
+      })),
+      {
+        ...common,
+        sequence: maxSeq,
+        type: "turn/completed",
+        data: JSON.stringify({ status: "completed" }),
+      },
+    ]);
+
+    const eventBudget = 32;
+    const floor = findTimelineWindowBudgetFloorSequence(db, {
+      threadId: thread.id,
+      sequenceStart: 0,
+      beforeSequence: maxSeq + 1,
+      excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
+      excludeDiagnosticEvents: false,
+      eventBudget,
+    });
+    expect(floor).toBe(maxSeq - eventBudget);
+
+    const options = {
+      compactionOfferEnabled: false,
+      completedTurnDisplay: "flat",
+      deferContent: false,
+      eventBudget,
+      includeClearedContextHistory: false,
+      maxInlineOutputChars: 8_192,
+      maxSeq,
+      page: { kind: "latest", segmentLimit: 20 },
+      summarizeShellCommands: false,
+    } as const;
+    const visible = buildThreadTimelineWithProfile(db, thread, {
+      ...options,
+      includeDiagnosticOperations: true,
+    });
+    const hidden = buildThreadTimelineWithProfile(db, thread, {
+      ...options,
+      includeDiagnosticOperations: false,
+    });
+    const responseBytes = Buffer.byteLength(JSON.stringify(visible.response));
+    console.log(
+      JSON.stringify({
+        floor,
+        responseBytes,
+        visibleRows: visible.profile.eventRowCount,
+        visibleBytes: visible.profile.eventDataBytes,
+        hiddenRows: hidden.profile.eventRowCount,
+        hiddenBytes: hidden.profile.eventDataBytes,
+      }),
+    );
+
+    expect(visible.response.rows.length).toBeGreaterThan(0);
+    expect(responseBytes).toBeLessThan(THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT);
+    expect(visible.profile.eventDataBytes).toBeLessThanOrEqual(
+      THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+    );
+  } finally {
+    db.$client.close();
+  }
+});
+</pre>
+<p>Build note: an initial unfiltered monorepo build failed while unrelated plugins resolved the unbuilt plugin SDK. The scoped server build and reproduction prerequisites succeeded in both checkouts. Issue-provided code and commands were not used; the fixture was written against trusted repository APIs.</p>
+</main></body></html>
