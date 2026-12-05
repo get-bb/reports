@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8776 ACP capability discovery does background work on idle hosts</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8776 · ACP capability discovery does background work on idle hosts</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers · perf · provider-acp</span>
+    <a href="https://github.com/get-bb/bb/issues/8776">open on GitHub</a>
+    <span>2026-12-05 · base <code>d2d8a01979bfdcdc280dc1b59794107b7aaf8b09</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+
+  <h2>1. TL;DR</h2>
+  <p>BB loads the ACP provider plugin by default, even when no one uses an ACP agent. The plugin repeatedly asks the server for the host list and probes supported ACP commands on newly connected hosts. In two clean-base runs with a controlled clock, an idle host generated 26 host-list calls and two rounds of three probe requests over 125 seconds. A disconnected state seen by one poll is enough to make the next connection trigger the probes again.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>The enabled-by-default plugin polls every five seconds.</td><td class="ok">Verified</td><td>The fake clock recorded 26 SDK calls from t=0 to t=125s. The SDK routes each to <code>GET /api/v1/hosts</code>. Five seconds is the post-iteration delay, not a fixed request rate when work takes time.</td></tr>
+    <tr><td>It probes missing CLIs at startup and on reconnect.</td><td class="ok">Verified</td><td>The test captured OpenCode, oh-my-pi, and Hermes probe requests both times, with no ACP use and all three probe results unreachable. A disconnect must be visible to the poll; a brief outage between polls does not clear the cache. An agent already narrowed to no fork is skipped.</td></tr>
+    <tr><td>The probe loads a large host artifact and starts a process.</td><td class="ok">Verified in code and build</td><td>The bundled <code>host.js</code> was 842,540 bytes (about 823 KiB). On a cold worker/cache path the daemon fetches and materializes it and forks a plugin worker. It can reuse a cached artifact or running worker, so reconnect does not necessarily mean another download or fork.</td></tr>
+    <tr><td>The worker stays resident for five minutes.</td><td class="unv">Not timed live</td><td>Five minutes is the default idle timeout in the daemon, conditional on there being no active call, watch or lease. The focused repro does not measure process lifetime or CPU usage.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Public <code>get-bb/bb</code> <code>origin/main</code> at <code>d2d8a01979bfdcdc280dc1b59794107b7aaf8b09</code>. Linux gVisor 4.19.0, Node 22.23.5, pnpm 9.15.9, Vitest 4.1.12.</li><li>No ACP CLI installations or credentials were required. The focused test simulates one host and unreachable commands at the plugin SDK and host RPC boundaries; no server port, daemon instance, database or live ACP turn is used.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>From a clean checkout of <code>get-bb/bb</code>, fetch and check out the recorded commit. Install the frozen workspace dependencies.
+      <pre>git fetch origin
+git checkout --detach d2d8a01979bfdcdc280dc1b59794107b7aaf8b09
+pnpm install --frozen-lockfile --prefer-offline</pre>
+    </li>
+    <li>Save the test below as <code>plugins/provider-acp/idle-capability-probe.test.ts</code>. It starts the registered probe service, simulates a disconnect at the first five-second tick, then reconnects and advances another two minutes.</li>
+    <li>Run <pre>CI=1 NO_COLOR=1 pnpm --filter bb-plugin-provider-acp test idle-capability-probe.test.ts</pre> The test expects no recurring discovery and no host probe requests. The assertion instead fails with the following diff (exit 1):</li>
+  </ol>
+  <pre>AssertionError: expected { hostLists: 26, …(1) } to deeply equal { hostLists: +0, probeCommands: [] }
+
+- Expected
++ Received
+
+  {
+-   "hostLists": 0,
+-   "probeCommands": [],
++   "hostLists": 26,
++   "probeCommands": [
++     "opencode",
++     "omp",
++     "hermes",
++     "opencode",
++     "omp",
++     "hermes",
++   ],
+  }</pre>
+  <details open><summary>Reproduction test</summary><pre>import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { expect, it, vi } from "vitest";
+import acpProvidersPlugin from "./server.js";
+
+it("does not poll hosts or start ACP probes for an idle installation", async () =&gt; {
+  vi.useFakeTimers();
+  let stop: (() =&gt; Promise&lt;void&gt;) | undefined;
+  try {
+    let status = "connected";
+    const commands: string[] = [];
+    const host = createFakePluginHost({
+      pluginId: "provider-acp",
+      experimental_callHostRpc: (call) =&gt; {
+        const { command } = call.input as { command: string };
+        commands.push(command);
+        return Promise.resolve({ reachable: false, reason: "not installed" });
+      },
+    });
+    host.harness.sdk.stub("hosts.list", async () =&gt; [{ id: "host_1", status }]);
+    host.harness.sdk.stub("providers.catalog", async () =&gt; [
+      { id: "acp-opencode", enabled: true, available: true },
+      { id: "acp-omp", enabled: true, available: true },
+      { id: "acp-hermes-agent", enabled: true, available: true },
+    ]);
+    await acpProvidersPlugin(host.bb);
+
+    // If a background service is registered, let it see a full reconnect
+    // and then run for more than two minutes with nothing using ACP.
+    if (host.harness.registrations.services.some(
+      ({ name }) =&gt; name === "acp-capability-probe",
+    )) {
+      const { controller, done } = host.harness.runService(
+        "acp-capability-probe",
+      );
+      stop = async () =&gt; {
+        controller.abort();
+        await done;
+      };
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    status = "disconnected";
+    await vi.advanceTimersByTimeAsync(5_000);
+    status = "connected";
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect({
+      hostLists: host.harness.sdk.callsTo("hosts.list").length,
+      probeCommands: commands,
+    }).toEqual({ hostLists: 0, probeCommands: [] });
+  } finally {
+    await stop?.();
+    vi.useRealTimers();
+  }
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <p><a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/server/src/services/plugins/builtin-registry.ts#L145-L149">The built-in registry enables ACP by default</a>. The <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/plugins/provider-acp/server.ts#L226-L248">background service</a> calls <code>bb.sdk.hosts.list()</code> and repeats after the <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/plugins/provider-acp/server.ts#L22-L26">5,000 ms interval</a>. This is the <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/server/src/services/plugins/plugin-api.ts#L1461-L1478">plugin's loopback SDK</a>; its <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/packages/sdk/src/areas/hosts.ts#L419-L437">hosts.list implementation</a> calls the route whose handler <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/server/src/routes/hosts.ts#L181-L189">enumerates public hosts with statuses</a>.</p>
+  <pre>const hosts = await bb.sdk.hosts.list();
+…
+if (!connected.has(hostId)) probed.delete(hostId);
+…
+await probeAgents(hostId, signal);</pre>
+  <p><a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/plugins/provider-acp/server.ts#L167-L208">Probe dispatch</a> uses the set of disabled provider IDs and skips configured overrides, but does not ask whether the CLI exists on the target host. Catalog <code>available</code> is not a substitute: <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/server/src/services/system/provider-management.ts#L33-L46">the catalog takes it from the provider registration</a>, which <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/server/src/services/plugins/plugin-runtime.ts#L2239-L2246">sets it to true at registration</a>. An unreachable probe <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/plugins/provider-acp/src/probe-capabilities.ts#L9-L23">does not narrow the provider declaration</a>, so the next observed reconnect tries the same commands.</p>
+  <p><a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/host-daemon/src/plugin-host-manager.ts#L253-L269">Host dispatch ensures a worker</a>; on a cold path it <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/host-daemon/src/plugin-host-manager.ts#L429-L477">materializes the artifact and forks a Node worker</a>. The <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/plugins/provider-acp/src/host.ts#L9-L18">host RPC handler</a> invokes the <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/packages/provider-bridge-acp/src/probe.ts#L33-L81">ACP initialization probe</a>, which attempts to launch each command. The <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/host-daemon/src/plugin-host-manager.ts#L1048-L1066">idle timer</a> uses the <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/host-daemon/src/plugin-host-manager.ts#L128">five-minute default</a>.</p>
+
+  <h2>6. Proposed fix and scope</h2>
+  <p>Collect fork capability from the existing ACP initialization on real provider use rather than starting a second ACP process just to discover it. The bridge <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/packages/provider-bridge-acp/src/bridge/bridge.ts#L2700-L2723">already reads the negotiated fork flag</a>; the server <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/apps/server/src/services/threads/thread-fork.ts#L33-L44">uses the registered flag to gate a fork</a>. A complete replacement needs a decision about how that host-specific runtime answer reaches the server, and what to advertise before the answer exists. The <a href="https://github.com/get-bb/bb/blob/d2d8a01979bfdcdc280dc1b59794107b7aaf8b09/packages/plugin-sdk/src/backend-contract.ts#L319-L354">plugin event contract</a> has a host-deleted event but not a host-connect event. Using only connection events would still leave eager probing unless it also gates on real CLI availability. No simple patch was opened: deleting the poll alone removes fork capability correction, and a catalog-only availability check neither detects absent CLIs nor removes the poll.</p>
+
+  <h2>7. Verification</h2>
+  <p>I repeated the exact test command on a second clean, detached checkout of <code>d2d8a01979bfdcdc280dc1b59794107b7aaf8b09</code>, with a fresh frozen install and a fresh fake clock. Both checkouts had unchanged tracked source and the same single added test; both failed at the same assertion with 26 host-list calls and six probe requests in the same order. There were no shared instance ports or data directories. The complete build succeeded in the first checkout. A full build in the second checkout hit a plugin SDK declaration-emit error unrelated to the reproduction; the focused Vitest run loaded and exercised the source without that build. No result was corrected after the repeat.</p>
+
+  <h2>8. Related issues and pull requests</h2>
+  <p>No open PR linked to this issue was found in the issue's GitHub references or PR search. No matching earlier issue was found for this idle polling path.</p>
+
+  <h2>9. Appendix</h2>
+  <p>Additional checks: <code>pnpm exec turbo run build --concurrency=4</code> succeeded in the first checkout. The existing ACP plugin and ACP bridge suites passed under Turbo with the intentionally failing test excluded, including the bridge's missing-command (<code>ENOENT</code>) test. The bundle size comes from <code>wc -c packages/bundled-plugins/dist/provider-acp/dist/host.js</code>. The issue was used only as a report; this test and the code permalinks were derived from the trusted main checkout.</p>
+</main></body></html>
