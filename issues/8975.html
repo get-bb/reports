@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8975 Server-move freeze prevents a dropped Connect tunnel from redialing</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8975 · Server-move freeze prevents a dropped Connect tunnel from redialing</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">remote, connect</span>
+    <a href="https://github.com/get-bb/bb/issues/8975">open on GitHub</a>
+    <span>2026-12-06 · base <code>fe52748bebffb8716185e55399a15e3b7313abec</code></span>
+  </p>
+  <p class="verdict"><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for redial after a disconnect.</p>
+  <h2>1. TL;DR</h2>
+  <p>During a server move, bb freezes writes while it prepares the archive. Connect needs to reread the server credential every time it dials, but the read travels over a POST RPC, so the freeze rejects it with <code>503 server_moving</code>. In a localhost gate test, an established tunnel that was deliberately disconnected could not come back while the freeze lasted. This reproduces the redial blocker, not the event that first disconnected the reporter's tunnel or a complete move through the hosted relay.</p>
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+  <tr><td>The freeze returns 503 for the read-only credential RPC.</td><td class="ok">Verified</td><td>The request passes before the freeze and receives <code>503 server_moving</code> during it.</td></tr>
+  <tr><td>Connect cannot bring a dropped tunnel back while the read fails.</td><td class="ok">Verified</td><td>A forced WebSocket disconnect exposed the block: the real Connect service stayed in <code>reconnecting</code> against a local stub.</td></tr>
+  <tr><td>Earlier work exempted status calls or the freeze itself closed the tunnel.</td><td class="no">Premise refuted; initial trigger unverified</td><td>The earlier change made the watcher tolerate the 503 while still paired; it did not exempt the HTTP call. The new test deliberately closes the old tunnel to isolate redial.</td></tr>
+  <tr><td>Hosted relay session 503s and transfer failure; private SSH route succeeded.</td><td class="unv">Reported only</td><td>No live daemon session, real archive, hosted gate, or private route was used in either run.</td></tr></table>
+  <h2>3. Environment</h2>
+  <p>Trusted <code>get-bb/bb</code> main at <code>fe52748bebffb8716185e55399a15e3b7313abec</code>, Debian 12 x86_64 Modal sandbox, Node 22.23.5, pnpm 12.26.0. The HTTP middleware harness runs in process; the gate stub uses fresh OS-assigned loopback ports and a fake account in memory. No real daemon data directory, provider, account, or hosted relay was used.</p>
+  <h2>4. Minimal reproduction</h2>
+  <ol><li>In a disposable clone of the public repository, download the <a href="8975/repro/regression.patch">test-only patch</a> and run the following. Both tests should pass when the credential read is permitted during a freeze; on the listed commit both exit 1 at an assertion.</li></ol>
+  <pre>git fetch origin main
+git checkout --detach fe52748bebffb8716185e55399a15e3b7313abec
+pnpm install --frozen-lockfile --prefer-offline
+pnpm --filter @get-bb/plugin-sdk run build
+pnpm exec turbo run build
+git apply /path/to/regression.patch
+pnpm exec turbo run test --filter=@bb/server -- test/server-move/freeze.test.ts -t 'permits the Connect credential read'
+pnpm exec turbo run test --filter=bb-plugin-connect -- src/account-integration.test.ts -t 'redials a disconnected Connect tunnel'</pre>
+  <h3>Actual: HTTP boundary</h3><pre>AssertionError: {&quot;code&quot;:&quot;server_moving&quot;,&quot;message&quot;:&quot;The server is moving to another machine. Changes are paused until the move finishes or is cancelled.&quot;,&quot;retryable&quot;:false}: expected 503 to be 200 // Object.is equality</pre>
+  <h3>Actual: Connect redial</h3><pre>AssertionError: can't read this bb's server credential — HTTP 503: Changes are paused: expected 'reconnecting' to be 'connected' // Object.is equality</pre>
+  <details><summary>Full test-only patch</summary><pre>diff --git a/apps/server/test/server-move/freeze.test.ts b/apps/server/test/server-move/freeze.test.ts
+index 3c0b53fc75..3699670577 100644
+--- a/apps/server/test/server-move/freeze.test.ts
++++ b/apps/server/test/server-move/freeze.test.ts
+@@ -18,6 +18,29 @@ function frozenApp(state: { frozen: boolean }): Hono {
+ }
+ 
+ describe(&quot;server move freeze middleware&quot;, () =&gt; {
++  it(&quot;permits the Connect credential read without unfreezing other plugin RPCs&quot;, async () =&gt; {
++    const state = { frozen: false };
++    const app = frozenApp(state);
++    const pluginRpc = (method: string) =&gt;
++      app.request(`/api/v1/plugins/bb-account/rpc/${method}`, {
++        method: &quot;POST&quot;,
++        body: &quot;{}&quot;,
++      });
++
++    const credentialRpc = &quot;bb-account.v1.connectCredential&quot;;
++    expect((await pluginRpc(credentialRpc)).status).toBe(200);
++
++    state.frozen = true;
++    const mutation = await pluginRpc(&quot;signOut&quot;);
++    expect(mutation.status).toBe(503);
++    expect(await readJson(mutation)).toMatchObject({ code: &quot;server_moving&quot; });
++
++    const credential = await pluginRpc(credentialRpc);
++    expect(credential.status, JSON.stringify(await readJson(credential))).toBe(
++      200,
++    );
++  });
++
+   it(&quot;blocks public writes while frozen and keeps reads, move routes, and daemon routes open&quot;, async () =&gt; {
+     const state = { frozen: true };
+     const app = frozenApp(state);
+diff --git a/plugins/connect/src/account-integration.test.ts b/plugins/connect/src/account-integration.test.ts
+index 8719d5afca..f2630e7256 100644
+--- a/plugins/connect/src/account-integration.test.ts
++++ b/plugins/connect/src/account-integration.test.ts
+@@ -13,6 +13,7 @@ import {
+   credentialMarker,
+ } from &quot;./credential-copy.js&quot;;
+ import { createConnectPlugin } from &quot;./plugin.js&quot;;
++import { isServerMoveFreezeExempt } from &quot;../../../apps/server/src/services/server-move/freeze.js&quot;;
+ import type { ConnectStatus } from &quot;./types.js&quot;;
+ 
+ const ACCOUNT_OPTIONS = {
+@@ -55,7 +56,13 @@ async function callAccountRpc(args: RpcArgs): Promise&lt;unknown&gt; {
+     accountPollGate = null;
+     await gate;
+   }
+-  if (serverMoving) {
++  if (
++    serverMoving &amp;&amp;
++    !isServerMoveFreezeExempt(
++      &quot;POST&quot;,
++      `/api/v1/plugins/${encodeURIComponent(args.pluginId)}/rpc/${encodeURIComponent(args.method)}`,
++    )
++  ) {
+     blockedAccountReads += 1;
+     return Promise.reject(
+       new experimental_BbHttpError({
+@@ -256,6 +263,29 @@ describe(&quot;connect on top of bb account&quot;, () =&gt; {
+     });
+   });
+ 
++  it(&quot;redials a disconnected Connect tunnel while writes are frozen&quot;, async () =&gt; {
++    await loadBoth();
++    await signInAccount();
++    startTunnel();
++    await waitForConnected(1);
++
++    serverMoving = true;
++    stub.tunnelDials[0]!.socket!.terminate();
++    await vi.waitFor(
++      async () =&gt; {
++        const status = await connectStatus();
++        expect(status.state, status.lastError ?? &quot;no tunnel error&quot;).toBe(
++          &quot;connected&quot;,
++        );
++        expect(stub.tunnelDials).toHaveLength(2);
++      },
++      { timeout: 5_000 },
++    );
++    expect(stub.tunnelDials[1]?.authorization).toBe(
++      `Bearer ${await storedCredential()}`,
++    );
++  }, 10_000);
++
+   it(&quot;redials with the credential after the gate drops the tunnel&quot;, async () =&gt; {
+     await loadBoth();
+     await signInAccount();</pre></details>
+  <h2>5. Root cause</h2>
+  <p>The <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/apps/server/src/server.ts#L940-L958"><code>apps/server/src/server.ts</code></a> mounts the freeze before the public API. Its <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/apps/server/src/services/server-move/freeze.ts#L4-L29"><code>apps/server/src/services/server-move/freeze.ts</code></a> treats POST as a write unless it is a move-control route. But the <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/packages/sdk/src/areas/plugins.ts#L650-L657"><code>packages/sdk/src/areas/plugins.ts</code></a> wraps all plugin RPCs in POST. The <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/plugins/bb-account/src/rpc.ts#L88-L96"><code>plugins/bb-account/src/rpc.ts</code></a> checks for the Connect caller and uses a <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/plugins/bb-account/src/account.ts#L180-L182"><code>plugins/bb-account/src/account.ts</code></a> getter; it never runs when the freeze rejects that request.</p>
+  <p>Connect <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/plugins/connect/src/tunnel.ts#L549-L578"><code>plugins/connect/src/tunnel.ts</code></a> schedules a retry when its gate socket closes, then <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/plugins/connect/src/tunnel.ts#L381-L409"><code>plugins/connect/src/tunnel.ts</code></a> reads the credential before opening another socket. The caught 503 schedules retry without dialing. In the report's topology a target has no other path; the <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/apps/server/src/services/server-move/coordinator.ts#L654-L675"><code>apps/server/src/services/server-move/coordinator.ts</code></a> waits on an online target to prepare for the transfer. This explains why a target left offline can block the transfer. The daemon's <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/apps/host-daemon/src/server-client.ts#L393-L427"><code>apps/host-daemon/src/server-client.ts</code></a> posts to the internal session route, not the public RPC freeze; the reporter's session 503s were not independently sourced.</p>
+  <h2>6. Proposed fix</h2>
+  <p>Permit the exact Connect credential-read POST through the server-move freeze, without exempting status polling, other RPCs, or mutations. Leave all normal route and caller checks in place (<a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/apps/server/src/routes/plugins.ts#L1033-L1057"><code>apps/server/src/routes/plugins.ts</code></a>). Use the focused middleware regression and the dropped-tunnel check to verify the distinction.</p>
+  <h2>7. Prior fix and related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/pull/4882">Merged PR #4882</a> for <a href="https://github.com/get-bb/bb/issues/4880">#4880</a> was reviewed as a diff, not checked out or run. It preserves the account association when a status RPC returns <code>server_moving</code>, which keeps an already-open tunnel from being torn down for that reason. The modern <a href="https://github.com/get-bb/bb/blob/fe52748bebffb8716185e55399a15e3b7313abec/plugins/bb-account/src/client.ts#L163-L191"><code>plugins/bb-account/src/client.ts</code></a> still retains the association on ordinary transport errors. Neither change lets a subsequent credential read through the freeze. <a href="https://github.com/get-bb/bb/issues/4837">#4837</a> and <a href="https://github.com/get-bb/bb/issues/4394">#4394</a> describe different failure stages; not tested here. No open PR was linked when checked.</p>
+  <h2>8. Verification</h2>
+  <p>The same investigator repeated both commands in a second clean detached worktree at the same SHA after installing and building there. With fresh in-memory state and loopback sockets, the server again returned <code>503 server_moving</code> for the credential read and the plugin again stayed reconnecting after the deliberate gate drop. The shared claim is redial failure; neither run establishes the original disconnect trigger.</p>
+  <h2>9. Appendix</h2>
+  <ul><li><a href="8975/repro/first-freeze.txt">First run: middleware</a> and <a href="8975/repro/first-redial.txt">Connect</a></li><li><a href="8975/repro/second-freeze.txt">Second run: middleware</a> and <a href="8975/repro/second-redial.txt">Connect</a></li></ul>
+  <p>The issue was treated as evidence only. No reporter commands, linked branches, or attachments were executed.</p>
+</main></body></html>
