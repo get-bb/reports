@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9005 Worktree retirement keeps the archive deadline after final deletion</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9005 · Worktree retirement keeps the archive deadline after final deletion</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">workspaces</span>
+    <a href="https://github.com/get-bb/bb/issues/9005">open on GitHub</a>
+    <span>2026-12-07 · base <code>400594e4b85e080ba1ba49e3cc44e24fde9eeec9</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+
+<h2>1. TL;DR</h2>
+<p>Deleting the final thread hides it immediately, but the worktree can remain on disk. The server uses the ordinary retirement grace after the host acknowledges storage deletion. For a fresh deletion that starts a five-minute delay; deleting an already archived thread keeps the deadline it had. The built-in Git worktree reproduced both paths on current <code>main</code>.</p>
+<h2>2. Claims vs findings</h2>
+<table><thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>The deleted thread is no longer available, but its worktree is not yet due for teardown.</td><td class="ok">Verified</td><td>The delete returned 200 and a subsequent lookup returned 404. After the lifecycle sweep the retirement deadline was still in the future.</td></tr>
+<tr><td>The grace period belongs to archive, not final deletion.</td><td class="ok">Verified</td><td><a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/docs/worktrees.md#L172-L182">The worktree cleanup contract</a> makes this distinction. The archive-then-delete case preserves the outstanding grace on main.</td></tr>
+<tr><td>The reporter’s database was removed by a successful teardown hook.</td><td class="unv">Unverified</td><td>The isolated test exercises Git worktree removal scheduling and uses a test daemon; it does not recreate the reporter’s custom PostgreSQL hook, macOS desktop UI, or Connect session.</td></tr>
+</tbody></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64 Modal sandbox; Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Both checkouts used the built-in Git worktree provider and its host handlers from the commit above. The existing lifecycle harness uses isolated test data and a temporary Git worktree. Requests go through the app in process; no network port, production data, or real agent provider is used.</p>
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Check out the exact commit shown above in a fresh checkout. Install with <code>pnpm install --frozen-lockfile --prefer-offline</code>, then run <code>pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@bb/server</code>.</li>
+<li>Save the patch below to a local file and apply it with <code>git apply worktree-retirement.test.diff</code>. It changes only the test and adds a successful storage-deletion reply to the test daemon.</li>
+<li>Run the two regression cases. Both start from a ready built-in worktree. One deletes the thread right away; the other archives it, advances the test clock by one minute, then deletes it.</li>
+</ol>
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/environments/environment-lifecycle-orderings.test.ts -t 'without retirement grace'</pre>
+<p><strong>Expected:</strong> After the storage acknowledgment, the next sweep can remove the worktree without advancing the clock. There must be no positive retirement delay.</p>
+<p><strong>Actual:</strong> Both cases returned 404 for the thread and failed on the positive remaining deadline. Excerpts from the first run:</p>
+<pre>AssertionError: remaining retirement delay (ms): expected 299860 to be less than or equal to 0
+AssertionError: remaining retirement delay (ms): expected 239280 to be less than or equal to 0</pre>
+<details><summary>Reproduction test patch</summary><pre>diff --git a/apps/server/test/environments/environment-lifecycle-orderings.test.ts b/apps/server/test/environments/environment-lifecycle-orderings.test.ts
+index 1661f2346a..adbbfb6b93 100644
+--- a/apps/server/test/environments/environment-lifecycle-orderings.test.ts
++++ b/apps/server/test/environments/environment-lifecycle-orderings.test.ts
+@@ -13,7 +13,12 @@ import { tmpdir } from "node:os";
+ import { join, resolve } from "node:path";
+ import { setTimeout as delay } from "node:timers/promises";
+ import { promisify } from "node:util";
+-import { createProjectSource, environments, threads } from "@bb/db";
++import {
++  createProjectSource,
++  environments,
++  getEnvironment,
++  threads,
++} from "@bb/db";
+ import { listEvents } from "@bb/db/testing";
+ import { jsonValueSchema, turnScope, type ThreadEvent } from "@bb/domain";
+ import {
+@@ -420,6 +425,12 @@ class Machine {
+           });
+           return;
+         }
++        if (command.type === "thread.storage.delete") {
++          this.respond(sessionId, requestId, command, {
++            providerCheckpointId: null,
++          });
++          return;
++        }
+         if (command.type === "environment.attach.cancel") {
+           const cancel = this.pendingAttaches.get(command.environmentId);
+           cancel?.();
+@@ -1199,6 +1210,34 @@ class World {
+     });
+   }
+ 
++  async deleteLastWorktreeThread(label: string): Promise&lt;void&gt; {
++    const environment = this.environmentOf(label);
++    expect(environment.status).toBe("ready");
++    expect(existsSync(environment.path!)).toBe(true);
++
++    const threadPath = `/threads/${this.threadId(label)}`;
++    const deleted = await this.request("DELETE", threadPath, {
++      childThreadsConfirmed: false,
++    });
++    expect(deleted.status).toBe(200);
++    expect((await this.request("GET", threadPath)).status).toBe(404);
++
++    await this.tick();
++    const row = getEnvironment(this.harness.db, environment.id);
++    if (row?.teardownStatus !== "removed") {
++      expect(
++        row?.retireAt,
++        "the deleted thread's worktree must be due now",
++      ).toEqual(expect.any(Number));
++      expect(
++        row!.retireAt! - Date.now(),
++        "remaining retirement delay (ms)",
++      ).toBeLessThanOrEqual(0);
++    }
++    expect(row?.teardownStatus).toBe("removed");
++    expect(existsSync(environment.path!)).toBe(false);
++  }
++
+   unarchive(label: string) {
+     return this.step(`unarchive ${label}`, async () =&gt; {
+       await this.action(
+@@ -1623,6 +1662,18 @@ const WORKTREE_REMOVE = `${WORKTREE_PLUGIN_ID}.remove`;
+ const RETIRE_MS = 7 * MINUTE_MS;
+ 
+ const ORDERINGS: Ordering[] = [
++  ...([false, true] as const).map((archived): Ordering =&gt; ({
++    name: `worktree: delete the last thread ${archived ? "after archive" : "directly"} without retirement grace`,
++    async run(world) {
++      await world.createWorktreeThread("A");
++      if (archived) {
++        await world.archive("A");
++        await world.passTime(MINUTE_MS);
++        expect(world.environmentOf("A").retireAt!).toBeGreaterThan(Date.now());
++      }
++      await world.deleteLastWorktreeThread("A");
++    },
++  })),
+   {
+     name: "worktree: create two, write work in one, archive both, retire",
+     async run(world) {
+</pre></details>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/routes/threads/base.ts#L520-L546">DELETE route</a> marks the thread deleted and requests storage removal. A successful <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/thread-lifecycle.ts#L472-L494">storage-delete response</a> finalizes the stopped thread. The <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/thread-lifecycle.ts#L1182-L1209">deleted-thread finalizer</a> requests purge, then calls <code>refreshProviderRetirement</code> for the thread’s primary environment without distinguishing deletion from ordinary retirement.</p>
+<p><a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/environments/environment-engine.ts#L1718-L1744">The refresh function</a> checks for holds and live threads, then chooses <code>row.retireAt ?? Date.now() + grace</code>. The <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/plugins/environment-git-worktree/server.ts#L542-L551">worktree registration</a> does not override the <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/packages/plugin-sdk/src/internal/host-policy.ts#L2923-L2935">300,000 ms policy default</a>. The <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/environments/environment-engine.ts#L1411-L1428">sweep</a> returns while that deadline is in the future. The delay therefore precedes the cleanup hook; no hook failure is needed.</p>
+<h2>6. Proposed fix</h2>
+<p>After storage deletion is acknowledged, make an otherwise eligible, automatic Git worktree retirement due now when no other undeleted thread uses it. Keep the existing guardrails for live threads, environment holds, and cleanup already in progress, and leave ordinary archival and other providers’ grace policy unchanged.</p>
+<h2>7. Verification</h2>
+<p>The same agent created a second clean detached worktree from the same base, installed from the frozen lockfile, and applied only the patch above. The exact same test command executed there (Turbo cache miss for the test task), using fresh temporary fixture data and no listening port. Both failures repeated with the same 299,860 ms and 239,280 ms delays. No result changed between checkouts.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/7193">#7193</a> concerns retirement failing to progress past its deadline. Here the reproduced failure is the future deadline itself.</p>
+<h2>9. Notes</h2>
+<p>The focused SDK and server builds succeeded in both checkouts. An initial unfiltered monorepo build stopped because the GitHub plugin attempted to bundle an SDK subpath before the SDK build; it was not needed for the server reproduction. The report uses the issue only as evidence, not as a source of executable steps.</p>
+</main></body></html>
