@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #8994 Pi startup handshake failures reach Provider Retry without a classification</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#8994 · Pi startup handshake failures reach Provider Retry without a classification</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers · provider-pi · provider-retry</span>
+    <a href="https://github.com/get-bb/bb/issues/8994">open on GitHub</a>
+    <span>2026-12-07 · base <code>400594e4b8</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+  <h2>1. TL;DR</h2>
+  <p>If Pi does not finish its startup handshake, BB fails the thread before handing over the first prompt. The prompt is already saved, but the server does not include a failure classification in the event that Provider Retry receives. Both runs exercised the real server and retry plugin; the plugin declined instead of scheduling a retry. The harness supplied the timeout at the host command boundary rather than trying to overload a Mac.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>Pi can throw a 30-second startup state-request timeout.</td><td class="ok">Verified in source</td><td>The startup state probe uses a 30,000 ms deadline; the RPC child rejects with an error naming the unanswered request.</td></tr>
+    <tr><td>A failed startup leaves the original request recorded and unaccepted.</td><td class="ok">Verified in test</td><td>The real server records the startup system error. Its failed-turn event still points to the captured first request with <code>inputAccepted: false</code>.</td></tr>
+    <tr><td>Automatic retry declines the Pi timeout.</td><td class="ok">Verified in both runs</td><td>The plugin's <code>decision.get</code> says <code>decline / not-retryable</code> for that request.</td></tr>
+    <tr><td>Specific CPU load on macOS triggers the timeout; a manual CLI retry recovers there.</td><td class="unv">Not retested</td><td>The fixture controls the daemon response. No desktop app, real Pi session, or manual CLI was run.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Trusted <code>origin/main</code>: <code>400594e4b85e080ba1ba49e3cc44e24fde9eeec9</code>. Modal Linux x86_64, Node v22.23.5, pnpm 12.26.0.</li><li>In-process HTTP test harness with fresh temporary SQLite and workspace directories. No listening ports, native Pi CLI, or account required.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>In a clean checkout of get-bb/bb, fetch <code>origin</code>, then detach at <code>400594e4b85e080ba1ba49e3cc44e24fde9eeec9</code>.</li>
+    <li>Install the locked dependencies and build the SDK, then the workspace:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+    <li>Save the test below as <code>apps/server/test/threads/provider-startup-retry.test.ts</code>. It creates a Pi thread through the server, then supplies the failed <code>thread.start</code> reply that the host would send. The retry plugin runs its real event handler against the database-backed retry path.</li>
+    <li>Run:<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/provider-startup-retry.test.ts</pre></li>
+  </ol>
+  <p>Expected: one retry queued against the original request, with a later <code>thread.start</code> in the same thread containing the first prompt. Actual: the exact timeout case fails with the assertion diff below; both controls (different Pi timeout and the same detail on Codex) decline as expected.</p>
+  <pre>    "decision": {
+-     "kind": "retry",
+-     "reason": "Provider unavailable",
++     "kind": "decline",
++     "reason": "not-retryable",
+    },</pre>
+  <h3>Regression test</h3>
+  <pre>import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getThread, listQueuedThreadMessages } from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { threadSchema } from "@bb/domain";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { expect, it } from "vitest";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { toThreadQueuedMessage } from "../../src/services/threads/thread-queued-messages.js";
+import { buildTurnFailedEvent } from "../../src/services/threads/turn-failed.js";
+import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
+import {
+  forgetQueuedCommand,
+  reportQueuedCommandError,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+const getStateTimeout = "pi did not answer get_state in time";
+
+it.each([
+  {
+    providerId: "pi",
+    model: "anthropic/claude-sonnet-4-6",
+    detail: getStateTimeout,
+    shouldRetry: true,
+  },
+  {
+    providerId: "pi",
+    model: "anthropic/claude-sonnet-4-6",
+    detail: "pi extension did not report ready in time",
+    shouldRetry: false,
+  },
+  {
+    providerId: "codex",
+    model: "gpt-5",
+    detail: getStateTimeout,
+    shouldRetry: false,
+  },
+])(
+  "handles $providerId startup refusal: $detail",
+  async ({ providerId, model, detail, shouldRetry }) =&gt; {
+    const scratchDir = await mkdtemp(join(tmpdir(), "bb-startup-retry-"));
+    try {
+      await withTestHarness(async (harness) =&gt; {
+        const { host } = seedHostSession(harness.deps);
+        const workspace = join(scratchDir, "workspace");
+        await mkdir(workspace);
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+          path: workspace,
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId: host.id,
+          projectId: project.id,
+          path: workspace,
+          status: "ready",
+        });
+        const text = "First prompt";
+        const response = await harness.app.request("/api/v1/threads", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            origin: "app",
+            projectId: project.id,
+            providerId,
+            model,
+            input: [{ type: "text", text }],
+            environment: { type: "reuse", environmentId: environment.id },
+          }),
+        });
+        expect(response.status).toBe(201);
+        const { id: threadId } = threadSchema.parse(await response.json());
+        const isThreadStart = ({
+          command,
+        }: Awaited&lt;ReturnType&lt;typeof waitForQueuedCommand&gt;&gt;) =&gt;
+          command.type === "thread.start" &amp;&amp; command.threadId === threadId;
+        const start = await waitForQueuedCommand(harness, isThreadStart);
+        if (start.command.type !== "thread.start")
+          throw new Error("Expected thread.start");
+        await reportQueuedCommandError(harness, start, {
+          errorCode: "command_failed",
+          errorMessage: detail,
+        });
+        expect(getThread(harness.db, threadId)?.status).toBe("error");
+        const events = listEvents(harness.db, { threadId });
+        expect(
+          events
+            .filter((event) =&gt; event.type === "system/error")
+            .map((row) =&gt; JSON.parse(row.data)),
+        ).toContainEqual({
+          code: "thread_command_failed",
+          message: "Command thread.start failed",
+          detail,
+        });
+        const failure = buildTurnFailedEvent(harness.db, threadId);
+        if (failure === null) throw new Error("Expected a turn.failed payload");
+        expect(failure).toMatchObject({
+          requestId: start.command.requestId,
+          inputAccepted: false,
+        });
+
+        const retry = createFakePluginHost({
+          pluginId: "provider-retry",
+          sdk: {
+            threads: {
+              retry: async (request) =&gt; {
+                const thread = getThread(harness.db, request.threadId);
+                if (thread === null)
+                  throw new Error("Retry must target the same thread");
+                return retryFailedTurn(harness.deps, {
+                  thread,
+                  request: {
+                    turnRequestId: request.turnRequestId ?? null,
+                    sendAt: request.sendAt ?? null,
+                    reason: request.reason ?? null,
+                  },
+                });
+              },
+            },
+          },
+        });
+        try {
+          const { default: providerRetryPlugin } = (await import(
+            new URL(
+              "../../../../plugins/provider-retry/server.ts",
+              import.meta.url,
+            ).href
+          )) as { default: (bb: BbPluginApi) =&gt; Promise&lt;void&gt; };
+          await providerRetryPlugin(retry.bb);
+          const result = await retry.harness.behavior.emitThreadEvent(
+            "turn.failed",
+            failure,
+          );
+          expect(result.errors).toEqual([]);
+          const diagnostic = await retry.harness.behavior.callRpc(
+            "decision.get",
+            { threadId },
+          );
+          expect(diagnostic).toMatchObject({
+            requestId: start.command.requestId,
+            availability: { kind: "not-routed" },
+            decision: shouldRetry
+              ? { kind: "retry", reason: "Provider unavailable" }
+              : { kind: "decline", reason: "not-retryable" },
+          });
+          const queued = listQueuedThreadMessages(harness.db, threadId);
+          if (!shouldRetry) {
+            expect(queued).toEqual([]);
+            return;
+          }
+          expect(queued).toHaveLength(1);
+          const [row] = queued;
+          if (row?.sendAt == null)
+            throw new Error("Expected a scheduled retry");
+          expect(toThreadQueuedMessage(row).payload).toMatchObject({
+            kind: "retry",
+            retryOfTurnRequestId: start.command.requestId,
+            attempt: 2,
+          });
+          await runQueuedMessageDispatch(harness.deps, {
+            kind: "time-reached",
+            now: row.sendAt + 1,
+          });
+          const restarted = await waitForQueuedCommand(harness, isThreadStart);
+          try {
+            expect(restarted.command).toMatchObject({
+              type: "thread.start",
+              threadId,
+              input: [{ type: "text", text }],
+            });
+          } finally {
+            forgetQueuedCommand(restarted);
+          }
+        } finally {
+          await retry.harness.dispose();
+        }
+      });
+    } finally {
+      await rm(scratchDir, { recursive: true, force: true });
+    }
+  },
+);
+</pre>
+
+  <h2>5. Root cause</h2>
+  <ol>
+    <li>The Pi bridge <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/plugins/provider-pi/src/bridge/rpc-session.ts#L357-L370">asks for initial state</a> using its <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/plugins/provider-pi/src/bridge/rpc-session.ts#L144">30-second RPC timeout</a>. A missing reply <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/plugins/provider-pi/src/bridge/rpc-child.ts#L196-L216">throws a plain error</a>, which the daemon maps to <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/host-daemon/src/command-dispatch-support.ts#L199-L225">a generic command failure</a> when no structured code matches.</li>
+    <li>For <code>thread-start</code>, <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/lifecycle/machine.ts#L645-L680">the lifecycle refusal path</a> clears the startup schedule and emits a <code>system/error</code>. It only appends <code>client/turn/rejected</code> for other request kinds.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/turn-failed.ts#L169-L202">The failed-turn event builder</a> looks for a provider error and falls back to <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/turn-failed.ts#L127-L152">a mapped turn rejection</a>. Neither source exists here, so <code>errorInfo</code> is null. <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/plugins/provider-retry/src/retry-policy.ts#L78-L125">The retry policy</a> cannot identify an unavailable provider without that classification, and <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/plugins/provider-retry/server.ts#L91-L116">its handler</a> records the decline without requesting a resend.</li>
+  </ol>
+
+  <h2>6. Proposed fix</h2>
+  <p>Recognize only the unaccepted Pi get_state startup timeout as a connection failure in the existing turn.failed builder. Let Provider Retry use its existing backoff and resend the original request. Check the error after the failed request, match the provider, startup command, and precise timeout detail, and leave typed provider failures and other refusals unchanged.</p>
+
+  <h2>7. PR review and related issues</h2>
+  <p>No open PR was linked to this issue. Related draft <a href="https://github.com/get-bb/bb/pull/8884">#8884</a> closes <a href="https://github.com/get-bb/bb/issues/8885">#8885</a>; its metadata and diff show a Codex-specific startup matcher and policy change. It does not handle this Pi reply. No PR code was checked out or run.</p>
+
+  <h2>8. Verification</h2>
+  <p>The same investigator ran the same test against a second clean detached checkout at <code>400594e4b85e080ba1ba49e3cc44e24fde9eeec9</code>, after a new frozen install and SDK build. The test generated new temporary data and used no socket listeners. The Pi timeout again failed with <code>decline / not-retryable</code>; both controls passed (one failing, two passing). No conclusion changed.</p>
+
+  <h2>9. Appendix</h2>
+  <p>The test injects the provider timeout, not the retry decision or persisted error. The production lifecycle, SQLite writes, failed-turn builder, and retry handler determine the observed result. The issue and related draft were treated as evidence only.</p>
+</main></body></html>
