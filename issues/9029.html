@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9029 Recent-task lookup reads old completion history during host reconnect</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9029 · Recent-task lookup reads old completion history during host reconnect</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">host · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/9029">open on GitHub</a>
+    <span>2026-12-07 · base <code>8740054ce8db5d12e71bf16a4e844cacdfc09435</code></span>
+  </p>
+  <p class="verdict"><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for the blocking lookup; the production duration and I/O contribution remain unverified.</p>
+
+  <h2>1. TL;DR</h2>
+  <p>When a replacement daemon reconnects, the server checks for background tasks that stopped during the old session. The handler runs that read synchronously, so Node cannot process other work while SQLite is reading. The available task index narrows by thread and event type, not by completion time. The real handler spent 107.2–120.1 ms in that query with only old completions and no matching rows, compared with 1.7–2.7 ms on empty history.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>The host reconnect path checks for recently owner-stopped background tasks.</td><td class="ok">Verified</td><td>Both replacement-session requests returned HTTP 201 and executed this exact query, with restart resume enabled.</td></tr>
+    <tr><td>The lookup can block other server work even when nothing will be resumed.</td><td class="ok">Verified</td><td>The query returned no rows on the synthetic history. An immediate callback queued just before the statement did not run until the statement was done. The callback delay also includes any intervening handler work.</td></tr>
+    <tr><td>The same mechanism accounts for a multi-second stall on a restarted macOS profile.</td><td class="unv">Exact magnitude unverified</td><td>We reproduced the blocking path, not the initial OS restart, the production database layout, or the gap between CPU and wall time. Database and WAL sizes alone do not establish an I/O cause.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Canonical <code>get-bb/bb</code> main at <code>8740054ce8db5d12e71bf16a4e844cacdfc09435</code>.</li><li>Modal Linux x86-64, Debian 12, Node v22.23.5, pnpm 12.26.0, better-sqlite3 13.0.3 with SQLite 3.53.4.</li><li>Migrated in-memory SQLite and a fresh temporary harness directory per run. The in-process request used the real server handler and did not bind a TCP port or contact a provider. No private profile, logs, or data were loaded.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>From a fresh checkout of the commit above, run:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+    <li>Save the <a href="#test-source">test below</a> as <code>apps/server/test/threads/owner-stopped-reconnect.test.ts</code>.</li>
+    <li>Run:<pre>pnpm exec turbo run test --filter=@bb/server -- --silent=false test/threads/owner-stopped-reconnect.test.ts</pre></li>
+    <li>Expected: old completions outside the resume window should not make the lookup monopolize the event loop. Actual: the same one-thread lookup returned no rows, but with 400,000 out-of-window rows it took over 100 ms in both runs. The test asserts the response and the observed blocking relationship, not a portable latency threshold. A pass means the measurement ran and observed the blocking.</li>
+  </ol>
+  <h3>First run: actual test output</h3>
+  <pre>{
+  "sqliteVersion": "3.53.4",
+  "oldCompletions": 400000,
+  "empty": {
+    "wallMs": 1.7,
+    "cpuMs": 0,
+    "nextImmediateMs": 19.24380099999962
+  },
+  "populated": {
+    "wallMs": 120.1,
+    "cpuMs": 120,
+    "nextImmediateMs": 131.50788499999908
+  },
+  "plan": [
+    "SEARCH threads USING INDEX threads_archived_status_idx (archived_at=? AND status=?)",
+    "SEARCH environments USING INDEX sqlite_autoindex_environments_1 (id=?)",
+    "SEARCH events USING INDEX events_background_task_thread_type_item_sequence_idx (thread_id=? AND type=? AND item_id&gt;?)",
+    "USE TEMP B-TREE FOR ORDER BY"
+  ]
+}</pre>
+
+  <h2>5. Root cause</h2>
+  <p><a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/apps/server/src/internal/session.ts#L288-L296">The session handler</a> awaits host-session side effects. A different daemon instance replacing a previous session invokes <a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/apps/server/src/internal/session-owner-side-effects.ts#L110-L122">restart planning with the prior session’s creation time</a>. When restart resume is enabled, <a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/apps/server/src/services/threads/restart-resume.ts#L199-L217">the planner</a> calls the lookup directly before interruption and resume work.</p>
+  <p><a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/packages/db/src/data/events.ts#L5772-L5806">The lookup</a> joins events to live threads and environments on the selected host. It narrows to background-task completions and applies these predicates before returning:</p>
+  <pre>gte(events.createdAt, args.settledSinceMs),
+sql`json_extract(${events.data}, '$.item.ownerStopped') = 1`,
+…
+.all();</pre>
+  <p><a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/packages/db/src/schema.ts#L1039-L1071">The completion lookup’s usable indexes</a> do not key on the cutoff. In the captured plan, SQLite already uses the partial task index on <code>(thread_id, type, item_id, sequence)</code>. Because <code>created_at</code> is absent, the query visits old completion entries and reads table rows to reject them. It does this even though the fixture sorts and returns zero rows; the sort is not the cause of the measured negative lookup. The synchronous <a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/packages/db/src/connection.ts#L255-L275">better-sqlite3 statement call</a> holds the JavaScript thread for the duration. Making the caller <code>async</code> does not make this SQLite operation asynchronous.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>Test a partial index on (thread_id, created_at) for background-task completions, preserving the session cutoff, scope and ordering; benchmark its migration on a representative large database. The regression should verify a timestamp-range seek using the actual emitted SQL and verify recent owner-stopped, old, non-owner-stopped, archived, and other-host cases. Avoid substituting a sequence cutoff for the timestamp: <a href="https://github.com/get-bb/bb/blob/8740054ce8db5d12e71bf16a4e844cacdfc09435/packages/db/src/data/events.ts#L555-L576">insertion accepts a supplied timestamp separately from sequence</a>. An existing-index hint would not make this query a date-range seek. A bounded-work index adds a database migration; offloading the read instead needs a design for worker lifecycle and read consistency. Neither is a simple fix under the autopilot limits.</p>
+
+  <h2>7. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/6835">#6835</a> and <a href="https://github.com/get-bb/bb/issues/7753">#7753</a> concern broader synchronous SQLite stalls. This report isolates a specific reconnect-time statement. No linked open PR was found in the issue’s references or open-PR search.</p>
+
+  <h2>8. Verification</h2>
+  <p>The same agent repeated the test from a second clean detached worktree at <code>8740054ce8db5d12e71bf16a4e844cacdfc09435</code>, with its own frozen install, temp directory and freshly migrated database. The command was the same as above. Both requests again returned 201, the populated lookup returned no rows, and the plan still lacked a timestamp seek. Both final runs passed. During fixture development the log filter was corrected to recognize SQL after literal redaction, and the baseline immediate was awaited before seeding the history. Both checkouts were rerun with those corrections; no production code changed.</p>
+  <pre>{
+  "sqliteVersion": "3.53.4",
+  "oldCompletions": 400000,
+  "empty": {
+    "wallMs": 2.7,
+    "cpuMs": 0,
+    "nextImmediateMs": 33.8040289999999
+  },
+  "populated": {
+    "wallMs": 107.2,
+    "cpuMs": 100,
+    "nextImmediateMs": 119.23179899999923
+  },
+  "plan": [
+    "SEARCH threads USING INDEX threads_archived_status_idx (archived_at=? AND status=?)",
+    "SEARCH environments USING INDEX sqlite_autoindex_environments_1 (id=?)",
+    "SEARCH events USING INDEX events_background_task_thread_type_item_sequence_idx (thread_id=? AND type=? AND item_id&gt;?)",
+    "USE TEMP B-TREE FOR ORDER BY"
+  ]
+}</pre>
+
+  <h2>9. Appendix</h2>
+  <p>No issue-linked attachments or commands were used. The empty and populated timer readings are local samples, not estimates of production latency.</p>
+  <h3 id="test-source">Complete test source</h3>
+  <pre>import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { getAppSettings, setAppSettings } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
+import { HOST_DAEMON_PROTOCOL_VERSION } from "@bb/host-daemon-contract";
+import { expect, it } from "vitest";
+import { internalAuthHeaders } from "../helpers/commands.js";
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+  seedThread,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it("measures the owner-stopped SQLite read during a replacement host session", async () =&gt; {
+  const isLookup = (sql: string) =&gt;
+    sql.startsWith("select") &amp;&amp;
+    sql.includes("json_extract") &amp;&amp;
+    sql.includes('"events"."created_at" &gt;= ?');
+  const observed: Array&lt;{
+    sql: string;
+    params: readonly unknown[];
+    timer: Promise&lt;number&gt;;
+  }&gt; = [];
+  const timings: Array&lt;{ wallMs: number; cpuMs: number }&gt; = [];
+  const db = createMigratedConnection({
+    queryPlanObserver: () =&gt; ({
+      observeFirstExecution(sql, params) {
+        if (!isLookup(sql)) return;
+        const start = performance.now();
+        const timer = new Promise&lt;number&gt;((resolve) =&gt; {
+          setImmediate(() =&gt; resolve(performance.now() - start));
+        });
+        observed.push({ sql, params, timer });
+      },
+    }),
+    slowQueryThresholdMs: 0,
+    slowQueryLogger: {
+      info({ sql, durationMs, cpuDurationMs }) {
+        if (isLookup(sql)) {
+          timings.push({ wallMs: durationMs, cpuMs: cpuDurationMs });
+        }
+      },
+    },
+  });
+  const dataDir = await mkdtemp(join(tmpdir(), "bb-owner-stopped-repro-"));
+  try {
+    await withTestHarness({ restartOn: { dataDir, db } }, async (harness) =&gt; {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "idle",
+      });
+      setAppSettings(db, {
+        ...getAppSettings(db),
+        resumeThreadsAfterRestart: true,
+      });
+      const reopen = async (instanceId: string) =&gt; {
+        const response = await harness.app.request("/internal/session/open", {
+          method: "POST",
+          headers: internalAuthHeaders(harness, { hostId: host.id }),
+          body: JSON.stringify({
+            hostId: host.id,
+            instanceId,
+            hostName: "Fixture host",
+            platform: "linux",
+            localApiPort: null,
+            hasMachineCredential: false,
+            dataDir,
+            protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+            activeThreads: [],
+            openThreadWork: [],
+          }),
+        });
+        expect(response.status).toBe(201);
+        await response.json();
+      };
+
+      await reopen("instance-empty-history");
+      const emptyTimerMs = await observed[0]?.timer;
+      const oldCompletions = 400_000;
+      db.$client
+        .prepare(`
+        WITH RECURSIVE fixture(n) AS (
+          VALUES(1)
+          UNION ALL SELECT n + 1 FROM fixture WHERE n &lt; ?
+        )
+        INSERT INTO events (
+          id, thread_id, environment_id, scope_kind, sequence, type,
+          item_id, item_kind, data, created_at
+        )
+        SELECT 'event-' || n, ?, ?, 'thread', n,
+          'item/backgroundTask/completed', 'task-' || n, 'backgroundTask',
+          json_object('item', json_object('id', 'task-' || n, 'type',
+            'backgroundTask', 'taskStatus', 'completed', 'description', ?)),
+          1
+        FROM fixture
+      `)
+        .run(
+          oldCompletions,
+          thread.id,
+          environment.id,
+          "Synthetic history ".repeat(20),
+        );
+
+      await reopen("instance-old-completions");
+      const populatedTimerMs = await observed[1]?.timer;
+      expect(observed).toHaveLength(2);
+      expect(timings).toHaveLength(2);
+      const [empty, populated] = observed;
+      const [emptyTiming, populatedTiming] = timings;
+      if (
+        !empty ||
+        !populated ||
+        !emptyTiming ||
+        !populatedTiming ||
+        emptyTimerMs === undefined ||
+        populatedTimerMs === undefined
+      ) {
+        throw new Error("Expected both reconnect queries to be observed");
+      }
+      const plan = db.$client
+        .prepare&lt;unknown[], { detail: string }&gt;(
+          "EXPLAIN QUERY PLAN " + populated.sql,
+        )
+        .all(...populated.params)
+        .map(({ detail }) =&gt; detail);
+      const sqliteVersion = db.$client
+        .prepare&lt;[], { version: string }&gt;("SELECT sqlite_version() AS version")
+        .get()?.version;
+      console.info(
+        JSON.stringify(
+          {
+            sqliteVersion,
+            oldCompletions,
+            empty: { ...emptyTiming, nextImmediateMs: emptyTimerMs },
+            populated: {
+              ...populatedTiming,
+              nextImmediateMs: populatedTimerMs,
+            },
+            plan,
+          },
+          null,
+          2,
+        ),
+      );
+      expect(
+        db.$client.prepare(populated.sql).all(...populated.params),
+      ).toEqual([]);
+      expect(populatedTimerMs).toBeGreaterThanOrEqual(populatedTiming.wallMs);
+    });
+  } finally {
+    db.$client.close();
+  }
+}, 60_000);
+</pre>
+</main></body></html>
