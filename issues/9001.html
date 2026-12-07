@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9001 Follow-up provisioning silently waits on a destroyed environment</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9001 · Follow-up provisioning silently waits on a destroyed environment</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads · workspaces</span>
+    <a href="https://github.com/get-bb/bb/issues/9001">open on GitHub</a>
+    <span>2026-12-07 · base <code>400594e4b8</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+
+  <h2>1. TL;DR</h2>
+  <p>A follow-up can get stuck in workspace setup when a stopped thread still points to an environment that has been destroyed. The server accepts the message, but the workspace cannot attach and no turn starts. The server waits instead of reporting that the workspace is gone. A focused test reproduced this from the persisted post-stop state on two clean checkouts of main; it does not reproduce the macOS Stop timing itself.</p>
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>A follow-up using the destroyed environment remains in workspace setup.</td><td class="ok">Verified</td><td>The real send route returns HTTP 200 and the thread stays <code>starting</code> after a provisioning advance.</td></tr>
+    <tr><td>The destroyed environment is not attached and no turn starts.</td><td class="ok">Verified</td><td>The null environment and missing start-turn request assertions pass before the status assertion fails.</td></tr>
+    <tr><td>The desktop Stop action produces the stale target on current main.</td><td class="unv">Not verified</td><td>The test seeds the stopped state. The normal unattached-provider path has a separate test for successful fresh provisioning.</td></tr>
+  </table>
+  <h2>3. Environment</h2>
+  <p>Trusted <code>origin/main</code>: <code>400594e4b85e080ba1ba49e3cc44e24fde9eeec9</code>. Debian 12, Linux x86-64; Node.js v22.23.5, pnpm 12.26.0, Vitest 5.1.2. The server test harness uses real SQLite in memory and a per-run temporary data directory. Requests are in-process: no listening server ports, desktop instance, worktree plugin process, or live model provider.</p>
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>In a checkout of the base commit, run <code>pnpm install --frozen-lockfile --prefer-offline</code> and <code>pnpm exec turbo run build --filter=@bb/server</code>.</li>
+    <li>Save the test below as <code>apps/server/test/threads/destroyed-workspace-retry.test.ts</code>. It seeds an idle thread with a retained startup request and an unattached, destroyed workspace, then sends a follow-up through the server route.</li>
+    <li>Run <code>pnpm exec turbo run test --filter=@bb/server -- test/threads/destroyed-workspace-retry.test.ts</code>.</li>
+  </ol>
+  <p><strong>Expected:</strong> The accepted follow-up finishes provisioning with a thread error that says the workspace was destroyed. <strong>Actual on main:</strong></p>
+  <pre>AssertionError: expected 'starting' to be 'error' // Object.is equality
+Expected: "error"
+Received: "starting"</pre>
+  <details open><summary>Complete reproduction test</summary><pre>import {
+  getThread,
+  hasThreadStartTurnRequest,
+  setEnvironmentColumns,
+  setThreadStartupContext,
+} from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { encodeClientTurnRequestIdNumber } from "@bb/domain";
+import { expect, it } from "vitest";
+import { advanceThreadProvisioning } from "../../src/services/threads/thread-provisioning.js";
+import { createThreadStartup } from "../../src/services/threads/thread-startup-store.js";
+import { textInput } from "../helpers/prompt-input.js";
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+  seedThread,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it("fails a follow-up when its interrupted startup references a removed workspace", async () =&gt; {
+  await withTestHarness(async (harness) =&gt; {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, {
+      hostId: host.id,
+    });
+    const environment = seedEnvironment(harness.deps, {
+      hostId: host.id,
+      projectId: project.id,
+      environmentProviderId: "git-worktree",
+      status: "destroyed",
+    });
+    setEnvironmentColumns(harness.db, environment.id, {
+      createPending: true,
+      teardownStatus: "removed",
+    });
+    const thread = seedThread(harness.deps, {
+      projectId: project.id,
+      status: "idle",
+    });
+    const startup = createThreadStartup({
+      clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+      environmentIntent: { type: "reuse", environmentId: environment.id },
+      execution: null,
+      fork: null,
+      input: textInput("Initial prompt"),
+      initiator: "user",
+      titleProvided: true,
+      seedWithoutRun: false,
+    });
+    setThreadStartupContext(harness.db, {
+      threadId: thread.id,
+      startupContext: JSON.stringify({ kind: "provisioning", ...startup }),
+    });
+
+    const response = await harness.app.request(
+      `/api/v1/threads/${thread.id}/send`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          input: textInput("Continue"),
+          mode: "auto",
+          model: "gpt-5",
+        }),
+      },
+    );
+    expect(response.status, await response.text()).toBe(200);
+    await advanceThreadProvisioning(harness.deps, { threadId: thread.id });
+
+    expect(hasThreadStartTurnRequest(harness.db, thread.id)).toBe(false);
+    expect(getThread(harness.db, thread.id)?.environmentId).toBeNull();
+    expect(getThread(harness.db, thread.id)?.status).toBe("error");
+    const error = listEvents(harness.db, { threadId: thread.id }).find(
+      (event) =&gt; event.type === "system/error",
+    );
+    expect(error).toBeDefined();
+    expect(JSON.parse(error!.data)).toMatchObject({
+      code: "thread_provisioning_failed",
+      detail:
+        "The selected environment was destroyed. Choose a different workspace.",
+    });
+  });
+});
+</pre></details>
+  <h2>5. Root cause</h2>
+  <ol>
+    <li><a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/dispatch-attempt.ts#L440-L457">Follow-up dispatch</a> restores the retained startup request for an idle or failed thread with no attached environment. The new request carries its <code>reuse</code> intent forward.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/thread-provisioning-environment.ts#L229-L248">Thread provisioning</a> checks whether the target row exists, but not whether it is destroyed. <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/environments/environment-engine.ts#L2830-L2835">The environment engine</a> intentionally skips destroyed environments:
+    <pre>if (environment.status === "destroyed") return;</pre></li>
+    <li>With no attachment, the readiness check returns <code>null</code>. <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/thread-provisioning.ts#L545-L556">Its caller</a> treats that result as unfinished work, not an error. No environment operation is running to finish it.</li>
+  </ol>
+  <p>Current main can <a href="https://github.com/get-bb/bb/blob/400594e4b85e080ba1ba49e3cc44e24fde9eeec9/apps/server/src/services/threads/thread-lifecycle.ts#L824-L857">rewrite the retained request to a provider selection during pre-start stop</a> when discarding an attached pending create. That does not help when a retained reuse target is already stale. This investigation verifies the failed follow-up, not how often current desktop builds produce the stale reference.</p>
+  <h2>6. Proposed fix</h2>
+  <p>Reject the destroyed row at the thread provisioning boundary, before passing it to the engine. Let the existing failure path close the setup transcript and report a clear error. Do not change normal provider retries or silently select another workspace.</p>
+  <h2>7. Related issues</h2>
+  <ul><li><a href="https://github.com/get-bb/bb/issues/8414">#8414</a>: failed teardown after unarchiving, not a removed environment.</li><li><a href="https://github.com/get-bb/bb/issues/8985">#8985</a>: an empty fork waiting for its workspace, not a stale root-thread startup.</li></ul>
+  <h2>8. Verification</h2>
+  <p>The same investigator repeated the test in a second clean git worktree at <code>400594e4b85e080ba1ba49e3cc44e24fde9eeec9</code> after a frozen install and server build. The worktree had no production changes and the harness created fresh in-memory SQLite state and a temporary data directory. The same command failed at the same status assertion: expected <code>error</code>, received <code>starting</code>. No report claim relies on a live desktop or timing observation.</p>
+  <h2>9. Appendix</h2>
+  <p>The repository-wide build was attempted and hit a plugin SDK build-order error in this sandbox; the server-scoped build succeeded in both checkouts. No linked open PR was found in the issue’s closing references, timeline, or open PR search.</p>
+</main></body></html>
