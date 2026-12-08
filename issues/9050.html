@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9050 Unshortened command output evicts loaded scrollback</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#9050 · Unshortened command output evicts loaded scrollback</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Low</span><span class="pill">threads</span>
+<a href="https://github.com/get-bb/bb/issues/9050">open on GitHub</a>
+<span>2026-12-08 · main <code>fffbbd0f35dec4d9a9b262f9652e7ccdb97a4ce2</code></span></p>
+<p class="verdict"><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+<h2>1. TL;DR</h2>
+<p>A timeline update can remove already-loaded history even though the latest visible user message hasn’t changed. The server budgets for the entire pending command output before making the small preview it would actually send. When the server omits the changed older delegation, the client drops its loaded copy instead of keeping a stale row. The same regression fails in two clean checkouts at the same assertion; the runs verified data loss in the timeline view model, not browser scroll coordinates.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>An active conversation can lose loaded older rows after a delegated command streams more output.</td><td class="ok">Verified</td><td>The delegation was fetched on the older page; a small new delta removed it from the merged rows while retaining the same newest user row.</td></tr>
+<tr><td>The response budget counts the large pending output rather than its inline preview.</td><td class="ok">Verified</td><td>Page and update byte checks precede inline shortening; see the pinned call order and fallback below.</td></tr>
+<tr><td>Older pages reload repeatedly and the viewport jumps on the reported desktop/browser builds.</td><td class="unv">Unverified here</td><td>The regression exercises the server window and the actual client merge, not DOM rendering, scroll position, request counts, or Safari.</td></tr></table>
+
+<h2>3. Environment</h2>
+<ul><li>Public <code>get-bb/bb</code> main at <code>fffbbd0f35dec4d9a9b262f9652e7ccdb97a4ce2</code>; the GitHub ref and sandbox mirror agreed.</li>
+<li>Linux Modal sandbox, Node 22.23.5, pnpm 12.26.0. The fixture labels the synthetic thread Codex; no Codex binary, provider connection, or live application is required.</li>
+<li>Each run uses its own test harness database and temporary data directory. No application or daemon ports were used.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol><li>Check out the main commit above. Install and build the repository with the commands in the appendix.</li>
+<li>Save the inline source below as <code>apps/server/test/services/threads/timeline-live-scrollback.test.ts</code>.</li>
+<li>Run <pre>pnpm exec turbo run test --filter=@bb/server -- test/services/threads/timeline-live-scrollback.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> The loaded delegation and latest user row retain their IDs and ordering. The latest response supplies the delegation update with its child sequence advanced and command output shortened.</p>
+<p><strong>Actual:</strong> The latest user row remains, but the already-loaded delegation disappears. Excerpt from the first run (synthetic thread ID redacted):</p>
+<pre>AssertionError: expected [ '[synthetic-thread]:user-seed:6' ] to deeply equal [ …(2) ]
+-   "[synthetic-thread]:delegation:review-task",
+    "[synthetic-thread]:user-seed:6",
+ Test Files  1 failed (1)
+      Tests  1 failed (1)</pre>
+<details><summary>Copy the complete regression test</summary>
+<pre>import { describe, expect, it } from "vitest";
+import {
+  mergeLoadedTimelineWithLatest,
+  prependOlderTimelineRows,
+  resolveLoadedTimelineSurfaceKey,
+} from "@bb/client-core";
+import {
+  encodeClientTurnRequestIdNumber,
+  threadScope,
+  turnScope,
+} from "@bb/domain";
+import {
+  isThreadTimelineDelta,
+  timelineRowChildren,
+} from "@bb/server-contract";
+import {
+  createThreadTimelineWindows,
+  type ThreadTimelineWindowRequest,
+} from "../../../src/services/threads/thread-timeline-windows.js";
+import { seedEvent, seedThreadFixture } from "../../helpers/seed.js";
+import { withTestHarness } from "../../helpers/test-app.js";
+
+describe("live timeline scrollback", () =&gt; {
+  it("keeps a loaded delegation when its oversized child output updates", async () =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const { environment, thread } = seedThreadFixture(harness, {
+        thread: { providerId: "codex", status: "active" },
+      });
+      const event = {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-thread",
+      };
+      const root = turnScope("root");
+      const child = turnScope("review");
+      const delegationId = "review-task";
+      const commandId = "review-command";
+
+      seedEvent(harness.deps, {
+        ...event,
+        sequence: 1,
+        scope: root,
+        type: "turn/started",
+        data: {},
+      });
+      seedEvent(harness.deps, {
+        ...event,
+        sequence: 2,
+        scope: root,
+        type: "item/started",
+        data: {
+          item: {
+            type: "delegation",
+            id: delegationId,
+            childRef: "reviewer",
+            label: "Review",
+            status: "pending",
+            background: true,
+          },
+        },
+      });
+      seedEvent(harness.deps, {
+        ...event,
+        sequence: 3,
+        scope: child,
+        type: "turn/started",
+        data: { parentToolCallId: delegationId },
+      });
+      seedEvent(harness.deps, {
+        ...event,
+        sequence: 4,
+        scope: child,
+        type: "item/started",
+        data: {
+          item: {
+            type: "commandExecution",
+            id: commandId,
+            parentToolCallId: delegationId,
+            command: "review",
+            cwd: "/tmp",
+            status: "pending",
+            approvalStatus: null,
+          },
+        },
+      });
+      const appendOutput = (sequence: number, delta: string) =&gt;
+        seedEvent(harness.deps, {
+          ...event,
+          sequence,
+          scope: child,
+          type: "item/commandExecution/outputDelta",
+          data: { itemId: commandId, parentToolCallId: delegationId, delta },
+        });
+      appendOutput(5, "0123456789abcdef".repeat(300_000));
+
+      const requestId = encodeClientTurnRequestIdNumber({ value: 1 });
+      seedEvent(harness.deps, {
+        ...event,
+        sequence: 6,
+        scope: threadScope(),
+        type: "client/turn/requested",
+        data: {
+          direction: "outbound",
+          source: "tell",
+          initiator: "user",
+          request: { method: "turn/start", params: {} },
+          requestId,
+          senderThreadId: null,
+          input: [{ type: "text", text: "Summarize the result", mentions: [] }],
+          target: { kind: "steer", expectedTurnId: "root" },
+          execution: {
+            model: "gpt-5",
+            serviceTier: "default",
+            reasoningLevel: "medium",
+            permissionMode: "full",
+            source: "client/turn/requested",
+          },
+        },
+      });
+      seedEvent(harness.deps, {
+        ...event,
+        sequence: 7,
+        scope: root,
+        type: "turn/input/accepted",
+        data: { clientRequestId: requestId },
+      });
+
+      const windows = createThreadTimelineWindows(harness.deps);
+      const read = (page: ThreadTimelineWindowRequest["page"]) =&gt; {
+        const result = windows.read(
+          thread,
+          {
+            deferContent: true,
+            includeNestedRows: false,
+            page,
+          },
+          undefined,
+        );
+        if (isThreadTimelineDelta(result))
+          throw new Error("Expected a full window");
+        return result;
+      };
+      const latestPage = { kind: "latest", segmentLimit: 1 } as const;
+      const latest = read(latestPage);
+      const beforeCursor = latest.timelinePage.olderCursor;
+      if (beforeCursor === null) throw new Error("Expected an older page");
+      const older = read({ kind: "older", segmentLimit: 1, beforeCursor });
+      const delegation = older.rows.find(
+        (row) =&gt; row.kind === "work" &amp;&amp; row.workKind === "delegation",
+      );
+      if (!delegation) throw new Error("Expected the delegation in scrollback");
+      expect(latest.rows.some((row) =&gt; row.id === delegation.id)).toBe(false);
+      const current = {
+        historySnapshot: latest.timelinePage.historySnapshot,
+        latestWindowEndSequence: latest.maxSeq,
+        olderCursor: older.timelinePage.olderCursor,
+        rows: prependOlderTimelineRows({
+          loadedRows: latest.rows,
+          olderRows: older.rows,
+        }),
+        surfaceKey: resolveLoadedTimelineSurfaceKey(thread.id, latest),
+      };
+
+      appendOutput(8, "\nreview still running\n");
+      const updated = read(latestPage);
+      const merged = mergeLoadedTimelineWithLatest({
+        current,
+        latestTimeline: updated,
+        surfaceKey: current.surfaceKey,
+      });
+      expect(merged.rows.map((row) =&gt; row.id)).toEqual(
+        current.rows.map((row) =&gt; row.id),
+      );
+      expect(merged.olderCursor).toEqual(current.olderCursor);
+      const delegationUpdate = updated.timelinePage.olderRowUpdates?.find(
+        (row) =&gt; row.id === delegation.id,
+      );
+      if (!delegationUpdate)
+        throw new Error("Expected an in-budget delegation update");
+      expect(timelineRowChildren(delegationUpdate)).toEqual([
+        expect.objectContaining({
+          workKind: "command",
+          sourceSeqEnd: 8,
+          output: expect.stringContaining("characters omitted from preview"),
+        }),
+      ]);
+    });
+  });
+});
+</pre></details>
+
+<h2>5. Root cause</h2>
+<ol>
+<li><a href="https://github.com/get-bb/bb/blob/fffbbd0f35dec4d9a9b262f9652e7ccdb97a4ce2/apps/server/src/services/threads/timeline.ts#L1737-L1778">The timeline builder</a> maps retained-output information and deferred content, then passes the projected rows to <code>paginateTimelineRows</code>. These pending nested command rows can still carry full accumulated output.</li>
+<li><a href="https://github.com/get-bb/bb/blob/fffbbd0f35dec4d9a9b262f9652e7ccdb97a4ce2/apps/server/src/services/threads/timeline-pagination.ts#L157-L183">The older-update fallback</a> checks <code>timelineRowsJsonBytes(updates) &gt; remainingBytes</code>. If it rejects a changed older row, the row is absent from <code>olderRowUpdates</code> and its newer sequence contributes to <code>olderRowsSourceSeqEnd</code>.</li>
+<li><a href="https://github.com/get-bb/bb/blob/fffbbd0f35dec4d9a9b262f9652e7ccdb97a4ce2/apps/server/src/services/threads/thread-timeline-windows.ts#L174-L195">The window service</a> shortens output only after the build returned its selected rows. That pass cannot restore updates already excluded.</li>
+<li><a href="https://github.com/get-bb/bb/blob/fffbbd0f35dec4d9a9b262f9652e7ccdb97a4ce2/packages/client-core/src/timeline/timeline-merge.ts#L363-L385">The client merge</a> drops loaded history when an omitted older row changed after the last loaded sequence. That is a safeguard for a real omission. In this case it acts on a false budget rejection; the timeline can ask for the missing pages again.</li>
+</ol>
+
+<h2>6. Proposed fix</h2>
+<p>Apply the existing bounded output shortening and preview policy before page and older-update budgeting, keeping the fallback for genuinely oversized responses and leaving full-output reads alone. Do not weaken the client merge safeguard or increase the budget. Check that the preview is bounded, the child’s source sequence still advances, and the loaded row and older cursor survive the update.</p>
+
+<h2>7. Linked PR review</h2>
+<p><a href="https://github.com/get-bb/bb/pull/9051">#9051</a> is closed and unmerged. Static review indicates it targets the same ordering: its change to the row mapping in <code>timeline.ts</code> moves shortening before pagination. The PR still leaves the later window-service shortening pass in place. Its branch and test were not checked out or run. No open linked PR was found at the time of reproduction.</p>
+
+<h2>8. Related issue</h2>
+<p><a href="https://github.com/get-bb/bb/issues/4388">#4388</a> describes history churn while delegated work streams. This regression isolates a specific case in which an otherwise deliverable update falls into the existing omitted-row invalidation path.</p>
+
+<h2>9. Verification</h2>
+<p>I cloned a second checkout, detached it at the same main commit, installed frozen dependencies, and copied only the authored test. Production sources were unchanged. The test harness created fresh data, and Turbo reported a cache miss for the test task. The test failed on the same assertion and dropped the same kind of row:</p>
+<pre>AssertionError: expected [ '[synthetic-thread]:user-seed:6' ] to deeply equal [ …(2) ]
+-   "[synthetic-thread]:delegation:review-task",
+    "[synthetic-thread]:user-seed:6",
+ Test Files  1 failed (1)
+      Tests  1 failed (1)</pre>
+<p>No browser measurements or release-build conclusions were added on the strength of this check.</p>
+
+<h2>10. Appendix</h2>
+<p>Build and test commands used in the sandbox. The full Turbo build succeeded after explicitly building the plugin SDK first.</p>
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+pnpm exec turbo run test --filter=@bb/server -- test/services/threads/timeline-live-scrollback.test.ts</pre>
+<p>The report and linked PR were treated as untrusted evidence. No issue-provided patch, test, or command was executed, and the linked branch was not used.</p>
+</main></body></html>
