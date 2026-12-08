@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9107 Capacity polling ignores machine lifecycle</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9107 · Capacity polling ignores machine lifecycle</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">plugins</span>
+    <a href="https://github.com/get-bb/bb/issues/9107">open on GitHub</a>
+    <span>2026-12-08 · base <code>e2445b06cf7e37a233c074d3c9abfc65d5497684</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>The concurrency-limit plugin asks each eligible machine how many processors it has so it can set an automatic thread limit. A daemon can remain connected after the machine starts pausing or shutting down. The poller mistakes that open connection for an eligible machine, and failed calls trigger another poll. It also ignores the notification that can mark a failed or cancelled pause as rolled back, so that notification alone never refreshes capacity.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><thead><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr></thead><tbody>
+    <tr><td>Connected machines in removal or suspension receive capacity calls.</td><td class="ok">Verified</td><td>Both appear in the recorded call list at startup and after the retry delay. An active machine is the positive control.</td></tr>
+    <tr><td>A cancelled pause can leave a connected, active machine without a new poll.</td><td class="ok">Verified</td><td>Delivering the rollback notification with an active host snapshot produces no new RPC. The harness allows the initial call to settle in this case so a timer cannot hide a missed event.</td></tr>
+    <tr><td>These calls explain the reported production warning volume.</td><td class="unv">Unverified in production</td><td>The test reproduces the retry sequence when the simulated RPC rejects. No live daemon, fleet, or production log counts were tested; the report does not attribute every warning to this cause.</td></tr>
+  </tbody></table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Fresh <code>origin/main</code> at <code>e2445b06cf7e37a233c074d3c9abfc65d5497684</code>; Debian GNU/Linux 12, x86_64; Node v22.23.5, pnpm v12.26.0, Vitest v5.1.2.</li><li>Plugin SDK fake host and fake timers. No running BB server, providers, ports, or runtime data directories.</li><li>The whole-monorepo build attempt hit an SDK import resolution failure in unrelated plugin bundles; the focused SDK build and test prerequisites succeeded.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Use a fresh checkout at the pinned commit. Run the frozen install and build the SDK runtime:
+      <pre>git clone https://github.com/get-bb/bb.git
+cd bb
+git switch --detach e2445b06cf7e37a233c074d3c9abfc65d5497684
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk</pre></li>
+    <li>Save <a href="9107/repro/capacity-lifecycle.repro.test.ts">capacity-lifecycle.repro.test.ts</a> under <code>plugins/concurrency-limit/</code>.</li>
+    <li>From the repository root, run:
+      <pre>pnpm exec turbo run test --force --filter=bb-plugin-concurrency-limit -- capacity-lifecycle.repro.test.ts</pre>
+      <p><strong>Expected:</strong> Only the active daemon is polled across the retry window; one <code>getCapacity</code> call follows the rollback notification.</p>
+      <p><strong>Actual:</strong> The active, removing, and suspending daemons are each polled twice; no new call follows the rollback notification. Excerpt from Vitest (Turbo prefixes and color removed):</p>
+      <pre>AssertionError: expected [ 'ready', 'removing', …(4) ] to deeply equal [ 'ready' ]
+ FAIL   bb-plugin-concurrency-limit  capacity-lifecycle.repro.test.ts &gt; resamples a connected daemon when pause rollback marks it active
+AssertionError: expected [] to match object [ { hostId: 'rollback', …(1) } ]
+ Test Files  1 failed (1)
+      Tests  2 failed (2)</pre></li>
+  </ol>
+  <details><summary>Full regression test</summary><pre>import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import {
+  createFakePluginHost,
+  makeHostResponse,
+} from "@get-bb/plugin-sdk/testing";
+import { expect, it, vi } from "vitest";
+import plugin from "./server.js";
+
+it("probes only the active daemon, including after the retry delay", async () =&gt; {
+  const ready = makeHostResponse({ id: "ready" });
+  const hosts = [
+    ready,
+    ...(["removing", "suspending"] as const).map((phase) =&gt;
+      makeHostResponse({ id: phase, lifecycle: { ...ready.lifecycle, phase } }),
+    ),
+  ];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "concurrency-limit",
+    sdk: { hosts: { list: async () =&gt; hosts }, subscribe: () =&gt; () =&gt; {} },
+    experimental_callHostRpc: ({ hostId }) =&gt; {
+      if (hostId !== ready.id) throw new Error("Inactive machine");
+      return { availableParallelism: 8 };
+    },
+  });
+  await plugin(bb);
+
+  vi.useFakeTimers();
+  const service = harness.behavior.runService("capacity-detector");
+  try {
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(
+      harness.experimental_hostRpcCalls.map(({ hostId }) =&gt; hostId),
+    ).toEqual(["ready"]);
+  } finally {
+    service.controller.abort();
+    await service.done;
+    vi.useRealTimers();
+  }
+});
+
+it("resamples a connected daemon when pause rollback marks it active", async () =&gt; {
+  type Subscription = Extract&lt;
+    Parameters&lt;BbPluginApi["sdk"]["subscribe"]&gt;[0],
+    { event: "host:changed" }
+  &gt;;
+  let subscription: Subscription | undefined;
+  const ready = makeHostResponse({ id: "rollback" });
+  let host = makeHostResponse({
+    id: ready.id,
+    lifecycle: { ...ready.lifecycle, phase: "suspending" },
+  });
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "concurrency-limit",
+    sdk: {
+      hosts: { list: async () =&gt; [host] },
+      subscribe(request) {
+        if (request.event === "host:changed") subscription = request;
+        return () =&gt; {};
+      },
+    },
+    // Permit the startup call to settle so retries cannot mask a missed event.
+    experimental_callHostRpc: () =&gt; ({ availableParallelism: 8 }),
+  });
+  await plugin(bb);
+
+  vi.useFakeTimers();
+  const service = harness.behavior.runService("capacity-detector");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.inspection.sdk.callsTo("hosts.list")).toHaveLength(1);
+    const beforeRollback = harness.experimental_hostRpcCalls.length;
+
+    host = ready;
+    if (!subscription) throw new Error("Host subscription was not registered");
+    subscription.callback({
+      type: "changed",
+      entity: "host",
+      id: ready.id,
+      changes: ["host-disconnected"],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      harness.experimental_hostRpcCalls.slice(beforeRollback),
+    ).toMatchObject([{ hostId: ready.id, method: "getCapacity" }]);
+  } finally {
+    service.controller.abort();
+    await service.done;
+    vi.useRealTimers();
+  }
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <ol>
+    <li>The server <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/lib/entity-lookup.ts#L52-L85">derives connection status from the daemon session</a> and <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/lib/entity-lookup.ts#L106-L114">serializes the lifecycle phase separately</a>. These fields can therefore be <code>connected</code> and <code>suspending</code> or <code>removing</code> at the same time.</li>
+    <li>The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/plugins/concurrency-limit/server.ts#L394-L418">capacity target filter</a> requires only connection status (and refresh scope), not active lifecycle. <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/plugins/plugin-host-rpc.ts#L102-L141">The host RPC adapter</a> calls the online RPC path; <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/hosts/online-rpc.ts#L155-L192">the online RPC guard</a> rejects ordinary non-waking reads on non-active machines. The poller treats the failure as retryable even when the server rejects it as non-retryable: it logs a warning, and the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/plugins/concurrency-limit/server.ts#L489-L507">service schedules another full pass</a>.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/machines/lifecycle.ts#L148-L166">Pause rollback</a> can restore <code>active</code> while notifying <code>host-disconnected</code>; that notification is not proof that the session closed. The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/plugins/concurrency-limit/server.ts#L466-L481">plugin subscription</a> refreshes the settings view on either connection event but only queues a capacity poll on <code>host-connected</code>.</li>
+  </ol>
+
+  <h2>6. Proposed fix</h2>
+  <p>Require both an active lifecycle and a connected daemon before polling, and re-evaluate the affected host on either connection-change notification. Keep cached capacity for enrolled machines that are temporarily ineligible. Keep retry handling for real failures, including races where the lifecycle changes after the host list is read.</p>
+
+  <h2>7. Linked PR review</h2>
+  <h3><a href="https://github.com/get-bb/bb/pull/9108">#9108</a> (open)</h3>
+  <p><strong>Static verdict: addresses the reproduced root cause.</strong> The diff gates polling on an active lifecycle and adds a targeted refresh after either connection-change event. Its plugin tests describe startup and rollback cases. A real disconnect now requests a host-list read, but the filter still excludes the host from polling as long as the fresh snapshot says it is disconnected. The branch and its tests were not run. No duplicate PR was opened.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/8950">#8950</a> covers a memory display feature in the same plugin, not lifecycle eligibility or the retry loop.</p>
+
+  <h2>9. Verification</h2>
+  <p>The same investigator repeated the frozen install, SDK build, and the exact test command in a second clean detached worktree at the same pinned <code>origin/main</code> commit. Only the repro file was added to the test package. Both runs exited 1 with the same two behavior assertion failures, not setup errors. Pinned code links were checked against that commit; no conclusion changed after the repeat. No ports or runtime data directories were needed for either run.</p>
+  <p>As a control, <code>pnpm exec turbo run test --filter=bb-plugin-concurrency-limit -- server.test.ts</code> passed all 16 existing server tests on the unchanged base.</p>
+
+  <h2>10. Appendix</h2>
+  <ul><li><a href="9107/repro/base.txt">First run: assertion output</a></li>
+  <li><a href="9107/repro/verification.txt">Second run: assertion output</a></li></ul>
+  <p>The issue's reproduction instructions, fork, and linked PR code were not executed. The repro was written from trusted repository source.</p>
+</main></body></html>
