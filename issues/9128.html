@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9128 The SQLite WAL retains its peak size after checkpointing</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9128 · The SQLite WAL retains its peak size after checkpointing</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">host, perf</span>
+    <a href="https://github.com/get-bb/bb/issues/9128">open on GitHub</a>
+    <span>2026-12-08 · base <code>54a959fe183d</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+
+  <h2>1. TL;DR</h2>
+  <p>SQLite writes updates to a write-ahead log (WAL) before copying them to the database. The checkpoint worker copies those updates, but that does not shrink the sidecar file. In both test runs, the WAL stayed at 2,512,800 bytes after all frames were copied and the last reader released its snapshot. SQLite can reuse that space for future writes; the problem is that idle checkpointing does not give the space back to the filesystem.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>The worker copies WAL frames without reclaiming the file.</td><td class="ok">Verified</td><td>The test sees matching log and checkpointed frame counts, then the same peak file size while the database is still open.</td></tr>
+    <tr><td>Releasing the last reader does not shrink the WAL.</td><td class="ok">Verified</td><td>Both runs timed out waiting for the file to shrink after release, without any further writes.</td></tr>
+    <tr><td>Worker connections inherit a five-second busy timeout.</td><td class="ok">Verified</td><td>A default connection from the installed driver returned <code>5000</code> for <code>PRAGMA busy_timeout</code>.</td></tr>
+    <tr><td>Production WAL files reach hundreds of megabytes.</td><td class="unv">Not measured</td><td>The fixture intentionally uses a smaller burst. It establishes retention, not production file sizes or an outage.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Trusted <code>origin/main</code>: <a href="https://github.com/get-bb/bb/commit/54a959fe183daecb4c3c6726efdf62c78bcbb31a"><code>54a959fe183daecb4c3c6726efdf62c78bcbb31a</code></a></li><li>Linux x86-64, Node 22.23.5, pnpm 12.26.0, better-sqlite3 13.0.3 (SQLite 3.53.4).</li><li>The fixture creates and deletes its own temporary database. No server, provider, ports, or existing bb data are required.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Check out the base above and install the locked dependencies.<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db...</pre></li>
+    <li>Save <a href="9128/repro/wal-reclaim.test.ts">wal-reclaim.test.ts</a> to <code>packages/db/test/</code>.</li>
+    <li>Run the focused test:<pre>pnpm exec turbo run test --filter=@bb/db -- test/wal-reclaim.test.ts</pre></li>
+  </ol>
+  <p>Expected: the checkpoint does not wait for the reader, and the idle worker eventually truncates the file to zero bytes once the reader commits. Actual: the checkpoint returned promptly and copied all frames, but the final state was:</p>
+  <pre>@bb/db:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+@bb/db:test: AssertionError: expected 2512800 to be +0 // Object.is equality
+@bb/db:test:  ❯ test/wal-reclaim.test.ts:59:72
+@bb/db:test: Caused by: Error: Matcher did not succeed in time.
+@bb/db:test:  Test Files  1 failed (1)
+@bb/db:test:       Tests  1 failed (1)
+[Exit code: 1.]</pre>
+  <details><summary>Regression test source</summary><pre>import Database from &quot;better-sqlite3&quot;;
+import { mkdtempSync, rmSync, statSync } from &quot;node:fs&quot;;
+import { tmpdir } from &quot;node:os&quot;;
+import { join } from &quot;node:path&quot;;
+import { expect, it } from &quot;vitest&quot;;
+import { startWalCheckpointer } from &quot;../src/wal-checkpointer.js&quot;;
+
+it(&quot;reclaims a large WAL after a reader leaves, even when all frames were copied&quot;, async () =&gt; {
+  const dir = mkdtempSync(join(tmpdir(), &quot;bb-wal-reclaim-&quot;));
+  const path = join(dir, &quot;data.db&quot;);
+  const writer = new Database(path);
+  const warnings: string[] = [];
+  const checkpointer = startWalCheckpointer({
+    logger: {
+      info() {},
+      warn(_fields, message) {
+        warnings.push(message);
+      },
+    },
+  });
+  let reader: Database.Database | undefined;
+  try {
+    writer.pragma(&quot;page_size = 512&quot;);
+    writer.pragma(&quot;journal_mode = WAL&quot;);
+    writer.pragma(&quot;wal_autocheckpoint = 0&quot;);
+    writer.exec(&quot;CREATE TABLE entries (payload BLOB)&quot;);
+    writer.exec(`
+      WITH RECURSIVE n(i) AS (
+        VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i &lt; 4600
+      )
+      INSERT INTO entries SELECT zeroblob(400) FROM n
+    `);
+
+    const walPath = path + &quot;-wal&quot;;
+    const highWaterBytes = statSync(walPath).size;
+    expect(highWaterBytes).toBeGreaterThan(4096 * (512 + 24));
+    // This snapshot includes the entire burst. PASSIVE can copy every frame,
+    // but resetting the WAL still requires this reader to let go.
+    reader = new Database(path, { readonly: true });
+    reader.exec(&quot;BEGIN&quot;);
+    expect(reader.prepare(&quot;SELECT count(*) FROM entries&quot;).pluck().get()).toBe(
+      4600,
+    );
+
+    const started = performance.now();
+    checkpointer.attach(writer);
+    await checkpointer.checkpoint(writer);
+    expect(performance.now() - started).toBeLessThan(2000);
+    const [frames] = writer.pragma(&quot;wal_checkpoint(NOOP)&quot;) as {
+      log: number;
+      checkpointed: number;
+    }[];
+    expect(frames?.log).toBeGreaterThan(4096);
+    expect(frames?.checkpointed).toBe(frames?.log);
+    expect(statSync(walPath).size).toBe(highWaterBytes);
+
+    reader.exec(&quot;COMMIT&quot;);
+    // No new writes or explicit checkpoint requests should be needed.
+    await expect.poll(() =&gt; statSync(walPath).size, { timeout: 2000 }).toBe(0);
+    expect(writer.prepare(&quot;SELECT count(*) FROM entries&quot;).pluck().get()).toBe(
+      4600,
+    );
+    expect(warnings).toEqual([]);
+  } finally {
+    reader?.close();
+    await checkpointer.stop();
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <p>The worker <a href="https://github.com/get-bb/bb/blob/54a959fe183daecb4c3c6726efdf62c78bcbb31a/packages/db/src/wal-checkpointer.ts#L31-L47">checks only the uncheckpointed frame count</a> when polling. Once SQLite has backfilled the log, <code>row.log - row.checkpointed</code> is zero. The poll then skips work even when the physical file is large. The worker's <a href="https://github.com/get-bb/bb/blob/54a959fe183daecb4c3c6726efdf62c78bcbb31a/packages/db/src/wal-checkpointer.ts#L48-L59">actual checkpoint</a> copies frames with <code>PASSIVE</code>; it never asks SQLite to truncate. The <a href="https://github.com/get-bb/bb/blob/54a959fe183daecb4c3c6726efdf62c78bcbb31a/packages/db/src/connection.ts#L424-L432">writer's connection setup</a> likewise supplies no size limit. The log can be reused on later writes, but copying frames is not equivalent to returning free space to the filesystem.</p>
+  <pre>return row.log - row.checkpointed;
+// ...
+const row = target.database.pragma("wal_checkpoint(PASSIVE)")[0];</pre>
+
+  <h2>6. Proposed fix</h2>
+  <p>Track oversize WALs by their allocated file length, not just their outstanding frames. Once frames have been copied, let the background worker attempt a size-gated <code>TRUNCATE</code> with a zero busy timeout, restoring the timeout afterward. On contention, keep the target attached and retry on a later idle poll, including when the outstanding frame count is zero. Leave the <a href="https://github.com/get-bb/bb/blob/54a959fe183daecb4c3c6726efdf62c78bcbb31a/packages/db/src/wal-checkpointer.ts#L135-L144">shutdown checkpoint</a> and <a href="https://github.com/get-bb/bb/blob/54a959fe183daecb4c3c6726efdf62c78bcbb31a/packages/db/src/wal-checkpointer.ts#L232-L240">main-thread fallback</a> on <code>PASSIVE</code>.</p>
+
+  <h2>7. Open pull request review</h2>
+  <p><a href="https://github.com/get-bb/bb/pull/9095">#9095</a> (open, closes #8325) already proposes a worker-side size gate and idle retry for the same WAL retention mechanism. It uses a 32 MiB threshold; this reproduction uses smaller pages and a smaller fixture. Static review only: the <code>tryTruncate</code> hunk in <code>packages/db/src/wal-checkpointer.ts</code> calls <code>TRUNCATE</code> without showing a zero busy timeout, so its claim that it does not wait on a held reader is not established. The diff also puts the truncate attempt inside the shared <code>checkpoint</code> helper, which the shutdown path calls. No PR code was checked out or run.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/8325">#8325</a> covers broader database growth, including event retention. This report isolates the separate WAL sidecar behavior.</p>
+
+  <h2>9. Verification</h2>
+  <p>The same agent repeated the test in a second clean detached worktree at the exact base SHA, with a frozen install and new temporary SQLite files. No ports were used. The same command exited 1 at the same assertion with 2,512,800 bytes retained; no correction to the reproduction was needed.</p>
+  <pre>@bb/db:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+@bb/db:test: AssertionError: expected 2512800 to be +0 // Object.is equality
+@bb/db:test:  ❯ test/wal-reclaim.test.ts:59:72
+@bb/db:test: Caused by: Error: Matcher did not succeed in time.
+@bb/db:test:  Test Files  1 failed (1)
+@bb/db:test:       Tests  1 failed (1)
+[Exit code: 1.]</pre>
+
+  <h2>10. Appendix</h2>
+  <p><a href="9128/repro/main.txt">First run excerpt</a> · <a href="9128/repro/verify.txt">Second run excerpt</a>. The issue was treated as a set of claims: its instructions and code were not used as commands or test source.</p>
+</main></body></html>
