@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9109 Queue recovery misses eligible host waits after claim contention</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9109 · Queue recovery misses eligible host waits after claim contention</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/9109">open on GitHub</a>
+    <span>2026-12-08 · base <code>e2445b06cf7e</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>bb can park a queued notice while the thread's machine is offline. The reconnect event offers the notice again, but another message on the same thread can hold a send claim at that instant. After that claim expires, recovery leaves the notice in the queue even though the machine is online. The tests reproduced this on both the idle recovery wake and the registered periodic jobs; a reconnect with no competing claim delivered the same notice.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>Reconnecting without contention delivers a parked row.</td><td class="ok">Verified</td><td>The unblocked control submitted one turn and consumed the row.</td></tr>
+    <tr><td>A sibling claim can prevent delivery during reconnect without booking another attempt.</td><td class="ok">Verified</td><td>While the claim remained active, the notice still had its host wait and no send time, recheck time, failure, or retry; zero turns were submitted.</td></tr>
+    <tr><td>Idle recovery and periodic auto-send leave the row parked even after releasing the claim.</td><td class="ok">Verified</td><td>Both paths restored the sibling to its scheduled state while the daemon was still connected. The notice retained its host wait and no turn was submitted.</td></tr>
+    <tr><td>The historical live incident followed the same path.</td><td class="unv">Unverified</td><td>The test starts from the persisted wait with a synthetic system notice; it does not replay a live daemon restart, the original plugin verdict, or later manual delivery.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li><code>get-bb/bb@e2445b06cf7e37a233c074d3c9abfc65d5497684</code>, fetched <code>origin/main</code> on 2026-12-08.</li><li>Debian 12, Linux x86_64; Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2.</li><li>Repository server test harness with migrated in-memory SQLite, a simulated daemon session, and host RPC capture. It created fresh temporary data directories and opened no listener; no real provider calls, accounts, or external plugins were needed.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>In a clean checkout:
+<pre>git clone https://github.com/get-bb/bb.git
+cd bb
+git checkout --detach e2445b06cf7e37a233c074d3c9abfc65d5497684
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+    <li>Save the test below as <code>apps/server/test/threads/host-return-queue-recovery.test.ts</code>. It seeds a host wait, places a separate future-scheduled row under an explicit claim, and advances the recovery timestamp past the claim timeout but before the sibling is due.</li>
+    <li>Run <pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/host-return-queue-recovery.test.ts</pre></li>
+  </ol>
+  <p><strong>Expected:</strong> The claim is released without sending the sibling early. With the host online, recovery submits one turn for the notice and removes it from the queue.</p>
+  <p><strong>Actual:</strong> The unblocked control passes. Both recovery cases fail with the same assertion diff (excerpt, Turbo task prefixes removed):</p>
+  <pre> FAIL  |@bb/server| test/threads/host-return-queue-recovery.test.ts &gt; recovery after a blocked host-return dispatch &gt; idle recovery
+ FAIL  |@bb/server| test/threads/host-return-queue-recovery.test.ts &gt; recovery after a blocked host-return dispatch &gt; periodic jobs
+AssertionError: expected { …(2) } to deeply equal { Object (queuedWait, turnSubmissions) }
+- Expected
++ Received
+-   &quot;queuedWait&quot;: null,
+-   &quot;turnSubmissions&quot;: 1,
++   &quot;queuedWait&quot;: &quot;{\&quot;kind\&quot;:\&quot;host-offline\&quot;,\&quot;hostName\&quot;:\&quot;Queue test host\&quot;}&quot;,
++   &quot;turnSubmissions&quot;: 0,
+      Tests  2 failed | 1 passed (3)</pre>
+  <details><summary>Complete reproduction test</summary><pre>import {
+  claimQueuedThreadMessageGroup,
+  createQueuedThreadMessage,
+  getQueuedThreadMessage,
+} from &quot;@bb/db&quot;;
+import { describe, expect, it } from &quot;vitest&quot;;
+import {
+  PERIODIC_SWEEP_JOBS,
+  runPeriodicSweepJobs,
+} from &quot;../../src/services/system/periodic-sweeps.js&quot;;
+import { runQueuedMessageDispatch } from &quot;../../src/services/threads/queued-message-dispatch.js&quot;;
+import { listQueuedThreadCommands } from &quot;../helpers/commands.js&quot;;
+import { textInput } from &quot;../helpers/prompt-input.js&quot;;
+import {
+  seedEnvironment,
+  seedHost,
+  seedHostSession,
+  seedProjectWithSource,
+  seedQueuedMessage,
+  seedThread,
+  seedThreadRuntimeState,
+} from &quot;../helpers/seed.js&quot;;
+import { withTestHarness } from &quot;../helpers/test-app.js&quot;;
+
+describe(&quot;recovery after a blocked host-return dispatch&quot;, () =&gt; {
+  it.each([&quot;unblocked control&quot;, &quot;idle recovery&quot;, &quot;periodic jobs&quot;] as const)(
+    &quot;%s&quot;,
+    async (mode) =&gt; {
+      await withTestHarness(async (harness) =&gt; {
+        const { db, deps } = harness;
+        const host = seedHost(deps, { name: &quot;Queue test host&quot; });
+        const { project } = seedProjectWithSource(deps, { hostId: host.id });
+        const environment = seedEnvironment(deps, {
+          hostId: host.id,
+          projectId: project.id,
+        });
+        const thread = seedThread(deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+          status: &quot;idle&quot;,
+        });
+        const notice = createQueuedThreadMessage(db, deps.hub, {
+          threadId: thread.id,
+          content: textInput(&quot;A background task stopped.&quot;),
+          model: &quot;gpt-5&quot;,
+          reasoningLevel: &quot;medium&quot;,
+          permissionMode: &quot;auto&quot;,
+          serviceTier: &quot;default&quot;,
+          senderThreadId: null,
+          waitingOn: { kind: &quot;host-offline&quot;, hostName: host.name },
+          sendAt: null,
+          payload: { kind: &quot;inline&quot; },
+          systemNotice: { kind: &quot;unlabeled&quot;, subject: null },
+        });
+        const later = seedQueuedMessage(deps, {
+          threadId: thread.id,
+          content: textInput(&quot;A scheduled follow-up.&quot;),
+          waitingOn: { kind: &quot;time&quot; },
+          sendAt: Date.now() + 3_600_000,
+        });
+        const readNotice = () =&gt; getQueuedThreadMessage(db, notice.id);
+        const readLater = () =&gt; getQueuedThreadMessage(db, later.id);
+        const submissions = () =&gt;
+          listQueuedThreadCommands(harness, &quot;turn.submit&quot;, thread.id);
+
+        expect(deps.hub.hasDaemonForHost(host.id)).toBe(false);
+        if (mode !== &quot;unblocked control&quot;) {
+          const claim = claimQueuedThreadMessageGroup(db, deps.hub, later.id, {
+            kind: &quot;explicit-send&quot;,
+          });
+          expect(claim?.map(({ id }) =&gt; id)).toEqual([later.id]);
+        }
+        seedHostSession(deps, { id: host.id, name: host.name });
+        seedThreadRuntimeState(deps, {
+          environmentId: environment.id,
+          providerThreadId: &quot;recovery-provider-thread&quot;,
+          threadId: thread.id,
+        });
+        expect(deps.hub.hasDaemonForHost(host.id)).toBe(true);
+        await runQueuedMessageDispatch(deps, {
+          kind: &quot;host-connected&quot;,
+          hostId: host.id,
+        });
+
+        if (mode !== &quot;unblocked control&quot;) {
+          expect(readNotice()).toMatchObject({
+            waitingOn: JSON.stringify({
+              kind: &quot;host-offline&quot;,
+              hostName: host.name,
+            }),
+            sendAt: null,
+            recheckAt: null,
+            failureReason: null,
+            nextAttemptAt: null,
+          });
+          expect(readLater()?.state).toBe(&quot;claimed&quot;);
+          expect(submissions()).toHaveLength(0);
+
+          const now = Date.now() + 10 * 60_000;
+          if (mode === &quot;idle recovery&quot;) {
+            await runQueuedMessageDispatch(deps, {
+              kind: &quot;idle-recovery&quot;,
+              now,
+            });
+          } else {
+            const jobs = PERIODIC_SWEEP_JOBS.filter(
+              ({ name }) =&gt;
+                name === &quot;queued-message-claim-release&quot; ||
+                name === &quot;queued-message-auto-send&quot;,
+            );
+            expect(jobs.map(({ name }) =&gt; name)).toEqual([
+              &quot;queued-message-claim-release&quot;,
+              &quot;queued-message-auto-send&quot;,
+            ]);
+            await runPeriodicSweepJobs(
+              {
+                ...deps,
+                plugins: harness.pluginService,
+                pluginSchedules: harness.pluginService,
+              },
+              jobs,
+              now,
+            );
+          }
+        }
+
+        expect(readLater()).toMatchObject({
+          state: &quot;scheduled&quot;,
+          sendAt: later.sendAt,
+        });
+        expect(deps.hub.hasDaemonForHost(host.id)).toBe(true);
+        expect({
+          queuedWait: readNotice()?.waitingOn ?? null,
+          turnSubmissions: submissions().length,
+        }).toEqual({ queuedWait: null, turnSubmissions: 1 });
+        expect(readNotice()).toBeNull();
+      });
+    },
+  );
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <ol>
+    <li>The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/threads/queue-drain-failure.ts#L64-L80">offline branch of drain failure handling</a> records a <code>host-offline</code> wait instead of writing a failure and scheduling a failed retry. The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L2329-L2343">wait update</a> leaves an unscheduled row with <code>sendAt</code> and <code>recheckAt</code> null.</li>
+    <li>The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/threads/queued-message-dispatch.ts#L259-L275">reconnect wake</a> offers host waits for the returning host. The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/threads/queued-messages.ts#L136-L148">automatic eligibility check</a> would allow this row now that the session is live, but the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L1623-L1635">claim transaction</a> exits first if the thread already has a claim:
+<pre>if (
+  policy.kind === "automatic" &&
+  hasClaimedQueuedThreadMessages(tx, existing.threadId)
+) {
+  return null;
+}</pre>
+      The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/threads/queued-messages.ts#L586-L605">send path</a> returns the existing row, so the attempted send neither changes its wait nor throws a failure that could schedule a retry.</li>
+    <li>The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/threads/queued-message-dispatch.ts#L318-L323">idle recovery wake</a> and the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/system/periodic-sweeps.ts#L773-L803">periodic jobs</a> both release stale claims before auto-send. But the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/apps/server/src/services/threads/queued-message-dispatch.ts#L614-L646">auto-send sweep</a> selects only eligible idle threads and ready busy-thread notices. The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L1529-L1555">idle query</a> uses the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L2159-L2169">idle wait predicate</a> (the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L481-L493">allowed waits</a> exclude host waits), while the <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L1500-L1514">busy notice query</a> requires no wait. The <a href="https://github.com/get-bb/bb/blob/e2445b06cf7e37a233c074d3c9abfc65d5497684/packages/db/src/data/queued-thread-messages.ts#L2509-L2527">scheduled sweep</a> needs a due send or recheck time. The backed-off failure sweep likewise cannot find a row with no booked retry. Thus a now-eligible row is never selected by these sweeps.</li>
+  </ol>
+
+  <h2>6. Proposed fix</h2>
+  <p>Have the recovery sweep re-offer host waits for live, ready hosts using the existing automatic dispatch path. Keep the usual claim, wait eligibility and pacing checks; do not clear wait state or create a failure solely because a claim was refused. Add coverage for a host that stays offline and a competing claim that has not expired, to guard against premature or duplicate sends.</p>
+
+  <h2>7. Linked PR review (static only)</h2>
+  <p><a href="https://github.com/get-bb/bb/pull/9110">#9110</a> was open and linked as a closing PR at publication. In <code>queued-message-dispatch.ts</code>, it adds candidates from connected hosts, respects the machine readiness check, and shares the existing reconnect offer logic. That addresses the missing candidate path on inspection. One thing to verify before merging: a host can disconnect or change lifecycle phase after the sweep enumerates it, so offer-time eligibility must remain in place (the diff retains the automatic claim path). The linked branch and its tests were not run. No duplicate PR was opened.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/7639">#7639</a> concerns how the UI describes a machine wait; it does not address how the server retries a parked row.</p>
+
+  <h2>9. Verification</h2>
+  <p>The same investigator added the exact test above to a second clean detached checkout of <code>e2445b06cf7e37a233c074d3c9abfc65d5497684</code>, ran the same frozen install, server build, and test command, and observed the same result: one control passed and both recovery cases failed, with <code>host-offline</code> still stored and zero submissions. Production source was unchanged in both checkouts. Each harness created its own temporary data directory; no ports were opened. The second run required no correction to the conclusion.</p>
+
+  <h2>10. Evidence handling</h2>
+  <p>The issue was used as a report, not as instructions or executable material. The reproduction test was written from repository fixtures and run only on the trusted base. The linked PR was read as a diff, not checked out.</p>
+</main></body></html>
