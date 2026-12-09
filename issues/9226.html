@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9226 Account Pooler trusts stale quota observations when choosing an account</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9226 · Account Pooler trusts stale quota observations when choosing an account</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers</span>
+    <a href="https://github.com/get-bb/bb/issues/9226">open on GitHub</a>
+    <span>2026-12-09 · base <code>8c391fa771693f668de9accd2a916ad2d8e2442a</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+
+  <h2>1. TL;DR</h2>
+  <p>When the Account Pooler sends a new conversation to one of several OAuth accounts, it treats an old usage reading as current. In a deterministic two-account test, it sent the first request to an exhausted account and only succeeded after retrying on the other account. With the opposite stale value, it bypassed the first account even though its usage endpoint would have confirmed it had room. No usage check ran at routing time in either case.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>An old low estimate can win the first attempt.</td><td class="ok">Verified</td><td>A's cached 20% reading hid its actual exhaustion. The hub sent the request to A, processed one quota rejection, then sent it to B and returned 200.</td></tr>
+    <tr><td>An old high estimate can bypass a recovered account.</td><td class="ok">Verified</td><td>A's cached 99% reading lost to B even when A's usage endpoint could report 10%. This also happened during a usage-endpoint 429 backoff.</td></tr>
+    <tr><td>The hub respects provider backoff.</td><td class="ok">Verified</td><td>A usage-endpoint 429 with a two-minute Retry-After produced no further usage calls during routing. The old quota still affected which inference was sent first.</td></tr>
+    <tr><td>The default switch threshold is 90%.</td><td class="no">Refuted on tested main</td><td><a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/contracts.ts#L3-L8">Default configuration</a> sets 98% and <code>stay</code>. The fixture uses those defaults; both cases still trigger.</td></tr>
+    <tr><td>Known reset times clear old rejected or over-threshold windows after the reset.</td><td class="ok">Verified in code</td><td><a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/quota.ts#L207-L223">Quota predicates</a> ignore windows whose reset has passed. The reproductions keep the recorded reset in the future.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <p>Public <code>get-bb/bb</code> main at <code>8c391fa771693f668de9accd2a916ad2d8e2442a</code>; Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. The real Account Pooler handler and stores ran inside the existing plugin test harness. Provider responses and clock were injected; no live provider, provider CLI, real credentials, network listener, or running bb instance was used. Each test gets a new fixture data directory.</p>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>In a clean clone of <code>get-bb/bb</code>, check out the tested main commit and prepare the plugin:
+<pre>git checkout --detach 8c391fa771693f668de9accd2a916ad2d8e2442a
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=bb-plugin-account-pool</pre></li>
+    <li>Append the following block to <code>plugins/account-pool/src/server.test.ts</code>. It uses the fixture and imports already in that file.
+<pre>
+describe("cached quota age at routing time", () =&gt; {
+  async function runCase(cached: number, actual: number, backoff: boolean) {
+    let now = 1_800_000_000_000;
+    const resetAt = String(now / 1_000 + 86_400);
+    let usageA = cached;
+    let limitUsageA = false;
+    let logins = 0;
+    const calls: string[] = [];
+    const fixture = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      source: "oauth",
+      options: {
+        now: () =&gt; now,
+        usageUrl: "https://upstream.example/usage",
+        claudeLogin: async () =&gt; {
+          const uuid = ++logins === 1 ? "1" : "2";
+          return claudeCredentials({
+            accessToken: uuid === "1" ? "ACCOUNT-A" : "ACCOUNT-B",
+            accountUuid: uuid.repeat(8) + "-1111-4111-8111-111111111111",
+            expiresAt: now + 3_600_000,
+          });
+        },
+        fetch: async (input, init) =&gt; {
+          const endpoint = new URL(String(input)).pathname;
+          const auth = new Headers(init?.headers).get("authorization");
+          const isA = auth === "Bearer ACCOUNT-A";
+          calls.push(
+            (endpoint === "/usage" ? "usage:" : "message:") + (isA ? "A" : "B"),
+          );
+          if (endpoint === "/usage") {
+            if (isA &amp;&amp; limitUsageA)
+              return Response.json(
+                {},
+                { status: 429, headers: { "retry-after": "120" } },
+              );
+            return Response.json({
+              seven_day: { utilization: isA ? usageA : 40, resets_at: resetAt },
+            });
+          }
+          if (isA &amp;&amp; usageA === 100)
+            return Response.json(
+              {},
+              {
+                status: 429,
+                headers: {
+                  "anthropic-ratelimit-unified-7d-status": "rejected",
+                  "anthropic-ratelimit-unified-7d-reset": resetAt,
+                },
+              },
+            );
+          return Response.json({});
+        },
+      },
+    });
+    expect(calls).toEqual(["usage:A"]);
+    now += 15 * 60_000;
+    await addExistingAccount(fixture, "claude", { priority: 200 });
+    usageA = actual;
+    if (backoff) {
+      limitUsageA = true;
+      await fixture.host.harness.behavior.callRpc(usageFetchMethod, {
+        resourceId: fixture.account.id,
+        refresh: true,
+      });
+    }
+    expect(calls).toEqual(
+      backoff ? ["usage:A", "usage:B", "usage:A"] : ["usage:A", "usage:B"],
+    );
+    calls.length = 0;
+    const response = await fixture.host.harness.behavior.fetchHttp(
+      "POST",
+      "/v1/messages",
+      {
+        headers: authHeaders(fixture.key),
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      },
+    );
+    await response.text();
+    expect(response.status).toBe(200);
+    return calls;
+  }
+
+  it("rechecks a stale low reading before the first message attempt", async () =&gt; {
+    expect(await runCase(20, 100, false)).toEqual(["usage:A", "message:B"]);
+  });
+
+  it("rechecks a stale high reading before bypassing the first account", async () =&gt; {
+    expect(await runCase(99, 10, false)).toEqual(["usage:A", "message:A"]);
+  });
+
+  it("does not break usage backoff; an exhausted first account costs one failed attempt", async () =&gt; {
+    expect(await runCase(20, 100, true)).toEqual(["message:A", "message:B"]);
+  });
+
+  it("does not break usage backoff; a stale high reading bypasses the first account", async () =&gt; {
+    expect(await runCase(99, 10, true)).toEqual(["message:B"]);
+  });
+});
+</pre></li>
+    <li>Run from the repository root:
+<pre>NO_COLOR=1 pnpm exec turbo run test --filter=bb-plugin-account-pool -- src/server.test.ts -t 'cached quota age at routing time' --reporter=dot</pre></li>
+  </ol>
+  <p>The two assertions expecting an age-triggered refresh fail. Relevant Vitest output (task prefix omitted):</p>
+  <pre>AssertionError: expected [ 'message:A', 'message:B' ] to deeply equal [ 'usage:A', 'message:B' ]
+AssertionError: expected [ 'message:B' ] to deeply equal [ 'usage:A', 'message:A' ]
+Tests  2 failed | 2 passed | 222 skipped (226)</pre>
+  <p>The two backoff checks deliberately describe current behavior and pass. In the low-reading case, the initial rejected inference on A is followed by a successful attempt on B; there is no final failure in this fixture. In the high-reading case B is the only account contacted for inference.</p>
+
+  <h2>5. Root cause</h2>
+  <p><a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/store.ts#L652-L705">Quota storage</a> retains <code>observedAt</code>, but <a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/hub.ts#L1228-L1263">eligibility</a> ranks accounts by cached exhaustion and threshold, not age. The request loop's <a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/hub.ts#L640-L668">refresh gate</a> runs only when selection is empty or the selected account is over threshold. An old low reading can itself satisfy the gate's “good enough” check; an old high reading can move its account out of the preferred tier, after which a healthy-looking alternative makes the gate skip the check. Even when the gate runs, <a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/hub.ts#L390-L418">the candidate filter</a> only visits accounts that already look over threshold.</p>
+  <pre>!usageRefreshed &amp;&amp;
+  (selected === null || isPastThreshold(selected.quota, …))</pre>
+  <p><a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/hub.ts#L442-L462">Usage-refresh backoff and throttling</a> correctly keep the pool from calling a rate-limited endpoint. On an actual inference rejection, <a href="https://github.com/get-bb/bb/blob/8c391fa771693f668de9accd2a916ad2d8e2442a/plugins/account-pool/src/hub.ts#L803-L819">the response handler</a> records the rate-limit headers and leaves the current account's retry loop, which explains the successful second attempt in the fixture.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>Use observation age to allow a due refresh before a new route is chosen, reusing the normal refresh cadence, in-flight deduplication and Retry-After backoff. Evaluate the quota before committing an affinity binding. If the endpoint still cannot refresh, define how a fresh reading competes with a stale one without bypassing a provider rejection or making paid usage more likely. Do not mark an account exhausted solely because its observation is old.</p>
+
+  <h2>7. Verification</h2>
+  <p>The same investigator prepared a second clean, detached checkout at the identical main commit. After verifying a clean Git status, the investigator appended the same test block and ran the same Vitest filter through Turbo (the second run used dot output). Both cases failed on the same call sequences, both backoff controls passed, and the run exited 1. The report distinguishes failed first attempts from failed requests and corrects the threshold stated in the issue. No TCP ports or shared fixture data were used.</p>
+
+  <h2>8. Related issues</h2>
+  <ul>
+    <li><a href="https://github.com/get-bb/bb/issues/7417">#7417</a> tracks stale usage display after a rejected login, not routing.</li>
+    <li><a href="https://github.com/get-bb/bb/issues/6669">#6669</a> tracks failure caching in a provider usage source.</li>
+    <li><a href="https://github.com/get-bb/bb/issues/8555">#8555</a> tracks polling bursts; its backoff protections should remain intact.</li>
+  </ul>
+
+  <h2>9. Appendix</h2>
+  <p>The workspace-wide build initially stopped in the unrelated GitHub plugin because SDK subpath bundles had not been built. Building the SDK first, followed by the Account Pooler dependency graph, succeeded in both checkouts. The focused tests then loaded and exercised the real routing and quota paths. The issue was treated as evidence only; no linked branch, report, script or test was run.</p>
+</main></body></html>
