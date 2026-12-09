@@ -108,6 +108,100 @@ it.each(["", "notes"])(
   <p>Propagate cancellation to the directory walk and Git helpers. In the shared query path, stop discovery only after its last active caller cancels. Keep signal-less background refreshes alive, remove listeners on cancellation or settlement, and evict an abandoned walk immediately so a new query starts fresh. A directory read already in progress cannot be interrupted through the <code>readdir</code> API; stop at its next await boundary.</p>
   <h2>7. Verification</h2>
   <p>The same agent repeated the exact test in a second detached worktree at the full base SHA. After a fresh frozen install and host-daemon build, Turbo ran Vitest again (test cache miss). It returned exit 1 with the same two assertion failures and the same extra directory reads. No change to the filesystem finding was needed; the Git error code above reflects the current source.</p>
+
+  <h3 id="current-main">Repeat on current main</h3>
+  <p>Rechecked on <code>1167184084c149e568408602845600afece0e365</code> (Linux x86_64, Node v22.23.5, pnpm 12.26.0, Git 2.39.5). The branch checkout and a second clean detached worktree were built with the same frozen install and host-daemon build commands above. Both runs used temporary directories and neither started a server.</p>
+  <p>Save <a href="9214/repro/workspace-discovery-abort.test.ts">this regression test</a> as <code>apps/host-daemon/src/command-handlers/workspace-discovery-abort.test.ts</code>, then run:</p>
+  <pre>pnpm exec turbo run test --filter=@bb/host-daemon -- src/command-handlers/workspace-discovery-abort.test.ts</pre>
+  <p>Expected: no root stat for an already-cancelled file query, and no read of <code>docs/archive</code> after the caller aborts during the read of <code>docs</code>. Actual in both checkouts (exit 1, both cancellation rejections observed but both I/O assertions failed):</p>
+  <pre>AssertionError: expected "lstat" to not be called at all, but actually been called 1 times
+Directory list diff:
++   "archive",
+Tests  2 failed (2)</pre>
+  <p>See the <a href="9214/repro/current-base.txt">first run</a> and <a href="9214/repro/current-verification.txt">second run</a>. The earlier verdict stands. A pre-aborted valid file query still stats the root, and an in-flight unqueried listing still reads deeper directories.</p>
+  <p>Current-main links: the <a href="https://github.com/get-bb/bb/blob/1167184084c149e568408602845600afece0e365/apps/host-daemon/src/command-handlers/host-files.ts#L62-L101">file listing handler</a> and <a href="https://github.com/get-bb/bb/blob/1167184084c149e568408602845600afece0e365/apps/host-daemon/src/command-handlers/host-files.ts#L107-L152">path listing handler</a> still give the signal only to finalization. The <a href="https://github.com/get-bb/bb/blob/1167184084c149e568408602845600afece0e365/apps/host-daemon/src/command-handlers/file-list.ts#L132-L160">queried discovery cache</a> shares an unowned pending promise, while <a href="https://github.com/get-bb/bb/blob/1167184084c149e568408602845600afece0e365/apps/host-daemon/src/command-handlers/file-list.ts#L171-L208">Git discovery</a> and the <a href="https://github.com/get-bb/bb/blob/1167184084c149e568408602845600afece0e365/apps/host-daemon/src/command-handlers/file-list.ts#L355-L390">directory walk</a> have no signal. One detail differs from the issue report: the <a href="https://github.com/get-bb/bb/blob/1167184084c149e568408602845600afece0e365/packages/environment-provider-host/src/workspace-git.ts#L199-L207">Git cancellation constructor</a> emits <code>provision_cancelled</code>; a cancelled path RPC should still return its own <code>cancelled</code> error. Git subprocess interruption is based on source inspection, not on these filesystem tests. The issue text and its example were treated as claims only; this test was written from the checked-out source.</p>
+  <details><summary>Current-main test source</summary><pre>import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { listHostFiles, listHostPaths } from "./host-files.js";
+
+const roots: string[] = [];
+
+async function createRoot() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-discovery-abort-"));
+  roots.push(root);
+  return root;
+}
+
+function listingOptions() {
+  return {
+    followRootSymlink: false,
+    includeHidden: false,
+    respectGitIgnore: false,
+    excludeNames: [],
+    limit: 20,
+  };
+}
+
+afterEach(async () =&gt; {
+  vi.restoreAllMocks();
+  await Promise.all(
+    roots
+      .splice(0)
+      .map((root) =&gt; fs.rm(root, { recursive: true, force: true })),
+  );
+});
+
+it("does not inspect the root for an already cancelled file query", async () =&gt; {
+  const root = await createRoot();
+  const lstat = vi.spyOn(fs, "lstat");
+
+  await expect(
+    listHostFiles(
+      {
+        ...listingOptions(),
+        type: "host.list_files",
+        path: root,
+        query: "readme",
+      },
+      AbortSignal.abort(),
+    ),
+  ).rejects.toMatchObject({ code: "cancelled" });
+
+  expect(lstat).not.toHaveBeenCalled();
+});
+
+it("does not descend further when cancellation arrives during a directory read", async () =&gt; {
+  const root = await createRoot();
+  await fs.mkdir(path.join(root, "docs", "archive"), { recursive: true });
+  const controller = new AbortController();
+  const readDirectory = fs.readdir;
+  const readNames: string[] = [];
+  vi.spyOn(fs, "readdir").mockImplementation(async (dir, options) =&gt; {
+    const name = path.basename(String(dir));
+    readNames.push(name);
+    const entries = await readDirectory(dir, options);
+    if (name === "docs") controller.abort();
+    return entries;
+  });
+
+  await expect(
+    listHostPaths(
+      {
+        ...listingOptions(),
+        type: "host.list_paths",
+        rootPaths: [root],
+        includeFiles: true,
+        includeDirectories: true,
+      },
+      controller.signal,
+    ),
+  ).rejects.toMatchObject({ code: "cancelled" });
+
+  expect(readNames).toEqual([path.basename(root), "docs"]);
+});
+</pre></details>
   <h2>8. Related issues and pull requests</h2>
   <p>No open pull request was linked at investigation time. The test isolates the discovery stage and does not measure end-to-end typeahead latency.</p>
   <h2>9. Appendix</h2>
