@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9163 Failed Pi catalog startup leaves its subprocess running</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head><body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#9163 · Failed Pi catalog startup leaves its subprocess running</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Medium</span><span class="pill">Effort: Low</span><span class="pill">providers</span><span class="pill">provider-pi</span>
+<a href="https://github.com/get-bb/bb/issues/9163">Issue on GitHub</a><span>2026-12-09 · base <code>bd6a8bf831</code></span></p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+<h2>1. TL;DR</h2>
+<p>BB starts a separate Pi process to populate its model catalog. When the startup request gets an error or no reply, catalog creation rejects but that process keeps running. Even a catalog-wide shutdown cannot reach it once the failed entry is gone. Two runs from clean copies of <code>origin/main</code> reproduced both failure modes.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A startup error prevents the caller from getting a catalog.</td><td class="ok">Verified</td><td>The promise rejected with the fixture error for a negative RPC reply and with the real timeout error after 30 seconds for silence.</td></tr>
+<tr><td>The process survives rejection and catalog-wide shutdown.</td><td class="ok">Verified</td><td>Node’s child-process tracker still saw the same live subprocess immediately after rejection and after awaiting <code>closeAllPiCatalogs()</code>, in both cases.</td></tr>
+<tr><td>The rejected cache entry no longer gives cleanup a catalog handle.</td><td class="ok">Verified</td><td><a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/catalog.ts#L385-L416">Cache eviction and bulk shutdown</a> remove the rejected entry; bulk shutdown only calls <code>close()</code> on resolved handles.</td></tr>
+</table>
+
+<h2>3. Environment</h2>
+<ul><li>Full <code>origin/main</code> commit: <code>bd6a8bf83181f64b0b2ceef6f50c613cde56de67</code>.</li>
+<li>Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2.</li>
+<li>A Node subprocess stood in for the Pi CLI at the RPC boundary; no external provider, account, or real Pi binary was used. Both runs used fresh temporary workspace directories and local IPC only. No dev server, TCP port, or BB instance data directory was needed.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone of <code>get-bb/bb</code>, check out and build the verified base.
+<pre>git fetch origin
+git switch --detach bd6a8bf83181f64b0b2ceef6f50c613cde56de67
+pnpm install --frozen-lockfile --prefer-offline
+pnpm --filter @get-bb/plugin-sdk run build
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#repro-test">test below</a> to <code>plugins/provider-pi/src/bridge/catalog.probe-repro.test.ts</code>. Do not change the production files.</li>
+<li>Run <pre>pnpm -C plugins/provider-pi exec vitest run --config vitest.config.ts src/bridge/catalog.probe-repro.test.ts --no-color</pre></li></ol>
+<p><strong>Expected:</strong> Both original errors reach the caller only after the associated subprocess exits; both liveness checks are <code>false</code>.</p>
+<p><strong>Actual:</strong> Both cases reach the liveness assertion, then fail it with the same diff (verbatim excerpt, ANSI styling removed):</p>
+<pre>-   "runningAfterCloseAll": false,
+-   "runningAtRejection": false,
++   "runningAfterCloseAll": true,
++   "runningAtRejection": true,
+
+ Test Files  1 failed (1)
+      Tests  2 failed (2)</pre>
+<p>The test forcibly cleans up the subprocess in <code>finally</code>; that cleanup runs only after taking both observations.</p>
+
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/catalog.ts#L156-L198">The catalog constructs a PiRpcChild</a> before <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/catalog.ts#L229-L247">awaiting the initial RPC request</a>. An <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/rpc-child.ts#L206-L242">RPC rejection or timeout</a> only rejects the request: neither path ends the subprocess. The generation’s readiness promise has no rejection cleanup.</p>
+<pre>const ready = (async (): Promise&lt;Record&lt;string, unknown&gt;&gt; =&gt; {
+  const data = await child.requestOk({ type: "get_state" });
+  // Model-scope phase follows only on successful get_state.</pre>
+<p><a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/catalog.ts#L325-L331">Catalog construction awaits readiness</a> before returning the handle, so its <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/catalog.ts#L351-L358">normal kill-and-wait close method</a> is never handed back. <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/catalog.ts#L395-L415">The caller discards the rejected cache entry</a> and shutdown only visits cache entries that resolved to handles. Eviction is useful for retrying, but it is not process cleanup.</p>
+
+<h2>6. Proposed fix</h2>
+<p>Terminate the failed generation and await its exit before propagating the original readiness error. Use the existing <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/rpc-child.ts#L266-L281">termination helper</a> and <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/plugins/provider-pi/src/bridge/rpc-child.ts#L168-L204">exit promise</a>, leaving successful initialization and cache eviction unchanged. The regression test checks both an explicit RPC error and a real timeout, including liveness at rejection rather than only after global cleanup.</p>
+
+<h2>7. Linked PR review</h2>
+<p><a href="https://github.com/get-bb/bb/pull/9164">#9164</a> is open against <code>main</code> and explicitly closes this issue. Its diff adds cleanup to the generation’s readiness failure path and a test with a negative RPC reply. The cleanup is shared with the timeout path, but the PR test shown in the diff does not exercise silence. Static assessment: addresses the reproduced mechanism; no blocker identified in the inspected diff. The branch was not checked out or run. The two-case test here ran only on the trusted base.</p>
+
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8994">#8994</a> also mentions a Pi startup timeout, but concerns retrying a prompt that has not been accepted; it is not evidence of this catalog leak.</p>
+
+<h2>9. Verification</h2>
+<p>The same investigator repeated the test in a second clean detached checkout at <code>bd6a8bf83181f64b0b2ceef6f50c613cde56de67</code>. A frozen install and the SDK runtime build were run there. The two checkouts had separate temporary directories, and the provider’s tracked source matched the base in both before running the test. Both used the same Vitest command above and exited <code>1</code> with two failing liveness assertions, not build or setup failures. No change to the reproduction or diagnosis was needed.</p>
+
+<h2>10. Appendix</h2>
+<p>The first cold parallel build raced the SDK build; running the SDK build first and repeating the full build succeeded (78 tasks). The only difference between the two test cases was the fixture’s response to the startup RPC. The issue report and linked PR were treated as evidence only; no code or instructions from either were run.</p>
+<h3 id="repro-test">Reproduction test: catalog.probe-repro.test.ts</h3>
+<pre>import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { experimental_trackChildProcesses } from "@get-bb/plugin-sdk/testing";
+import { expect, it } from "vitest";
+import { closeAllPiCatalogs, getPiCatalog } from "./catalog.js";
+import { PI_BRIDGE_ARGS_ENV, PI_BRIDGE_COMMAND_ENV } from "./rpc-child.js";
+
+// A real subprocess with a minimal RPC loop. It intentionally survives both
+// the error response and a silent request so exit is controlled by the bridge.
+const peer = String.raw`
+  import { createInterface } from "node:readline";
+  setTimeout(() =&gt; process.exit(0), 75_000);
+  createInterface({ input: process.stdin }).once("line", (line) =&gt; {
+    const request = JSON.parse(line);
+    if (request.type !== "get_state") process.exit(2);
+    if (process.argv[1] === "silent") return;
+    console.log(JSON.stringify({
+      id: request.id,
+      type: "response",
+      command: request.type,
+      success: false,
+      error: "fixture refused startup",
+    }));
+  });
+`;
+
+it.each([
+  ["negative reply", "reject", "fixture refused startup"],
+  ["no reply", "silent", "pi did not answer get_state in time"],
+])("reaps the catalog subprocess after %s", async (_case, mode, error) =&gt; {
+  const workspace = mkdtempSync(join(tmpdir(), "pi-catalog-repro-"));
+  const tracker = experimental_trackChildProcesses();
+  try {
+    await expect(
+      getPiCatalog(workspace, join(workspace, "unused.mjs"), {
+        [PI_BRIDGE_COMMAND_ENV]: process.execPath,
+        [PI_BRIDGE_ARGS_ENV]: JSON.stringify([
+          "--input-type=module", "--eval", peer, "--", mode,
+        ]),
+      }),
+    ).rejects.toThrow(error);
+
+    const spawned = tracker.children.filter((child) =&gt; child.spawnargs.includes(peer));
+    expect(spawned).toHaveLength(1);
+    const child = spawned[0]!;
+    expect(child.pid).toBeGreaterThan(0);
+    const isRunning = () =&gt; tracker.running().includes(child);
+    const runningAtRejection = isRunning();
+    await closeAllPiCatalogs();
+    expect({ runningAtRejection, runningAfterCloseAll: isRunning() }).toEqual({
+      runningAtRejection: false,
+      runningAfterCloseAll: false,
+    });
+  } finally {
+    tracker.killRunning();
+    await tracker.waitForClose();
+    tracker.dispose();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}, 60_000);
+</pre>
+</main></body></html>
