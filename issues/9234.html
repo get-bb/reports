@@ -1,0 +1,200 @@
+Use this shape:
+
+```json
+{
+  "123": {
+    "title": "A safe short summary",
+    "priority": "Medium",
+    "verified": true,
+    "issue": 123,
+    "reportPath": "issues/123.html",
+    "verdict": "REPRODUCED",
+    "rootCauseConfidence": "high",
+    "rootCauseOneLine": "A verified short cause.",
+    "visual": false,
+    "screenshotCount": 0,
+    "reproArtifacts": ["issues/123/repro/example.test.ts"],
+    "prReviews": [],
+    "proposedFix": "A small verified fix plan.",
+    "caveats": ""
+  }
+}
+```
+  <h2>1. TL;DR</h2>
+  <p>A plugin can pause messages before they start a turn. If an ordinary message and a scheduled one are grouped while paused, a retry copies the scheduled message’s deadline to the ordinary one. Splitting the group afterward does not undo the copied deadline, so the ordinary message remains stuck even when the plugin allows it through. Both a timer-driven retry and a retry after capacity opens showed this behavior in two checkouts of main.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>A timed plugin recheck gives the ordinary row its sibling's deadline.</td><td class="ok">Verified</td><td>Both rows reach the hook together. After requeue, both have the same future <code>sendAt</code> and a plugin wait.</td></tr>
+    <tr><td>Reopening capacity early gives the ordinary row a core time wait.</td><td class="ok">Verified</td><td>The first row changes from no schedule to the sibling's future deadline and <code>waitingOn.kind = "time"</code>.</td></tr>
+    <tr><td>Splitting does not make the ordinary row run early.</td><td class="ok">Verified</td><td>The split succeeds; the follow-up wake emits no additional <code>client/turn/requested</code> event. Two rows remain instead of one.</td></tr>
+    <tr><td>Explicit Send now should still bypass the schedule.</td><td>Code only</td><td>The core deadline check is conditional on <code>!sendNow</code>; the reproduction exercises automatic dispatch only.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Freshly fetched public <code>origin/main</code> at <code>1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c</code>, Modal Linux 4.19.0-gvisor x86_64, Node v22.23.5, pnpm 12.26.0, Vitest v5.1.2.</li>
+  <li>The harness uses a migrated SQLite fixture, fake clock, an inline hook and a seeded host/provider session. It sends no real provider requests and binds no application or host port. Each run had its own temporary directory and scratch database.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>Start from a clean checkout at the commit above. Paste the test below inside <code>describe("a scheduled send held by a plugin wait", …)</code> in the <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/test/threads/dispatch-hooks.test.ts#L1471-L1489">existing scheduled-send integration suite</a>. No production edits or extra dependencies are needed.</li>
+    <li>From the checkout root, run:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm --filter @get-bb/plugin-sdk run build
+pnpm exec turbo run build --filter=@bb/server...
+scratch="$(mktemp -d)"
+TMPDIR="$scratch" NO_COLOR=1 pnpm -C apps/server test test/threads/dispatch-hooks.test.ts -t 'does not transfer a sibling'
+# The test command is expected to exit 1 on the affected revision.
+rm -rf "$scratch"</pre></li>
+    <li>Expected: the ordinary row keeps <code>sendAt: null</code>; on capacity release it also has no wait. After splitting and waking the queue, one new turn is requested and only the original scheduled row remains.</li>
+    <li>Actual: the ordinary row takes the scheduled row’s deadline in both variants. In the capacity variant it also immediately records a time wait. Both rows are still present after splitting and waking; the turn count remains at one rather than rising to two.</li>
+  </ol>
+  <h3>Observed output, first run (event IDs redacted)</h3>
+  <pre>TEST_EXIT=1
+AssertionError: expected [ { id: '[event ID]', …(12) } ] to have a length of 2 but got 1
+AssertionError: expected [ { id: '[event ID]', …(12) } ] to have a length of 2 but got 1
+      Tests  2 failed | 44 skipped (46)</pre>
+  <h3>Test to paste</h3>
+  <pre>  it.each(["timer", "capacity"] as const)(
+    "does not transfer a sibling's deadline when a grouped wait is requeued (%s)",
+    async (wake) =&gt; {
+      await withTestHarness(async (harness) =&gt; {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const scheduledAt = Date.now() + 60_000;
+        let holding = true;
+        let offeredIds: string[] = [];
+        const registry = emptyRegistry();
+        registry["message.dispatch"].push({
+          pluginId: "queue-gate",
+          handler: (context) =&gt; {
+            offeredIds = context.queuedMessages.map(({ id }) =&gt; id);
+            return holding
+              ? {
+                  action: "wait",
+                  reason: "Gate closed",
+                  recheckAt: Date.now() + 5_000,
+                }
+              : { action: "proceed" };
+          },
+        });
+        installHooks(registry);
+
+        const { thread } = seedRunnableThread(harness, {
+          hostId: "host-grouped-deadline",
+          status: "idle",
+        });
+        const before = turnRequests(harness, thread.id).length;
+        for (const payload of [
+          { input: textInput("eligible as soon as the gate opens"), mode: "auto" },
+          { input: textInput("not yet eligible"), mode: "auto", sendAt: scheduledAt },
+        ] as const) {
+          const result = await acceptThreadSendRequest(harness.deps, {
+            thread,
+            payload,
+            senderUserId: null,
+          });
+          expect(result.delivery).toBe("queued");
+        }
+
+        const initial = queuedRows(harness, thread.id);
+        expect(initial.map(({ sendAt }) =&gt; sendAt)).toEqual([null, scheduledAt]);
+        const [first, second] = initial;
+        const ids = initial.map(({ id }) =&gt; id);
+        const group = async (boundary: string) =&gt; {
+          const response = await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages/group-boundary`,
+            {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                expectedGroupedPrefixQueuedMessageIds: ids.slice(0, ids.indexOf(boundary) + 1),
+                groupBoundaryQueuedMessageId: boundary,
+              }),
+            },
+          );
+          expect(response.status).toBe(200);
+        };
+        await group(second!.id);
+
+        vi.setSystemTime(Date.now() + 5_001);
+        if (wake === "capacity") {
+          holding = false;
+          await runQueuedMessageDispatch(harness.deps, { kind: "plugin-recheck" });
+        } else {
+          await runQueuedMessageDispatch(harness.deps, {
+            kind: "time-reached",
+            now: Date.now(),
+          });
+        }
+        expect(offeredIds).toEqual(ids);
+        expect(turnRequests(harness, thread.id)).toHaveLength(before);
+        const requeued = listQueuedThreadMessages(harness.db, thread.id).map(
+          toThreadQueuedMessage,
+        );
+        expect.soft(requeued).toMatchObject([
+          {
+            id: first!.id,
+            sendAt: null,
+            waitingOn: wake === "capacity" ? null : { kind: "plugin" },
+          },
+          {
+            id: second!.id,
+            sendAt: scheduledAt,
+            waitingOn: { kind: wake === "capacity" ? "time" : "plugin" },
+          },
+        ]);
+
+        await group(first!.id);
+        vi.setSystemTime(Date.now() + 5_001);
+        holding = false;
+        await runQueuedMessageDispatch(
+          harness.deps,
+          wake === "capacity"
+            ? { kind: "idle-recovery", now: Date.now() }
+            : { kind: "plugin-recheck" },
+        );
+        expect.soft(turnRequests(harness, thread.id)).toHaveLength(before + 1);
+        expect.soft(
+          listQueuedThreadMessages(harness.db, thread.id).map(toThreadQueuedMessage),
+        ).toMatchObject([
+          { id: second!.id, sendAt: scheduledAt, waitingOn: { kind: "time" } },
+        ]);
+      });
+    },
+  );</pre>
+
+  <h2>5. Root cause</h2>
+  <ol>
+    <li><a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/src/services/threads/queued-messages.ts#L497-L519">sendClaimedQueuedMessageForThread</a> builds one dispatch payload for the group. <code>Math.max(...sendAts)</code> tells dispatch when the whole group is eligible, not what should be stored on each member.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/src/services/threads/dispatch-attempt.ts#L503-L522">runDispatchAttempt</a> passes that scalar into the wait recorder. If the hook proceeds but the maximum is still in the future, <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/src/services/threads/dispatch-attempt.ts#L545-L550">the core time check</a> records <code>{ kind: "time" }</code>. Otherwise, requeueing under a plugin wait can still pass the same future scalar.</li>
+    <li><a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/src/services/threads/queue-waits.ts#L168-L178">recordQueuedMessageWait</a> forwards one <code>sendAt</code>, <code>waitingOn</code>, and <code>recheckAt</code> along with all claim IDs. <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/queued-thread-messages.ts#L1944-L1985">requeueClaimedQueuedThreadMessages</a> creates one <code>wait.recorded</code> transition outside its loop and applies it to every claimed row:</li>
+  </ol>
+  <pre>const transition: QueuedMessageTransition = {
+  event: "wait.recorded",
+  sendAt: args.sendAt,
+  recheckAt: args.recheckAt,
+  waitingOn: args.waitingOn,
+};
+// Inside the claim loop:
+const updated = transitionQueuedMessage(tx, { now, row, transition });</pre>
+  <p><a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/queued-thread-messages.ts#L785-L803">Changing the grouping boundary</a> only changes group links; it cannot restore the overwritten deadline. This is why the wrong eligibility survives ungrouping.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>Retain the group deadline only for deciding dispatch. Requeue from each claimed row’s own future deadline; record no time wait for a member without one and preserve explicit Send now behavior. Keep claim checks and the requeue transaction intact. Cover both recheck paths, distinct future deadlines, and a forced send that lands behind a different core wait.</p>
+
+  <h2>7. PR review</h2>
+  <h3><a href="https://github.com/get-bb/bb/pull/9235">#9235</a> · Open, static review only</h3>
+  <p>The linked PR computes <code>sendAt</code> inside the transaction for each row and drops the group time wait when that row has no future deadline. It passes the explicit Send now flag into this choice and introduces a requeue transition that can return members to the ordinary queue. This targets the verified persistence bug, not just the later ungroup symptom. Its changes distinguish previously time-held claimed rows, so coverage should also confirm that elapsed deadlines stay cleared and the original future sibling cannot dispatch early. No code or tests from the PR were checked out or run; this is not a behavioral approval.</p>
+
+  <h2>8. Related changes</h2>
+  <p><a href="https://github.com/get-bb/bb/pull/7872">#7872</a> addressed keeping a scheduled send’s deadline under a plugin wait. <a href="https://github.com/get-bb/bb/pull/8090">#8090</a> addressed scheduling across other queue operations. The per-member writeback defect is still present at the recorded base.</p>
+
+  <h2>9. Verification</h2>
+  <p>The same investigator repeated both cases in a second clean, detached worktree at the recorded base, with a fresh frozen install, a server-dependency build and a different temporary directory. The only source modification in either checkout was the test block. Both initial runs directly showed the deadline overwrite, but the split request mistakenly supplied the full two-row prefix. The boundary API requires the prefix up to the new boundary. After that correction, both checkouts reproduced the persisted deadline <em>and</em> the missing post-split dispatch in both variants. No report claims rely on the initial 409.</p>
+  <pre>TEST_EXIT=1
+AssertionError: expected [ { id: '[event ID]', …(12) } ] to have a length of 2 but got 1
+AssertionError: expected [ { id: '[event ID]', …(12) } ] to have a length of 2 but got 1
+      Tests  2 failed | 44 skipped (46)</pre>
+
+  <h2>10. Appendix</h2>
+  <p>Repository operations were <code>git fetch origin</code>, a detached checkout at <code>origin/main</code>, and a detached verification worktree at the same commit. The first checkout also passed the full workspace build after building the plugin SDK first. Issue and PR content were treated as claims; the reproduction was written using the main-branch fixtures and verified with closed-over, test-only hook logic.</p>
+</main></body></html>
