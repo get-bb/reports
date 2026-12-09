@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9159 Shared work-environment broadcasts issue a SQLite query per linked thread</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9159 · Shared work-environment broadcasts issue a SQLite query per linked thread</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">workspaces · perf · confirmed-repro (verdict label)</span>
+    <a href="https://github.com/get-bb/bb/issues/9159">open on GitHub</a>
+    <span>2026-12-09 · base <code>bd6a8bf831</code></span>
+  </p>
+  <p class="verdict"><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>When a work environment changes, the server checks which linked threads need an update. With 50 linked threads, the notification handler executed 51 synchronous SQLite reads for each of 100 repeated metadata broadcasts and for one real status change. The repeated metadata broadcasts sent no thread notifications after the first broadcast, but still paid for all the reads. A batched query can keep the existing notification behavior without running one query per thread.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+    <tr><td>Broadcasts synchronously execute one lookup plus one read per affected thread.</td><td class="ok">Verified</td><td>Both clean runs measured 51 reads on every warm metadata broadcast and 51 on a status change.</td></tr>
+    <tr><td>Per-thread reads load complete environment rows but the comparison uses only ID and status.</td><td class="ok">Verified</td><td>The database helper selects the environments table rather than just those two columns.</td></tr>
+    <tr><td>The original benchmark's exact latency is reproducible.</td><td class="unv">Not verified</td><td>These wall times include test instrumentation and hub dispatch. The stable verification is the statement count, not the original timing.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <ul><li>Trusted <code>origin/main</code>: <code>bd6a8bf83181f64b0b2ceef6f50c613cde56de67</code>.</li><li>Debian 12 x86_64 Modal sandbox; Node v22.23.5; pnpm 12.26.0.</li><li>Migrated file-backed SQLite in a fresh temporary directory created by the test. No running server, listening ports, provider process, or real user data. The test closes the database and removes the fixture.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <p>Use a clean checkout of <code>get-bb/bb</code>. Save the <a href="9159/repro/work-environment-fanout-repro.test.ts">test artifact</a> as shown. Run from the repository root:</p>
+  <pre>git fetch origin
+git switch --detach bd6a8bf83181f64b0b2ceef6f50c613cde56de67
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server --output-logs=errors-only
+# Save the linked test to apps/server/test/services/threads/work-environment-fanout-repro.test.ts
+NO_COLOR=1 TERM=dumb pnpm exec turbo run test --filter=@bb/server --output-logs=full -- test/services/threads/work-environment-fanout-repro.test.ts</pre>
+  <p>The fixture links 50 threads to one shared environment and four distinct extra environments each. It warms the notification state, broadcasts the same metadata event 100 times, then changes the shared environment’s status and broadcasts that change. The test counts executions of SQLite SELECT statements over the thread/environment link table. It also checks that all linked threads are notified on the initial broadcast and on the status transition, but not on warm metadata repeats.</p>
+  <p><strong>Expected:</strong> no more than two reads per broadcast (a thread lookup plus a batch read, or a single combined read), with the same notifications. <strong>Actual:</strong> both read budgets failed with 51 reads. The notification assertions passed. The first run printed:</p>
+  <pre>Finished in 2ms on 1 files using 20 threads.</pre>
+  <details><summary>Complete reproduction test</summary><pre>import { mkdtempSync, rmSync } from &quot;node:fs&quot;;
+import { join } from &quot;node:path&quot;;
+import { performance } from &quot;node:perf_hooks&quot;;
+import {
+  createConnection,
+  createEnvironment,
+  createProject,
+  createThread,
+  linkThreadEnvironment,
+  migrate,
+  noopNotifier,
+  setEnvironmentColumns,
+  upsertHost,
+} from &quot;@bb/db&quot;;
+import { expect, it } from &quot;vitest&quot;;
+import { notifyThreadsOfWorkEnvironmentChanges } from &quot;../../../src/services/threads/thread-work-environment-changes.js&quot;;
+import { NotificationHub } from &quot;../../../src/ws/hub.js&quot;;
+
+it(&quot;does a bounded number of environment-link reads per broadcast&quot;, () =&gt; {
+  const dir = mkdtempSync(join(process.cwd(), &quot;.environment-fanout-repro-&quot;));
+  let reads = 0;
+  const observer = {
+    observeFirstExecution(sql: string) {
+      if (
+        /^select\b/i.test(sql) &amp;&amp;
+        sql.includes('&quot;thread_environment_links&quot;')
+      ) {
+        reads++;
+      }
+    },
+  };
+  const db = createConnection(join(dir, &quot;fixture.db&quot;), {
+    queryPlanObserver: () =&gt; observer,
+  });
+
+  try {
+    migrate(db);
+    const hostId = upsertHost(db, noopNotifier, { name: &quot;fixture&quot; }).id;
+    const projectId = createProject(db, noopNotifier, {
+      name: &quot;fixture&quot;,
+      source: { type: &quot;local_path&quot;, hostId, path: &quot;/fixture&quot; },
+    }).project.id;
+    const makeEnvironment = () =&gt;
+      createEnvironment(db, noopNotifier, {
+        projectId,
+        hostId,
+        status: &quot;ready&quot;,
+        providerOwnsPath: false,
+      }).id;
+    const shared = makeEnvironment();
+    const threadIds = Array.from({ length: 50 }, () =&gt; {
+      const { id: threadId } = createThread(db, noopNotifier, {
+        projectId,
+        providerId: &quot;bb-harness&quot;,
+      });
+      for (const environmentId of [
+        shared,
+        ...Array.from({ length: 4 }, makeEnvironment),
+      ]) {
+        linkThreadEnvironment(db, {
+          threadId,
+          environmentId,
+          origin: &quot;attached&quot;,
+        });
+      }
+      return threadId;
+    });
+
+    const hub = new NotificationHub();
+    notifyThreadsOfWorkEnvironmentChanges({ db, hub });
+    const invalidated: string[] = [];
+    hub.onChangedMessage((message) =&gt; {
+      if (
+        message.entity === &quot;thread&quot; &amp;&amp;
+        message.id !== undefined &amp;&amp;
+        message.changes.includes(&quot;environment-changed&quot;)
+      ) {
+        invalidated.push(message.id);
+      }
+    });
+
+    hub.notifyEnvironment(shared, [&quot;metadata-changed&quot;]);
+    expect(invalidated.splice(0).sort()).toEqual(threadIds.slice().sort());
+
+    const durations: number[] = [];
+    const metadataReads = Array.from({ length: 100 }, () =&gt; {
+      const before = reads;
+      const start = performance.now();
+      hub.notifyEnvironment(shared, [&quot;metadata-changed&quot;]);
+      durations.push(performance.now() - start);
+      return reads - before;
+    });
+    expect(invalidated).toEqual([]);
+
+    setEnvironmentColumns(db, shared, { status: &quot;provisioning&quot; });
+    const beforeStatus = reads;
+    hub.notifyEnvironment(shared, [&quot;status-changed&quot;]);
+    const statusReads = reads - beforeStatus;
+    expect(invalidated.sort()).toEqual(threadIds.slice().sort());
+
+    const ordered = durations.slice().sort((a, b) =&gt; a - b);
+    const median = (ordered[49]! + ordered[50]!) / 2;
+    const total = durations.reduce((sum, duration) =&gt; sum + duration, 0);
+    console.log(
+      `50 linked threads; 100 warm metadata broadcasts: ` +
+        `${Math.min(...metadataReads)}–${Math.max(...metadataReads)} reads each; ` +
+        `status change: ${statusReads} reads; ` +
+        `median/p95/total synchronous hub wall time: ` +
+        `${median.toFixed(3)}/${ordered[94]!.toFixed(3)}/${total.toFixed(3)} ms`,
+    );
+    expect
+      .soft(Math.max(...metadataReads), &quot;warm metadata reads&quot;)
+      .toBeLessThanOrEqual(2);
+    expect.soft(statusReads, &quot;status-change reads&quot;).toBeLessThanOrEqual(2);
+  } finally {
+    db.$client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <p><a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/apps/server/src/ws/hub.ts#L1212-L1222"><code>notifyEnvironment</code></a> enters the hub dispatch path; <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/apps/server/src/ws/hub.ts#L1433-L1469">the hub invokes change listeners synchronously</a>. <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/apps/server/src/services/threads/thread-work-environment-changes.ts#L37-L57">The listener’s loop</a> uses <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/packages/db/src/data/thread-environment-links.ts#L156-L171">one lookup for thread IDs</a>, then <a href="https://github.com/get-bb/bb/blob/bd6a8bf83181f64b0b2ceef6f50c613cde56de67/packages/db/src/data/thread-environment-links.ts#L201-L221">one full-row join per thread</a>. The per-thread read is done before the old and new fingerprints are compared:</p>
+  <pre>const linked = listEnvironmentsLinkedToThread(deps.db, threadId)
+  .map((environment) =&gt; `${environment.id}:${environment.status}`)
+  .sort()
+  .join(&quot;,&quot;);
+if (toldByThreadId.get(threadId) === linked) continue;</pre>
+  <p>Deduplication suppresses redundant notifications, not redundant database work. The number of synchronous SQLite statements grows with the number of linked threads, including when the broadcast causes no thread invalidation.</p>
+
+  <h2>6. Proposed fix</h2>
+  <p>Batch linked threads’ environment IDs and statuses in a targeted SQLite read, preserving destroyed-environment filtering and per-thread notification deduplication. Keep the first notification and real status-change notifications intact. Include the fan-out test so later changes cannot reintroduce an unbounded number of statements.</p>
+
+  <h2>7. PR review</h2>
+  <h3><a href="https://github.com/get-bb/bb/pull/9160">#9160</a> (open at review)</h3>
+  <p>The diff replaces the per-thread reads with one ID/status projection for all affected threads, retaining the non-destroyed filter and sorted fingerprints. It addresses the root cause statically. Its database test covers the projection; the fan-out test here additionally checks the statement count on the notification path. The PR branch and its tests were not checked out or run. No duplicate PR was opened.</p>
+
+  <h2>8. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/9029">#9029</a> concerns another synchronous server database path; it is not the same failure.</p>
+
+  <h2>9. Verification and appendix</h2>
+  <p>The same investigator reran the exact command above from a second clean detached worktree at the same commit, with a separate frozen install, build, and new temporary SQLite fixture. No production code changed in either checkout. The second run needed no correction to the root cause or verdict:</p>
+  <pre>50 linked threads; 100 warm metadata broadcasts: 51–51 reads each; status change: 51 reads; median/p95/total synchronous hub wall time: 22.545/24.547/2250.563 ms
+AssertionError: warm metadata reads: expected 51 to be less than or equal to 2
+AssertionError: status-change reads: expected 51 to be less than or equal to 2
+Test Files  1 failed (1)</pre>
+  <p>Issue material and linked PR metadata were used as evidence only. No attached code or linked branch was executed.</p>
+</main></body></html>
