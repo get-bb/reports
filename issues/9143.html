@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9143 Claude skill plugin paths change across bridge starts and catalog generations</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<h1>#9143 · Claude skill plugin paths change across bridge starts and catalog generations</h1>
+<p class="meta"><a href="https://github.com/get-bb/bb/issues/9143">GitHub issue</a> · 2026-12-09 · <a href="https://github.com/get-bb/bb/commit/34ca731151101c20722addf34e7f41741221e84c"><code>34ca731151101c20722addf34e7f41741221e84c</code></a></p>
+<p><span class="pill">Bug</span> <span class="pill">Medium priority</span> <span class="pill">Medium effort</span> <span class="pill">providers</span> <span class="pill">provider-claude-code</span> <span class="pill">perf</span></p>
+<p><strong>PARTIALLY REPRODUCED</strong> · Root-cause confidence: <strong>high</strong> for the BB-side path churn and link-repair gap.</p>
+
+<h2>TL;DR</h2>
+<p>BB gives Claude Code a directory for each injected skill plugin. Two initializations produce different directories even with the same catalog; two catalog generations also produce different directories even under the same parent. Repairing a stale link in an existing directory leaves an observable interval with no <code>skills</code> entry. A normal catalog update instead uses a different plugin directory on this revision, and the experiment did not measure Claude's prompt-cache hits.</p>
+
+<h2>Claims vs. findings</h2>
+<table><thead><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Restart changes the local plugin directory.</td><td>Verified at BB assembly boundary.</td><td>A second initialization with the same base and catalog already changes the result; the bridge also uses its temp directory.</td></tr>
+<tr><td>A new catalog generation changes the local plugin directory.</td><td>Verified.</td><td>Within one parent, two IDs and staging paths for the same skill contents produced distinct plugin directories.</td></tr>
+<tr><td>Link replacement can return ENOENT to a reader.</td><td>Verified during repair, not during the ordinary generation switch.</td><td>A deterministic read after the real removal saw ENOENT before the real link creation. In the catalog-only test, the old and new paths were different.</td></tr>
+<tr><td>The path change causes a prompt-cache miss.</td><td>Unverified.</td><td>The changing path is forwarded to the SDK, but no live CLI requests or cache counters were measured.</td></tr>
+</tbody></table>
+
+<h2>Environment</h2>
+<p>Linux x86_64, Node.js 22.23.5, pnpm 12.26.0, Vitest 5.1.2 and locked Claude Agent SDK 0.3.337. Both checkouts used the commit above and unique fixture directories from <code>mkdtempSync</code>. No ports, BB server, Claude CLI process, provider account, or credentials were needed.</p>
+
+<h2>Minimal reproduction</h2>
+<ol>
+<li>Clone the public BB repository, switch to the recorded commit, and run the frozen install:
+<pre>git clone https://github.com/get-bb/bb.git
+cd bb
+git checkout --detach 34ca731151101c20722addf34e7f41741221e84c
+pnpm install --frozen-lockfile --prefer-offline</pre></li>
+<li>Save the test below as <code>plugins/provider-claude-code/src/bridge/__tests__/skill-plugin-path-repro.test.ts</code>.</li>
+<li>From the checkout root run:
+<pre>pnpm exec turbo run test --filter=bb-plugin-provider-claude-code -- src/bridge/__tests__/skill-plugin-path-repro.test.ts</pre></li>
+</ol>
+<p><strong>Expected:</strong> the first two equality checks pass, and repairing the existing link never produces a missing entry. Two workspaces on the same profile can still get distinct skill projections.</p>
+<p><strong>Actual:</strong> exit 1; all three regression assertions failed and the workspace-projection control passed. Selected output, with ANSI formatting and Turbo task prefixes removed:</p>
+<pre>✓ produces different skill projections for two workspaces sharing a profile 19ms
+AssertionError: same base and catalog should yield the same plugin path: expected false to be true // Object.is equality
+AssertionError: catalog generations should not rename the plugin: expected false to be true // Object.is equality
+AssertionError: reader saw ENOENT between removal and replacement: expected true to be false // Object.is equality</pre>
+<details open><summary>Complete reproduction test</summary>
+<pre>import * as fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createClaudeSkillPluginsRoot,
+  ensureClaudeSkillPlugin,
+  filterClaudeSkillRoots,
+} from "../skill-plugins.js";
+
+vi.mock("node:fs", async (importOriginal) =&gt; {
+  const real = await importOriginal&lt;typeof import("node:fs")&gt;();
+  return { ...real, rmSync: vi.fn(real.rmSync) };
+});
+
+describe("Claude local skill plugin paths", () =&gt; {
+  let scratch: string;
+
+  beforeEach(() =&gt; {
+    scratch = fs.mkdtempSync(join(tmpdir(), "bb-plugin-path-repro-"));
+  });
+
+  afterEach(() =&gt; {
+    vi.mocked(fs.rmSync).mockReset();
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+
+  function addSkill(root: string, name: string): void {
+    fs.mkdirSync(join(root, name), { recursive: true });
+    fs.writeFileSync(
+      join(root, name, "SKILL.md"),
+      `---\nname: ${name}\ndescription: Repro fixture\n---\n`,
+    );
+  }
+
+  function catalog(name: string) {
+    const path = join(scratch, name, "skills");
+    addSkill(path, "fixture-one");
+    addSkill(path, "fixture-two");
+    return { id: `global-skills:${name}`, path };
+  }
+
+  it("reuses the local plugin path when initialized twice for the same base", () =&gt; {
+    const root = catalog("catalog-a");
+    const base = join(scratch, "assembly");
+    const path = () =&gt;
+      ensureClaudeSkillPlugin({
+        pluginsRoot: createClaudeSkillPluginsRoot(base),
+        root,
+      });
+    expect(
+      path() === path(),
+      "same base and catalog should yield the same plugin path",
+    ).toBe(true);
+  });
+
+  it("keeps the local plugin path when only the catalog generation changes", () =&gt; {
+    const pluginsRoot = createClaudeSkillPluginsRoot(join(scratch, "assembly"));
+    const first = ensureClaudeSkillPlugin({
+      pluginsRoot,
+      root: catalog("catalog-a"),
+    });
+    const next = catalog("catalog-b");
+    const second = ensureClaudeSkillPlugin({ pluginsRoot, root: next });
+    expect(fs.readlinkSync(join(second, "skills"))).toBe(next.path);
+    expect(
+      first === second,
+      "catalog generations should not rename the plugin",
+    ).toBe(true);
+  });
+
+  it("never exposes a missing entry while repairing an existing skills link", async () =&gt; {
+    const real = await vi.importActual&lt;typeof import("node:fs")&gt;("node:fs");
+    const pluginsRoot = createClaudeSkillPluginsRoot(join(scratch, "assembly"));
+    const root = catalog("catalog-a");
+    const link = join(ensureClaudeSkillPlugin({ pluginsRoot, root }), "skills");
+    real.unlinkSync(link);
+    real.symlinkSync(catalog("stale-catalog").path, link, "junction");
+
+    let readerSawMissing = false;
+    vi.mocked(fs.rmSync).mockImplementation((path, options) =&gt; {
+      real.rmSync(path, options);
+      if (path === link) {
+        try {
+          real.readlinkSync(link);
+        } catch (error) {
+          if (!(
+            error instanceof Error &amp;&amp;
+            "code" in error &amp;&amp;
+            error.code === "ENOENT"
+          ))
+            throw error;
+          readerSawMissing = true;
+        }
+      }
+    });
+
+    ensureClaudeSkillPlugin({ pluginsRoot, root });
+    expect(real.readlinkSync(link)).toBe(root.path);
+    expect(
+      readerSawMissing,
+      "reader saw ENOENT between removal and replacement",
+    ).toBe(false);
+  });
+
+  it("produces different skill projections for two workspaces sharing a profile", async () =&gt; {
+    const root = catalog("catalog-a");
+    const pluginsRoot = createClaudeSkillPluginsRoot(join(scratch, "assembly"));
+    const claudeDir = join(scratch, "profile");
+    const clean = join(scratch, "clean");
+    const overlap = join(scratch, "overlap");
+    fs.mkdirSync(join(clean, ".git"), { recursive: true });
+    fs.mkdirSync(join(overlap, ".git"), { recursive: true });
+    addSkill(join(overlap, ".claude", "skills"), "fixture-one");
+
+    const scan = (cwd: string) =&gt;
+      filterClaudeSkillRoots({ cwd, claudeDir, pluginsRoot, roots: [root] });
+    const [full] = await scan(clean);
+    const [deduped] = await scan(overlap);
+    expect(full?.id).toBe(deduped?.id);
+    expect(fs.readdirSync(full!.path).sort()).toEqual([
+      "fixture-one",
+      "fixture-two",
+    ]);
+    expect(fs.readdirSync(deduped!.path)).toEqual(["fixture-two"]);
+  });
+});
+</pre></details>
+
+<h2>Root cause</h2>
+<ol>
+<li>The bridge records <code>context.tempDir</code> at <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/bridge.ts#L3406-L3410">startup</a>. <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/bridge.ts#L430-L460">Assembly</a> passes that base to a helper that <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/skill-plugins.ts#L103-L106">calls mkdtempSync</a>. The random component changes even when the base is reused.</li>
+<li>The host <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/apps/host-daemon/src/injected-skills.ts#L810-L820">constructs a content-addressed global root</a>. The plugin directory is <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/skill-plugins.ts#L32-L36">keyed on both the root ID and the root path</a>, so changes to either can change the returned local path. <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/bridge.ts#L3006-L3032">The bridge builds session parameters</a> from these paths; <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/session-params.ts#L45-L59">session options use them as local plugins</a> and <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/sdk-session.ts#L321-L334">forwards those options to the SDK</a>. The installed SDK maps an ordinary local plugin path to <code>--plugin-dir</code>.</li>
+<li>For an existing link with the wrong target, <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/skill-plugins.ts#L87-L100">the helper removes it, then creates its replacement</a>. The filesystem probe reads between these operations. The catalog-change test does not take this existing-link replacement path because the generation is already part of the directory name.</li>
+</ol>
+
+<h2>Proposed fix and scope</h2>
+<p>Give each appropriate plugin view a stable identity distinct from the catalog generation, and publish complete generations with atomic manifest/link replacement. Avoid one mutable link shared by an entire Claude profile: <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/bridge.ts#L3006-L3023">native-skill filtering depends on the workspace and profile</a>, and <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/plugins/provider-claude-code/src/bridge/skill-plugins.ts#L145-L187">different projections retain the same root ID</a>. The passing control shows that swapping one path for the whole profile could make one workspace resolve another workspace's projection. Decide how live sessions retain their selected generation and how persistent projections are reclaimed; the host already <a href="https://github.com/get-bb/bb/blob/34ca731151101c20722addf34e7f41741221e84c/apps/host-daemon/src/injected-skills.ts#L1539-L1591">cleans up unused staging generations</a>. Confirm cache behavior separately with same-content turns and cache-read counters.</p>
+<p>No open PR was linked in the issue timeline or found by issue-number search at investigation time. A full fix was not proposed as a simple PR because it needs a projection ownership and lifetime decision.</p>
+
+<h2>Verification</h2>
+<p>The same agent repeated the test from a second clean detached checkout of the same commit after a frozen install. Production files were unchanged. The test source matched byte for byte after formatting, and each case used fresh temporary directories. The identical Turbo command executed the test in both checkouts (not a cached test result); both exited 1 with the same three assertion failures and one passing control. The report limits the race to the stale-link repair path and does not claim a measured cache miss.</p>
+
+<h2>Related issues</h2>
+<p>No related issue was used as reproduction evidence.</p>
+
+<h2>Appendix</h2>
+<p>The initial full Turbo build encountered an SDK-dist prerequisite in another plugin. The focused Turbo test built the provider's SDK prerequisite and ran the assertions in both checkouts. The full Turbo build succeeded on retry (78 of 78 tasks). The report uses direct BB source evidence and test output, not commands or content supplied by the issue reporter.</p>
+</main></body>
+</html>
