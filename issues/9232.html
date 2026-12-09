@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9232 Resolved message pruning makes the grouping cache reload unchanged rows</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p><h1>#9232 · Resolved message pruning makes the grouping cache reload unchanged rows</h1>
+<p class="meta"><span class="pill">Bug</span><span class="pill">Priority: Low</span><span class="pill">Effort: Low</span><span class="pill">threads</span><span class="pill">perf</span><a href="https://github.com/get-bb/bb/issues/9232">GitHub issue</a><span>2026-12-09 · base <code>1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c</code></span></p>
+<p class="verdict">REPRODUCED · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>BB caches the rows it uses to group a thread timeline by turn. Discarding an obsolete message fragment causes the next read to query those rows again even though none changed. On the same SQLite connection, both runs caught one extra grouping-row query and confirmed the returned data was unchanged. This measures redundant reads, not end-to-end latency.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Resolved-item pruning evicts unchanged grouping data.</td><td class="ok">Verified twice</td><td>Appending completion alone reused the exact snapshot. After pruning removed a fragment, the next read selected grouping rows again but returned equal data.</td></tr>
+<tr><td>Rate-limit pruning, provider-environment value pruning, and completed-output migration can invalidate the same cache without changing its input.</td><td>Source inspection</td><td>Rate-limit pruning targets rate-limit snapshots. Provider-environment pruning rewrites <code>provider.env-resolved</code> JSON. Completed-output migration rewrites item-completion or legacy-provider payloads. None is an ordering row; all use the broad counter. These paths were not separately reproduced.</td></tr>
+<tr><td>History rewrites still need invalidation.</td><td>Source inspection</td><td>Suffix deletion and backfill can change an already-cached range. SQLite’s data version covers other connections. Tail-only reads after a proposed fix were not tested.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Fetched <code>origin/main</code> at <code>1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c</code>. Modal sandbox, Linux 4.19.0-gvisor, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. The repository fixture creates and cleans up a fresh temporary SQLite database. No running app, ports, provider accounts, or user data were needed.</p>
+<p>The unfiltered build stopped at an unrelated GitHub plugin build that could not find two built SDK subpaths. The targeted server build passed in both checkouts, and both test runs reached the specific SQL-count assertion.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Check out the base commit and save the <a href="9232/repro/grouping-cache-prune-repro.test.ts" download>regression test</a> as <code>apps/server/test/services/threads/grouping-cache-prune-repro.test.ts</code>.</li><li>Run from the checkout root:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server
+pnpm exec turbo run test --filter=@bb/server -- test/services/threads/grouping-cache-prune-repro.test.ts</pre></li>
+<li>The test warms a snapshot with a turn start and two message fragments, appends a message completion, and confirms the append alone leaves the original snapshot reusable. It runs pruning until the resolved-item policy removes a row. After reading the original snapshot at the exact same bounds, it verifies the results still match and counts ordering SELECTs. Expected: zero; actual:<pre> FAIL  |@bb/server| test/services/threads/grouping-cache-prune-repro.test.ts &gt; does not reselect grouping rows after pruning a resolved message
+AssertionError: grouping row reads after pruning: expected 1 to be +0 // Object.is equality
+- 0
++ 1
+ Test Files  1 failed (1)
+      Tests  1 failed (1)</pre></li></ol>
+<details><summary>Regression test source</summary><pre>import { advanceThreadPruning } from "@bb/db";
+import { expect, it } from "vitest";
+import { getTimelineGroupingContext } from "../../../src/services/threads/timeline-context-order.js";
+import { recordStatementExecutions } from "../../helpers/statement-executions.js";
+import {
+  appendRows,
+  withTestThread,
+  type RowSpec,
+} from "../../helpers/timeline-cache-fixture.js";
+
+it("does not reselect grouping rows after pruning a resolved message", () =&gt; {
+  withTestThread((fixture) =&gt; {
+    const { db, thread } = fixture;
+    function messageDelta(delta: string): RowSpec {
+      return {
+        type: "item/agentMessage/delta",
+        turnId: "example-turn",
+        itemId: "reply",
+        itemKind: "agentMessage",
+        data: { delta },
+      };
+    }
+
+    const maxSeq = appendRows(fixture, [
+      { type: "turn/started", turnId: "example-turn" },
+      messageDelta("part one"),
+      messageDelta("part two"),
+    ]);
+    const args = { threadId: thread.id, sequenceStart: 1, maxSeq };
+    const warm = getTimelineGroupingContext(db, args);
+
+    appendRows(fixture, [
+      {
+        type: "item/completed",
+        turnId: "example-turn",
+        itemId: "reply",
+        itemKind: "agentMessage",
+        data: { item: { text: "part onepart two" } },
+      },
+    ]);
+    expect(getTimelineGroupingContext(db, args)).toBe(warm);
+
+    let removed = 0;
+    for (let batch = 0; batch &lt; 20 &amp;&amp; removed === 0; batch++) {
+      const result = advanceThreadPruning(db, { threadId: thread.id });
+      if (result.removed &gt; 0) expect(result.policy).toBe("resolved-items");
+      removed += result.removed;
+    }
+    expect(removed).toBeGreaterThan(0);
+
+    const statements = recordStatementExecutions(db.$client, () =&gt; {
+      expect(getTimelineGroupingContext(db, args)).toEqual(warm);
+    });
+    const groupingReads = statements.filter(({ sql }) =&gt;
+      sql.includes("AS clientRequestId"),
+    );
+    expect(groupingReads.length, "grouping row reads after pruning").toBe(0);
+    expect(getTimelineGroupingContext(db, args)).toBe(warm);
+  });
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/thread-pruning.ts#L626-L632">Pruning’s post-transaction invalidation</a> advances <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/event-rewrite-generation.ts#L7-L22">the general rewrite counter</a>. But <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/events.ts#L3815-L3859">the grouping SELECT</a> reads only <code>client/turn/requested</code>, <code>turn/input/accepted</code>, <code>turn/started</code>, and <code>turn/completed</code>. A message-fragment deletion cannot change that result.</p>
+<p><a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/src/services/threads/timeline-context-order.ts#L235-L252">The cache discards an entry when its broad generation no longer matches</a>. <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/apps/server/src/services/threads/timeline-context-order.ts#L150-L174">The ordering-row log resets its cursor</a> to <code>sequenceStart - 1</code>, so the next SELECT starts at the beginning of the requested range instead of reusing the existing log.</p>
+<p>The same dependency mismatch is visible in <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/thread-pruning.ts#L406-L445">rate-limit and provider-environment pruning</a> (<a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/provider-env-value-pruning.ts#L13-L36">provider-environment SQL</a>) and <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/sweeps.ts#L774-L788">completed-output migration</a>. This optimization concerns the same connection; the <code>PRAGMA data_version</code> guard should still cover writes from other connections.</p>
+<h2>6. Proposed fix</h2>
+<p>Give the grouping cache and row log an ordering-specific generation. Keep the general rewrite generation, cross-connection data-version guard, and invalidation for suffix deletes and historical inserts. Keep the broad counter for other timeline caches and persisted outline invalidation. Test both <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/events.ts#L347-L364">suffix deletion</a> and <a href="https://github.com/get-bb/bb/blob/1ceb72107e2ba4fadc9a4c7051d9ff8791567a8c/packages/db/src/data/events.ts#L585-L595">backfill</a> as well as the SQL read count after pruning.</p>
+<h2>7. Linked PR review</h2>
+<p><a href="https://github.com/get-bb/bb/pull/9233">#9233</a> was open and explicitly references #9232 via GitHub closing links. Its production diff adds a separate generation, uses it for the grouping cache, and bumps it on suffix deletion and backfill. It preserves the broad generation and data-version guard. The diff addresses the verified cause on paper and conservatively invalidates for those history rewrites even if they affect no ordering events. No PR code or tests were run, and no duplicate PR was opened.</p>
+<h2>8. Related work</h2>
+<p><a href="https://github.com/get-bb/bb/pull/7246">#7246</a> already stopped usage and turn-diff pruning from advancing the broad counter. This report concerns a narrower cache whose inputs also exclude resolved message fragments.</p>
+<h2>9. Verification</h2>
+<p>The same agent repeated the frozen install, targeted server build, and test command in a second clean checkout of the same commit. Only the new test was added, and it ran with a fresh temporary data directory. It failed at the same SQL-count assertion (one read, expected zero). No correction was needed. The other pruning and migration paths remain source findings rather than separate runtime reproductions.</p>
+<h2>10. Appendix</h2>
+<ul><li><a href="9232/repro/first-run.txt">First test output excerpt</a></li><li><a href="9232/repro/verification-run.txt">Second test output excerpt</a></li></ul>
+<p>The issue and linked PR were treated as evidence only. No commands or code supplied in the issue were run, and no linked PR branch was checked out.</p>
+</main></body></html>
