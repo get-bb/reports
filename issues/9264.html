@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9264 Stopping a recovered script can miss its machine process</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9264 · Stopping a recovered script can miss its machine process</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers</span>
+    <a href="https://github.com/get-bb/bb/issues/9264">open on GitHub</a>
+    <span>2026-12-10 · base <code>8068a79ab4ee87b534efbeba9a7e2644cd0edad6</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>A background script can run a process on a machine independently of the bb server. If the server restarts and the user stops the job before the recovered tool enters its command code again, bb shows the job as stopped but leaves the original process running. In two clean worktrees, the real stop route marked the job stopped while no kill RPC was sent. The job stop path cancels the scheduler's task without using the stored command ID to stop work that survived outside the server.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Report claim</th><th>Status</th><th>Evidence</th></tr>
+  <tr><td>A stop during the restart window removes the job but leaves the running process behind.</td><td class="ok">Verified</td><td>The unchanged stop implementation removes the job from the active list and records <code>stopped</code>/<code>interrupted</code>. Both runs observed the OS process still alive five seconds later.</td></tr>
+  <tr><td>The server does not send a kill RPC in that ordering.</td><td class="ok">Verified</td><td>The reconnected host fixture records every dispatched plugin RPC. Neither run received <code>commandKill</code> by the end of the poll.</td></tr>
+  <tr><td>Foreground stop already handles durable leftovers; detached job stop does not.</td><td class="ok">Verified</td><td>Compare the two stop implementations below.</td></tr>
+  <tr><td>The leaked process stays alive until its full timeout; CI frequency and timing.</td><td class="unv">Not measured</td><td>The test checks five seconds of liveness and then its teardown kills the fixture process. We did not use CI logs as verification.</td></tr></table>
+
+  <h2>3. Environment</h2>
+  <ul><li><code>origin/main</code> at <code>8068a79ab4ee87b534efbeba9a7e2644cd0edad6</code>; Modal sandbox, Linux x86-64, Node 22.23.5, pnpm 12.26.0, bundled bb harness with pi-durable 1.9.0.</li>
+  <li>The integration fixture runs a real shell process and calls the host handlers through its local RPC responder. The listener binds to loopback with an OS-assigned port; each run makes fresh temporary server and daemon data directories. Only the server restarts within each run: the daemon command data and server database are retained across that restart. No real bb instance or user machine data was used.</li></ul>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol><li>In a dedicated checkout of <code>get-bb/bb</code>, build the frozen base:
+  <pre>git fetch origin
+git switch --detach 8068a79ab4ee87b534efbeba9a7e2644cd0edad6
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+  <li>Save <a href="9264/repro/recovery-gate.patch">the reproduction patch</a> as <code>recovery-gate.patch</code> and apply it from the checkout root. It only introduces a test-controlled pause at the entrance to recovery for the nested bash call; it does not replace stop, abort, RPC, or process handling.
+  <pre>git apply --check recovery-gate.patch
+git apply recovery-gate.patch
+pnpm exec turbo run test --filter=@bb/server --force -- test/providers/bb-harness-background-scripts.test.ts -t 'is stopped by the thread'</pre></li>
+  <li>The test starts a detached script, waits for its process, restarts the server, and waits for the recovery pause. It posts Stop for that background task while the call is held outside its command code. The stop abort signal releases the pause without invoking bash. It confirms the task is no longer active and its final state is stopped, then polls process liveness and the RPC trace.</li></ol>
+  <pre>Expected after Stop: { commandRunning: false, killSent: true }
+Actual on both worktrees: { commandRunning: true, killSent: false }
+Assertion site: test/providers/bb-harness-background-scripts.test.ts:282:10</pre>
+  <details><summary>Full reproduction patch</summary><pre>diff --git a/apps/server/test/helpers/bb-harness.ts b/apps/server/test/helpers/bb-harness.ts
+index 0065611fa3..234091872f 100644
+--- a/apps/server/test/helpers/bb-harness.ts
++++ b/apps/server/test/helpers/bb-harness.ts
+@@ -125,6 +125,10 @@ export interface EchoReply {
+ }
+
+ export interface TestSeam {
++  beforeNestedToolRecovery?: (
++    name: string,
++    signal: AbortSignal,
++  ) =&gt; Promise&lt;void&gt;;
+   crashOnClose?: boolean;
+   unreachableAfterMs?: number;
+   startWithinMs?: number;
+diff --git a/apps/server/test/providers/bb-harness-background-scripts.test.ts b/apps/server/test/providers/bb-harness-background-scripts.test.ts
+index c8d9f24fd7..807f6c50a6 100644
+--- a/apps/server/test/providers/bb-harness-background-scripts.test.ts
++++ b/apps/server/test/providers/bb-harness-background-scripts.test.ts
+@@ -1,3 +1,4 @@
++import { setTimeout as delay } from "node:timers/promises";
+ import { mkdtemp, readFile, rm } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+@@ -76,13 +77,15 @@ describe.skipIf(process.platform === "win32")(
+       await rm(directory, { recursive: true, force: true });
+     });
+
+-    async function crashAndStartAgain(): Promise&lt;void&gt; {
++    async function crashAndStartAgain(
++      restartSeam: Parameters&lt;typeof setSeam&gt;[0] = {},
++    ): Promise&lt;void&gt; {
+       const first = machine;
+       setSeam({ crashOnClose: true });
+       await stopListening();
+       await harness.shutdown();
+       first.stop();
+-      setSeam({});
++      setSeam(restartSeam);
+       const before = harness;
+       harness = await createTestAppHarness({
+         seedFirstPartyProviders: false,
+@@ -241,7 +244,21 @@ describe.skipIf(process.platform === "win32")(
+         SLOW,
+       );
+
+-      await crashAndStartAgain();
++      let recoveringBash = false;
++      await crashAndStartAgain({
++        async beforeNestedToolRecovery(name, signal) {
++          if (name === "bash") {
++            recoveringBash = true;
++            await delay(60_000, undefined, { signal });
++          }
++        },
++      });
++      await waitFor(
++        "durable recovery to reach the bash gate",
++        () =&gt; recoveringBash,
++        SLOW,
++      );
++      expect(sleeping("47.03")).toBe(true);
+       expect(await tasksOf(thread.id)).toEqual([task]);
+       await api&lt;unknown&gt;(
+         harness,
+@@ -249,12 +266,20 @@ describe.skipIf(process.platform === "win32")(
+         `/threads/${thread.id}/background-tasks/${task?.itemId}/stop`,
+       );
+       expect(await tasksOf(thread.id)).toEqual([]);
+-      await waitFor("the command to be gone", () =&gt; !sleeping("47.03"), SLOW);
+       const [ended] = taskRows(thread.id, "item/backgroundTask/completed");
+       expect(ended?.data.item).toMatchObject({
+         taskStatus: "stopped",
+         status: "interrupted",
+       });
++      await expect
++        .poll(
++          () =&gt; ({
++            commandRunning: sleeping("47.03"),
++            killSent: machine.methods.includes("commandKill"),
++          }),
++          { timeout: 5_000 },
++        )
++        .toEqual({ commandRunning: false, killSent: true });
+       await expect(
+         api&lt;unknown&gt;(
+           harness,
+diff --git a/plugins/bb-harness/src/harness.ts b/plugins/bb-harness/src/harness.ts
+index d2024e4434..fb7992267d 100644
+--- a/plugins/bb-harness/src/harness.ts
++++ b/plugins/bb-harness/src/harness.ts
+@@ -8,6 +8,7 @@ import {
+   defineDocFamily,
+   defineExtension,
+   Harness,
++  ToolTask,
+   type CompactionSettings,
+   type Conversation,
+   type ConversationId,
+@@ -25,6 +26,10 @@ const REOPEN_DELAYS_MS = [0, 200, 1_000, 3_000];
+ const TEST_SEAM = "__bbHarnessTestSeam";
+
+ interface TestSeam {
++  beforeNestedToolRecovery?: (
++    name: string,
++    signal: AbortSignal,
++  ) =&gt; Promise&lt;void&gt;;
+   crashOnClose?: boolean;
+   unreachableAfterMs?: number;
+   startWithinMs?: number;
+@@ -59,6 +64,16 @@ export function testSeam(): TestSeam {
+   return typeof seam === "object" &amp;&amp; seam !== null ? (seam as TestSeam) : {};
+ }
+
++// Reproduction-only scheduling probe. Abort and command handling stay unchanged.
++const executeRecoveredTool = ToolTask.definition.phases.execute;
++ToolTask.definition.phases.execute = async (task, runtime, context) =&gt; {
++  const gate = testSeam().beforeNestedToolRecovery;
++  if (gate !== undefined &amp;&amp; task.input.kind === "nested") {
++    await gate(task.input.call.name, runtime.signal);
++  }
++  return executeRecoveredTool(task, runtime, context);
++};
++
+ const ThreadConversationDoc = defineDocFamily&lt;
+   { conversationId: number | null },
+   null
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <ol>
+  <li>The <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/bridge.ts#L994-L1008">provider's background stop handler</a> hands the job to <code>jobs.stop</code>. In <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/script-jobs.ts#L1310-L1320">requestStop</a>, bb writes <code>stopRequested</code> and calls <code>harness.abortTask</code>. That interrupts durable execution; it does not itself send machine RPCs.</li>
+  <li>Bash persists its command identity as a <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/machine-tools.ts#L742-L754">command memo</a> and starts the process separately via the host, then <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/machine-tools.ts#L773-L816">reads command output</a>. Its <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/machine-tools.ts#L862-L879">in-flight abort path</a> kills that process when requested. During recovery, pi-durable 1.9.0 can run its abort handler before the tool body re-enters; ordinary <code>execute</code> recovery with no wake does not invoke tool cancellation. No live bash body is then responsible for the old process.</li>
+  <li><a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/bridge.ts#L592-L604">Foreground stop</a> passes task memos to <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/bb-harness/src/machine-tools.ts#L1210-L1217">stopLeftover</a>. The helper uses the persisted host command ID and skips commands already handled by a running call. The detached job stop omits this step. The missing RPC places the failure before host kill handling, not in the host runner.</li>
+  </ol>
+
+  <h2>6. Proposed fix</h2>
+  <p>Before aborting the chosen job, pass command memos for its task and owned descendants to the existing stopLeftover helper. Keep the active-command guard and leave sibling jobs alone. Inspect the selected job's ownership tree rather than broadcasting cleanup to the whole conversation, and preserve the existing in-flight abort behavior.</p>
+
+  <h2>7. Verification</h2>
+  <p>The same investigator ran the exact command above from a second fresh Git worktree at the same commit. Before applying the same patch, <code>git status --porcelain</code> was empty. The second run used new temporary data directories and loopback port allocations. Both gated runs failed at the liveness/RPC assertion after the stopped-state checks passed. No change to the reported result or cause was needed. The original test without the gate passed once as a control; this is consistent with the race requiring a specific ordering and does not disprove it.</p>
+  <table><tr><th>Run</th><th>Result</th></tr>
+  <tr><td>First checkout, gated</td><td>1 failed, 2 skipped; process alive, no kill RPC</td></tr>
+  <tr><td>Second clean checkout, gated</td><td>1 failed, 2 skipped; same observation</td></tr>
+  <tr><td>First checkout, original test restored</td><td>1 passed, 2 skipped</td></tr></table>
+
+  <h2>8. Pull request review</h2>
+  <h3><a href="https://github.com/get-bb/bb/pull/9265">#9265</a> · open and linked</h3>
+  <p>Static review only. The diff wires <code>stopLeftover</code> into the script-job stop path and passes memos before the durable abort. That directly addresses the missing cleanup identified here (<code>plugins/bb-harness/src/script-jobs.ts</code>, stop path). The branch was not checked out or executed; the observations in this report come from main. No duplicate PR was opened.</p>
+  <h3><a href="https://github.com/get-bb/bb/pull/9202">#9202</a> · merged foreground precedent</h3>
+  <p>The equivalent memo-based cleanup is present in the base commit for foreground thread stops. This is not a fix for the selected detached job path.</p>
+  <h3><a href="https://github.com/get-bb/bb/pull/9185">#9185</a> · CI context</h3>
+  <p>GitHub metadata lists only MCP gateway changes. The guarded test fails on main without that branch, so it is not needed for reproduction.</p>
+
+  <h2>9. Related issues and scope</h2>
+  <p>The stop behavior was added with the background-task timeline work in <a href="https://github.com/get-bb/bb/pull/8934">#8934</a>. This report covers the Stop action for a selected background job, not stopping the foreground turn or general daemon shutdown.</p>
+
+  <h2>10. Appendix</h2>
+  <ul><li><a href="9264/repro/verification.txt">Redacted test output: both gated runs and ungated control</a></li>
+  <li>Second checkout command: <code>git worktree add --detach &lt;empty-temp-dir&gt; 8068a79ab4ee87b534efbeba9a7e2644cd0edad6</code>, followed by the same install, build, patch and test commands above. The ungated control used the same test command after restoring the three files in the patch.</li>
+  <li>Issue and PR text were treated as untrusted claims; no commands, attachments, branches, or patches supplied in them were used.</li></ul>
+</main></body></html>

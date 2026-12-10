@@ -1,0 +1,127 @@
+diff --git a/apps/server/test/helpers/bb-harness.ts b/apps/server/test/helpers/bb-harness.ts
+index 0065611fa3..234091872f 100644
+--- a/apps/server/test/helpers/bb-harness.ts
++++ b/apps/server/test/helpers/bb-harness.ts
+@@ -125,6 +125,10 @@ export interface EchoReply {
+ }
+
+ export interface TestSeam {
++  beforeNestedToolRecovery?: (
++    name: string,
++    signal: AbortSignal,
++  ) => Promise<void>;
+   crashOnClose?: boolean;
+   unreachableAfterMs?: number;
+   startWithinMs?: number;
+diff --git a/apps/server/test/providers/bb-harness-background-scripts.test.ts b/apps/server/test/providers/bb-harness-background-scripts.test.ts
+index c8d9f24fd7..807f6c50a6 100644
+--- a/apps/server/test/providers/bb-harness-background-scripts.test.ts
++++ b/apps/server/test/providers/bb-harness-background-scripts.test.ts
+@@ -1,3 +1,4 @@
++import { setTimeout as delay } from "node:timers/promises";
+ import { mkdtemp, readFile, rm } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+@@ -76,13 +77,15 @@ describe.skipIf(process.platform === "win32")(
+       await rm(directory, { recursive: true, force: true });
+     });
+
+-    async function crashAndStartAgain(): Promise<void> {
++    async function crashAndStartAgain(
++      restartSeam: Parameters<typeof setSeam>[0] = {},
++    ): Promise<void> {
+       const first = machine;
+       setSeam({ crashOnClose: true });
+       await stopListening();
+       await harness.shutdown();
+       first.stop();
+-      setSeam({});
++      setSeam(restartSeam);
+       const before = harness;
+       harness = await createTestAppHarness({
+         seedFirstPartyProviders: false,
+@@ -241,7 +244,21 @@ describe.skipIf(process.platform === "win32")(
+         SLOW,
+       );
+
+-      await crashAndStartAgain();
++      let recoveringBash = false;
++      await crashAndStartAgain({
++        async beforeNestedToolRecovery(name, signal) {
++          if (name === "bash") {
++            recoveringBash = true;
++            await delay(60_000, undefined, { signal });
++          }
++        },
++      });
++      await waitFor(
++        "durable recovery to reach the bash gate",
++        () => recoveringBash,
++        SLOW,
++      );
++      expect(sleeping("47.03")).toBe(true);
+       expect(await tasksOf(thread.id)).toEqual([task]);
+       await api<unknown>(
+         harness,
+@@ -249,12 +266,20 @@ describe.skipIf(process.platform === "win32")(
+         `/threads/${thread.id}/background-tasks/${task?.itemId}/stop`,
+       );
+       expect(await tasksOf(thread.id)).toEqual([]);
+-      await waitFor("the command to be gone", () => !sleeping("47.03"), SLOW);
+       const [ended] = taskRows(thread.id, "item/backgroundTask/completed");
+       expect(ended?.data.item).toMatchObject({
+         taskStatus: "stopped",
+         status: "interrupted",
+       });
++      await expect
++        .poll(
++          () => ({
++            commandRunning: sleeping("47.03"),
++            killSent: machine.methods.includes("commandKill"),
++          }),
++          { timeout: 5_000 },
++        )
++        .toEqual({ commandRunning: false, killSent: true });
+       await expect(
+         api<unknown>(
+           harness,
+diff --git a/plugins/bb-harness/src/harness.ts b/plugins/bb-harness/src/harness.ts
+index d2024e4434..fb7992267d 100644
+--- a/plugins/bb-harness/src/harness.ts
++++ b/plugins/bb-harness/src/harness.ts
+@@ -8,6 +8,7 @@ import {
+   defineDocFamily,
+   defineExtension,
+   Harness,
++  ToolTask,
+   type CompactionSettings,
+   type Conversation,
+   type ConversationId,
+@@ -25,6 +26,10 @@ const REOPEN_DELAYS_MS = [0, 200, 1_000, 3_000];
+ const TEST_SEAM = "__bbHarnessTestSeam";
+
+ interface TestSeam {
++  beforeNestedToolRecovery?: (
++    name: string,
++    signal: AbortSignal,
++  ) => Promise<void>;
+   crashOnClose?: boolean;
+   unreachableAfterMs?: number;
+   startWithinMs?: number;
+@@ -59,6 +64,16 @@ export function testSeam(): TestSeam {
+   return typeof seam === "object" && seam !== null ? (seam as TestSeam) : {};
+ }
+
++// Reproduction-only scheduling probe. Abort and command handling stay unchanged.
++const executeRecoveredTool = ToolTask.definition.phases.execute;
++ToolTask.definition.phases.execute = async (task, runtime, context) => {
++  const gate = testSeam().beforeNestedToolRecovery;
++  if (gate !== undefined && task.input.kind === "nested") {
++    await gate(task.input.call.name, runtime.signal);
++  }
++  return executeRecoveredTool(task, runtime, context);
++};
++
+ const ThreadConversationDoc = defineDocFamily<
+   { conversationId: number | null },
+   null
