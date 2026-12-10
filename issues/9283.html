@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9283 Provider follow-ups skip turn admission</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9283 · Provider follow-ups skip turn admission</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: High</span> <span class="pill">threads · plugins</span>
+    <a href="https://github.com/get-bb/bb/issues/9283">open on GitHub</a>
+    <span>2026-12-10 · base <code>8068a79ab4ee</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED at the daemon event boundary · <strong>Root-cause confidence:</strong> high</p>
+
+  <h2>1. TL;DR</h2>
+  <p>A host set to zero slots holds an ordinary message, but it can still show a new provider-initiated turn as running. A server test with the real concurrency-limit plugin confirmed this in two checkouts of main. The plugin checks capacity before BB dispatches a message; a provider start arrives on the server’s event path, after the provider has begun work. The test supplies those events directly rather than running a live provider.</p>
+
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+    <tr><td>A zero-slot host holds normal sends.</td><td class="ok">Verified</td><td>On the same host, the control thread’s automatic send waits on <code>concurrency-limit</code>.</td></tr>
+    <tr><td>A provider-started turn is counted even without a message request.</td><td class="ok">Verified</td><td>After the background task settles, a root start report changes the running count from zero to one with no <code>client/turn/requested</code>.</td></tr>
+    <tr><td>A real shell task completion triggers live Claude Code within a few seconds.</td><td class="unv">Not tested live</td><td>The test supplies normalized daemon events. It does not establish whether or when the Claude SDK initiates the continuation.</td></tr>
+    <tr><td>A host drain can miss this new work.</td><td class="ok">Mechanism verified</td><td>The fixture observes zero running threads and later one at the same limit. No actual worker shutdown or interrupted turn was tested.</td></tr>
+  </table>
+
+  <h2>3. Environment</h2>
+  <p>Public <code>get-bb/bb</code> main at <code>8068a79ab4ee87b534efbeba9a7e2644cd0edad6</code>; Linux x86-64, Debian 12, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. The harness uses migrated SQLite, a fresh temporary data directory and an OS-assigned loopback port per run. No provider CLI, account, remote host, or running BB instance was used. A full monorepo build passed after building the plugin SDK first; the verification checkout used the focused server and plugin build.</p>
+
+  <h2>4. Minimal reproduction</h2>
+  <ol>
+    <li>In a clean checkout of the public repository, install and build the pinned base:
+      <pre>git fetch origin main
+git switch --detach 8068a79ab4ee87b534efbeba9a7e2644cd0edad6
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=@bb/server --filter=bb-plugin-concurrency-limit</pre></li>
+    <li>Save the test below to <code>apps/server/test/internal/provider-start-concurrency.test.ts</code>. It records a prior turn with a shell task, ends that turn, sets the host to zero slots, and confirms a separate ordinary dispatch is held. It then records task completion followed by an unsolicited start on the original thread.</li>
+    <li>From the repository root run:
+      <pre>CI=1 FORCE_COLOR=0 pnpm exec turbo run test --filter=@bb/server -- test/internal/provider-start-concurrency.test.ts</pre>
+      <p>Expected: zero running threads while the limit is zero. Actual: both runs reached the capacity assertion, with one running thread and no client turn request. Vitest output (generated fixture ID redacted):</p>
+      <pre>@bb/server:test: AssertionError: running threads at host limit 0; last events: item/backgroundTask/completed, turn/started: expected [ { id: '[fixture ID]', …(1) } ] to have a length of +0 but got 1
+@bb/server:test:  ❯ test/internal/provider-start-concurrency.test.ts:129:7
+@bb/server:test:  Test Files  1 failed (1)
+@bb/server:test:       Tests  1 failed (1)</pre></li>
+  </ol>
+  <details><summary>Complete reproduction test</summary><pre>import { getThread, listRunningThreads } from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { threadScope, turnScope } from "@bb/domain";
+import {
+  groupHostDaemonEvents,
+  type HostDaemonEventEnvelope,
+} from "@bb/host-daemon-contract";
+import { expect, it } from "vitest";
+import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
+import { internalAuthHeaders } from "../helpers/commands.js";
+import { textInput } from "../helpers/prompt-input.js";
+import {
+  seedThread,
+  seedThreadFixture,
+  seedThreadRuntimeState,
+} from "../helpers/seed.js";
+import { startTestServer } from "../helpers/test-app.js";
+
+it("does not start an unsolicited provider turn on a host with zero slots", async () =&gt; {
+  const server = await startTestServer();
+  try {
+    const { host, session, thread, project, environment } = seedThreadFixture(
+      server,
+      { thread: { providerId: "claude-code" } },
+    );
+    const identity = {
+      threadId: thread.id,
+      providerThreadId: "provider-fixture",
+    };
+    async function post(...events: HostDaemonEventEnvelope["event"][]) {
+      const response = await server.app.request("/internal/session/events", {
+        method: "POST",
+        headers: internalAuthHeaders(server, { hostId: host.id }),
+        body: JSON.stringify({
+          sessionId: session.id,
+          eventGroups: groupHostDaemonEvents(
+            events.map((event) =&gt; ({ threadId: thread.id, event })),
+          ),
+        }),
+      });
+      expect(response.status, await response.text()).toBe(200);
+    }
+
+    const prior = { ...identity, scope: turnScope("prior") };
+    const task = {
+      id: "task:fixture",
+      description: "Background command fixture",
+      type: "backgroundTask",
+      taskType: "local_bash",
+      foreground: false,
+      skipTranscript: false,
+    } as const;
+    await post(
+      { ...prior, type: "turn/started" },
+      {
+        ...prior,
+        type: "item/started",
+        item: { ...task, status: "pending", taskStatus: "running" },
+      },
+      { ...prior, type: "turn/completed", status: "completed" },
+    );
+    server.pluginService.bindSdk({ baseUrl: server.baseUrl });
+    const plugin = await server.pluginService.install(
+      "builtin:concurrency-limit",
+      {
+        kind: "root",
+      },
+    );
+    expect(plugin.status, plugin.statusDetail ?? undefined).toBe("running");
+    const configured = await server.app.request(
+      "/api/v1/plugins/concurrency-limit/rpc/setConfiguration",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          globalLimit: null,
+          hostOverrides: [{ hostId: host.id, limit: 0 }],
+        }),
+      },
+    );
+    expect(configured.status).toBe(200);
+
+    const control = seedThread(server.deps, {
+      projectId: project.id,
+      environmentId: environment.id,
+      providerId: "claude-code",
+    });
+    seedThreadRuntimeState(server.deps, {
+      environmentId: environment.id,
+      model: "claude-sonnet-4-6",
+      providerThreadId: "control-session",
+      threadId: control.id,
+    });
+    const dispatched = await acceptThreadSendRequest(server.deps, {
+      senderUserId: null,
+      payload: { input: textInput("Admission control"), mode: "auto" },
+      thread: control,
+    });
+    expect(dispatched).toMatchObject({
+      delivery: "queued",
+      queuedMessage: {
+        waitingOn: { kind: "plugin", pluginId: "concurrency-limit" },
+      },
+    });
+
+    await post({
+      ...identity,
+      scope: threadScope(),
+      type: "item/backgroundTask/completed",
+      item: { ...task, status: "completed", taskStatus: "completed" },
+    });
+    expect(getThread(server.db, thread.id)?.status).toBe("idle");
+    expect(listRunningThreads(server.db)).toHaveLength(0);
+
+    await post({
+      ...identity,
+      scope: turnScope("follow-up"),
+      type: "turn/started",
+    });
+
+    const events = listEvents(server.db, { threadId: thread.id });
+    const eventTypes = events.map((event) =&gt; event.type);
+    expect(eventTypes).toContain("item/backgroundTask/completed");
+    expect(eventTypes).not.toContain("client/turn/requested");
+    expect(
+      listRunningThreads(server.db),
+      "running threads at host limit 0; last events: " +
+        eventTypes.slice(-2).join(", "),
+    ).toHaveLength(0);
+  } finally {
+    await server.close();
+  }
+}, 30_000);
+</pre></details>
+
+  <h2>5. Root cause</h2>
+  <ol>
+    <li><a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/concurrency-limit/server.ts#L526-L562">The plugin’s only admission hook</a> counts running threads in <code>message.dispatch</code>. At limit zero, <code>onHost.length &gt;= resolved.limit</code> holds even when that count is zero. <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/apps/server/src/services/threads/dispatch-attempt.ts#L723-L759">The normal dispatch path</a> executes that hook before proceeding. The deliberate join and send-now exceptions were not involved.</li>
+    <li>Provider output can already be arriving before the server sees a start: <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/provider-claude-code/src/delta-translation.ts#L1012-L1054">Claude stream translation</a> emits <code>turn.open</code> for output, and <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/packages/provider-bridge-protocol/src/assembler/delta-assembler.ts#L463-L491">the event assembler</a> can create <code>turn/started</code> even with no pending accepted input. <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/plugins/provider-claude-code/src/task-translation.ts#L378-L397">Task notification translation</a> closes the task; that alone does not establish that the SDK will send follow-up output.</li>
+    <li>The server <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/apps/server/src/internal/events.ts#L837-L849">appends daemon events</a> and then <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/apps/server/src/internal/events.ts#L889-L897">applies their effects</a>. For a root start it <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/apps/server/src/internal/events.ts#L329-L347">invokes the thread lifecycle directly</a>. The <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/apps/server/src/services/threads/lifecycle/machine.ts#L952-L969">lifecycle marks the turn active</a> unless the applicable stop state prevents it. Neither step asks the dispatch hook. <a href="https://github.com/get-bb/bb/blob/8068a79ab4ee87b534efbeba9a7e2644cd0edad6/packages/db/src/data/threads.ts#L1690-L1700">Active threads occupy slots</a>, so the count increases despite the configured limit.</li>
+  </ol>
+
+  <h2>6. Proposed fix</h2>
+  <p>Put unsolicited continuations behind a pre-start admission boundary and define how deferred work resumes. If a provider cannot defer, define an explicit policy; dropping the start event would hide work rather than stop it. Admission and reservation should agree with the normal dispatch path. Existing message-queue holds carry a dispatch payload; a start notification is not a replayable request. Waiting until event ingestion or discarding the notification cannot guarantee a drained host. This needs a decision on provider/daemon behavior and continuation semantics, so no simple-fix PR was opened.</p>
+
+  <h2>7. Related issues</h2>
+  <p><a href="https://github.com/get-bb/bb/issues/9107">#9107</a> concerns the same plugin’s host lifecycle integration, but is about capacity probes against retiring hosts rather than turn admission. No linked open PR was found for #9283.</p>
+
+  <h2>8. Verification</h2>
+  <p>The same investigator repeated the test in a second clean detached checkout of <code>8068a79ab4ee87b534efbeba9a7e2644cd0edad6</code> after a frozen install and targeted build. Both copies used byte-identical test source (SHA-256 <code>3577e657670ef92568a8510446de3b1ba4f1dfa19f1e7c5e1ab478b3ed1b20a0</code>), with separate temporary data and loopback listeners. Both runs exited 1 at <code>test/internal/provider-start-concurrency.test.ts:129</code>, expecting zero and observing one. The repeat confirmed the server-path finding; the report makes no live-provider timing claim.</p>
+
+  <h2>9. Appendix</h2>
+  <p>The test, command and failure excerpt are inline above. No production logs, issue attachments, external issue links or linked code were used.</p>
+</main></body></html>
