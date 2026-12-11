@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9397 Host environment discovery delays the desktop loading window</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9397 · Host environment discovery delays the desktop loading window</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Low</span> <span class="pill">Effort: Medium</span> <span class="pill">desktop, perf</span>
+    <a href="https://github.com/get-bb/bb/issues/9397">open on GitHub</a>
+    <span>2026-12-11 · base <code>6b92501373</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>When the desktop app launches, its loading screen could be ready to display while host environment discovery is still running. Instead, the packaged entry point waits for that probe before it calls Electron’s readiness API, leaving the startup window unopened. A controlled probe reproduced the ordering bug in two clean runs of the same trusted revision. The probe is still useful: child processes and network consumers should get the refreshed settings before they start.</p>
+
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim tested</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A pending refresh blocks the initial window.</td><td class="ok">Verified</td><td>The actual entry point made zero readiness and window-restore calls while the probe was held open in both runs.</td></tr>
+<tr><td>Shell and registry commands can hold up the refresh.</td><td class="ok">Verified by source</td><td>The usual POSIX path waits up to 3 seconds for interactive output before potentially waiting up to another 3 seconds for a login-only fallback. Current main can leave the interactive probe running in the background for up to 30 seconds; that is not the caller’s wait. Windows queries system and user environments sequentially. Neither Windows timings nor the reporter’s machine timing were measured.</td></tr>
+<tr><td>The initial custom and Connect targets do not use the normal built-in launch branch.</td><td class="ok">Verified by source</td><td>The startup branch applies those targets instead, but they share the same pre-window wait. This is not a claim that every later Connect action or local-machine transition avoids spawning a local process.</td></tr></table>
+
+<h2>3. Environment</h2>
+<ul><li>Trusted <code>origin/main</code>: <code>6b9250137326c5aa5888b6c80cc9c141cac286d6</code>.</li><li>Linux x64 in an isolated Modal sandbox; Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2.</li><li>No running Electron GUI, server, provider, or network port. Each run uses a new OS temporary user-data directory. Electron readiness, window restoration, service starts, and the child launch boundary are test doubles.</li></ul>
+
+<h2>4. Minimal reproduction</h2>
+<ol><li>Use a clean checkout at the base revision above and run <code>pnpm install --frozen-lockfile --prefer-offline</code>.</li>
+<li>Save the test below as <code>apps/desktop/test/desktop-startup.test.ts</code> and run from the repository root:<pre>pnpm --dir apps/desktop exec vitest run --config vitest.config.ts --no-color test/desktop-startup.test.ts</pre></li>
+<li><strong>Expected:</strong> while refresh is pending, Electron readiness and local loading-window restoration have each been requested once. Connect sync, update checks, and the runtime launch have not started. Once refresh resolves, they may start with the refreshed environment.</li>
+<li><strong>Actual:</strong> both startup calls have count zero while the probe is pending. The harness releases the probe during cleanup and checks that execution then reaches the child launch boundary without launching a real process.<pre>AssertionError: expected { readinessCalls: +0, …(1) } to deeply equal { readinessCalls: 1, …(1) }
+- Expected
++ Received
+-   "readinessCalls": 1,
+-   "windowRestoreCalls": 1,
++   "readinessCalls": 0,
++   "windowRestoreCalls": 0,
+ Test Files  1 failed (1)
+      Tests  1 failed (1)</pre></li></ol>
+<details open><summary>Complete reproduction test</summary><pre>import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() =&gt; ({
+  dataDir: "",
+  refresh: vi.fn&lt;() =&gt; Promise&lt;void&gt;&gt;(),
+  whenReady: vi.fn(async () =&gt; {}),
+  loadUrl: vi.fn(async () =&gt; {}),
+  restoreSavedWindows: vi.fn(async () =&gt; []),
+  connectStart: vi.fn(),
+  updateStart: vi.fn(),
+  spawn: vi.fn(() =&gt; {
+    throw new Error("Stop before launching a real process");
+  }),
+  logError: vi.fn(),
+}));
+
+vi.mock("electron", () =&gt; ({
+  app: {
+    getAppPath: () =&gt; mocks.dataDir,
+    getPath: () =&gt; mocks.dataDir,
+    isPackaged: true,
+    on() {},
+    requestSingleInstanceLock: () =&gt; true,
+    setAboutPanelOptions() {},
+    setAppUserModelId() {},
+    setName() {},
+    whenReady: mocks.whenReady,
+  },
+  autoUpdater: { on() {} },
+  BrowserWindow: { getAllWindows: () =&gt; [] },
+  ipcMain: { handle() {}, on() {} },
+  nativeImage: { createFromPath() {} },
+  powerMonitor: { on() {} },
+  safeStorage: {},
+  session: { defaultSession: { async clearCache() {} } },
+}));
+vi.mock("electron-updater", () =&gt; ({ autoUpdater: {} }));
+vi.mock("../src/desktop-about-panel.js", () =&gt; ({
+  createDesktopAboutPanelOptions: () =&gt; ({}),
+}));
+vi.mock("@bb/process-utils", async (importOriginal) =&gt; ({
+  ...(await importOriginal&lt;typeof import("@bb/process-utils")&gt;()),
+  hostToolchain: {
+    refresh: mocks.refresh,
+    environment: () =&gt; ({ HTTPS_PROXY: "http://proxy.example:8080" }),
+  },
+}));
+vi.mock("../src/app-paths.js", () =&gt; ({
+  assertPathExists() {},
+  resolveDesktopBridgePath: () =&gt; join(mocks.dataDir, "bridge.js"),
+  resolveDesktopIconPath: () =&gt; join(mocks.dataDir, "icon.png"),
+}));
+vi.mock("../src/desktop-logger.js", () =&gt; ({
+  createDesktopLogger: () =&gt; ({ error: mocks.logError, info() {}, warn() {} }),
+}));
+vi.mock("../src/desktop-shutdown.js", () =&gt; ({
+  registerDesktopShutdownSignalHandlers() {},
+}));
+vi.mock("../src/desktop-window-factory.js", () =&gt; ({
+  createDesktopWindowFactory: () =&gt; ({
+    loadUrl: mocks.loadUrl,
+    restoreSavedWindows: mocks.restoreSavedWindows,
+  }),
+}));
+vi.mock("../src/menu.js", () =&gt; ({ installApplicationMenu() {} }));
+vi.mock("../src/connect-server-sync.js", () =&gt; ({
+  createConnectServerSync: () =&gt; ({ start: mocks.connectStart }),
+}));
+vi.mock("../src/desktop-update-check.js", () =&gt; ({
+  createDesktopUpdateService: () =&gt; ({
+    start: mocks.updateStart,
+    subscribe() {},
+  }),
+}));
+vi.mock("../src/desktop-auto-update.js", () =&gt; ({
+  createDesktopAutoUpdateService: () =&gt; ({ start() {}, subscribe() {} }),
+  createElectronAutoUpdaterAdapter() {},
+}));
+vi.mock("../src/server-probe.js", () =&gt; ({
+  probeBbServer: async () =&gt; ({ kind: "unavailable" }),
+}));
+vi.mock("../src/server-moved.js", async (importOriginal) =&gt; ({
+  ...(await importOriginal&lt;typeof import("../src/server-moved.js")&gt;()),
+  createServerMovedWatcher: () =&gt; ({ start() {}, stop() {} }),
+}));
+vi.mock("../src/bb-process.js", async (importOriginal) =&gt; ({
+  ...(await importOriginal&lt;typeof import("../src/bb-process.js")&gt;()),
+  startBbAppProcess: mocks.spawn,
+}));
+
+it("opens the packaged loading window while host discovery is pending", async () =&gt; {
+  const refresh = Promise.withResolvers&lt;void&gt;();
+  mocks.refresh.mockReturnValue(refresh.promise);
+  mocks.dataDir = await mkdtemp(join(tmpdir(), "bb-desktop-startup-"));
+  vi.stubEnv("BB_DATA_DIR", mocks.dataDir);
+  vi.stubEnv("BB_DESKTOP_VERSION", "1.2.3");
+  vi.stubEnv("HTTPS_PROXY", undefined);
+
+  try {
+    await import("../src/main.js");
+    expect(mocks.logError).not.toHaveBeenCalled();
+    expect(mocks.refresh).toHaveBeenCalledOnce();
+    await vi.waitFor(() =&gt; {
+      expect({
+        readinessCalls: mocks.whenReady.mock.calls.length,
+        windowRestoreCalls: mocks.restoreSavedWindows.mock.calls.length,
+      }).toEqual({ readinessCalls: 1, windowRestoreCalls: 1 });
+    });
+    expect(mocks.restoreSavedWindows).toHaveBeenCalledWith({
+      initialUrl: expect.stringMatching(/^data:text\/html/),
+    });
+    expect(mocks.loadUrl).toHaveBeenCalled();
+    expect(mocks.connectStart).not.toHaveBeenCalled();
+    expect(mocks.updateStart).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(process.env.HTTPS_PROXY).toBeUndefined();
+  } finally {
+    refresh.resolve();
+    try {
+      await vi.waitFor(() =&gt;
+        expect(mocks.logError).toHaveBeenCalledWith(
+          expect.stringContaining("Stop before launching a real process"),
+        ),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(mocks.dataDir, { recursive: true, force: true });
+    }
+  }
+
+  expect(mocks.connectStart).toHaveBeenCalledOnce();
+  expect(mocks.updateStart).toHaveBeenCalledOnce();
+  expect(mocks.spawn).toHaveBeenCalledWith(
+    expect.objectContaining({
+      env: expect.objectContaining({
+        HTTPS_PROXY: "http://proxy.example:8080",
+      }),
+    }),
+  );
+}, 15000);
+</pre></details>
+
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/desktop/src/main.ts#L3280-L3296">The packaged startup code</a> awaits refresh and copies the environment before waiting on Electron readiness. The later <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/desktop/src/main.ts#L3741-L3756">loading-window and target selection code</a> cannot run until that await returns. This measures application control flow, not the timing of Electron’s internal initialization.</p>
+<p><a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/packages/process-utils/src/host-toolchain.ts#L274-L317">Host refresh</a> waits on subprocess results (<a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/packages/process-utils/src/host-toolchain.ts#L194-L209">sequential Windows registry reads</a>); <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/packages/process-utils/src/host-toolchain.ts#L360-L379">environment assembly</a> supplies PATH and fills missing proxy/CA settings. <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/desktop/src/main.ts#L2821-L2838">The owned runtime launch</a> copies the resulting environment into its child. The <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/desktop/src/main.ts#L2354-L2375">loading screen</a> is a local data URL and does not need that environment.</p>
+
+<h2>6. Proposed fix</h2>
+<p>Start discovery concurrently with window setup; await it and apply the environment before Connect, update checks, or runtime startup. Keep application naming synchronous and preserve existing environment discovery and failure handling. Do not move interactive server selection ahead of the environment barrier.</p>
+
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/6586">#6586</a> tracks a distinct slow-shell/PATH failure. <a href="https://github.com/get-bb/bb/pull/9083">#9083</a> changed process-utils fallback behavior; it did not remove the desktop startup barrier. No linked open pull request was found at verification time.</p>
+
+<h2>8. Verification</h2>
+<p>The same investigator created a second clean detached worktree at the recorded commit, ran a frozen install, and copied in only the reproduction test. Its fresh temporary data directory and mocked I/O did not share instance state with the first run. The same command exited 1 with <code>readinessCalls: 0</code> and <code>windowRestoreCalls: 0</code>. Both failures were at the ordering assertion, not a setup failure. No native window or end-to-end startup time was measured. The report distinguishes the background interactive probe on current main from time spent awaiting it.</p>
+
+<h2>9. Appendix</h2>
+<p>The baseline used the repository build commands. A clean monorepo build first hit a plugin-SDK prerequisite race; building the SDK first let the focused desktop build pass. The reproduction itself runs the source entry point, not the packaged build.</p>
+<p>The report’s reproduction was written from the trusted checkout. No issue-supplied command, link target, attachment, or patch was executed.</p>
+</main></body></html>
