@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9410 Render metadata invalidates pagination snapshots</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9410 · Render metadata invalidates pagination snapshots</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/9410">open on GitHub</a>
+    <span>2026-12-11 · base <code>6b9250137326</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A client reading a long thread gets a cursor that points to the next older page. When the title or workspace path changes, the server rejects that cursor even though it still points to the same history. The same failure affects older pages within a single turn. Both routes use those display values to decide whether a cursor belongs to the current pagination surface.</p>
+<h2>2. Claims vs findings</h2>
+<table><thead><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>A saved timeline cursor fails after a title-only change.</td><td class="ok">Verified</td><td>The test successfully uses the cursor, sends a title PATCH, then repeats the exact request and receives HTTP 400.</td></tr>
+<tr><td>A saved timeline cursor fails after updating the workspace path.</td><td class="ok">Verified</td><td>The test updates the persisted workspace path without moving or writing timeline events and receives the same HTTP 400.</td></tr>
+<tr><td>Older turn-details pages have the same defect.</td><td class="ok">Verified</td><td>Both metadata updates independently produce the same failure on the turn-details route.</td></tr>
+<tr><td>Automatic titling can trigger the symptom.</td><td class="unv">Not exercised</td><td>The test changes the stored title through the public PATCH handler. It does not start a provider or the automatic titling flow.</td></tr>
+</tbody></table>
+<h2>3. Environment</h2>
+<p><code>get-bb/bb</code> main at <code>6b9250137326c5aa5888b6c80cc9c141cac286d6</code>; isolated Linux x86-64 sandbox, Node v22.23.5, pnpm 12.26.0. The test uses real fixture data with the public Hono request handler invoked in-process. The Codex provider ID is fixture metadata only. No listening ports, external provider, physical workspace move, or user data are needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Check out the base SHA in a disposable checkout, install frozen dependencies, then download <a href="9410/repro/public-thread-timeline-rename-cursor.test.ts">the test</a> and use it in place of the existing <code>apps/server/test/public/public-thread-timeline-rename-cursor.test.ts</code>.</li>
+<li>Run:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run test --filter=@bb/server -- test/public/public-thread-timeline-rename-cursor.test.ts</pre></li>
+<li>The test seeds enough history to page, requests an older page successfully, changes only the title or workspace root, then replays the saved cursor. It repeats the sequence against both public read routes.</li>
+</ol>
+<p><strong>Expected:</strong> HTTP 200 and the same row IDs, rendered with current metadata. <strong>Actual:</strong> HTTP 400, <code>invalid_request</code>; all four cases fail at the status assertion.</p>
+<details><summary>Reproduction test source</summary><pre>import { recordProvisionedEnvironmentWorkspace } from &quot;@bb/db/internal-environment-lifecycle&quot;;
+import { defaultFeatureFlags, turnScope } from &quot;@bb/domain&quot;;
+import {
+  threadTimelineResponseSchema,
+  timelineTurnSummaryDetailsResponseSchema,
+  type TimelinePaginationCursor,
+  type TimelineRow,
+} from &quot;@bb/server-contract&quot;;
+import { describe, expect, it } from &quot;vitest&quot;;
+import { TIMELINE_TURN_DETAILS_PAGE_LEAF_LIMIT } from &quot;../../src/services/threads/timeline.js&quot;;
+import { readJson } from &quot;../helpers/json.js&quot;;
+import { seedEvent, seedThreadFixture } from &quot;../helpers/seed.js&quot;;
+import { withTestHarness, type TestAppHarness } from &quot;../helpers/test-app.js&quot;;
+
+const WORKSPACE = &quot;/tmp/timeline-workspace&quot;;
+const FILE_PATH = WORKSPACE + &quot;/src/example.ts&quot;;
+
+type Fixture = ReturnType&lt;typeof seedThreadFixture&gt;;
+
+function seedFileEditTurn(
+  harness: TestAppHarness,
+  { environment, thread }: Fixture,
+  turnId: string,
+  start: number,
+  edits: number,
+) {
+  const scope = {
+    threadId: thread.id,
+    environmentId: environment.id,
+    providerThreadId: &quot;provider-thread&quot;,
+    scope: turnScope(turnId),
+  };
+  seedEvent(harness.deps, {
+    ...scope,
+    sequence: start,
+    type: &quot;turn/started&quot;,
+    data: {},
+  });
+  for (let index = 0; index &lt; edits; index += 1) {
+    seedEvent(harness.deps, {
+      ...scope,
+      sequence: start + 1 + index,
+      type: &quot;item/completed&quot;,
+      data: {
+        item: {
+          type: &quot;fileChange&quot;,
+          id: turnId + &quot;-edit-&quot; + index,
+          status: &quot;completed&quot;,
+          approvalStatus: null,
+          changes: [{ path: FILE_PATH, kind: &quot;update&quot;, diff: &quot;&quot; }],
+        },
+      },
+    });
+  }
+  const end = start + edits + 1;
+  seedEvent(harness.deps, {
+    ...scope,
+    sequence: end,
+    type: &quot;turn/completed&quot;,
+    data: { status: &quot;completed&quot; },
+  });
+  return end;
+}
+
+function filePaths(rows: readonly TimelineRow[]): string[] {
+  return rows.flatMap((row) =&gt; {
+    if (row.kind === &quot;turn&quot;) return filePaths(row.children ?? []);
+    return row.kind === &quot;work&quot; &amp;&amp; row.workKind === &quot;file-change&quot;
+      ? [row.change.path]
+      : [];
+  });
+}
+
+async function okJson(harness: TestAppHarness, path: string) {
+  const response = await harness.app.request(path);
+  const body = await readJson(response);
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  return body;
+}
+
+async function readTimelinePage(
+  harness: TestAppHarness,
+  threadId: string,
+  cursor: TimelinePaginationCursor | null,
+) {
+  const query = new URLSearchParams({
+    includeNestedRows: &quot;true&quot;,
+    segmentLimit: &quot;1&quot;,
+  });
+  if (cursor !== null) {
+    query.set(&quot;beforeAnchorSeq&quot;, String(cursor.anchorSeq));
+    query.set(&quot;beforeAnchorId&quot;, cursor.anchorId);
+  }
+  return threadTimelineResponseSchema.parse(
+    await okJson(harness, &quot;/api/v1/threads/&quot; + threadId + &quot;/timeline?&quot; + query),
+  );
+}
+
+describe.each([&quot;rename&quot;, &quot;workspace move&quot;] as const)(
+  &quot;timeline paging after a %s&quot;,
+  (change) =&gt; {
+    async function updateMetadata(harness: TestAppHarness, fixture: Fixture) {
+      if (change === &quot;rename&quot;) {
+        const rename = await harness.app.request(
+          &quot;/api/v1/threads/&quot; + fixture.thread.id,
+          {
+            method: &quot;PATCH&quot;,
+            headers: { &quot;content-type&quot;: &quot;application/json&quot; },
+            body: JSON.stringify({ title: &quot;New thread title&quot; }),
+          },
+        );
+        expect(rename.status).toBe(200);
+        return;
+      }
+      recordProvisionedEnvironmentWorkspace(
+        harness.db,
+        harness.hub,
+        fixture.environment.id,
+        {
+          branchName: fixture.environment.branchName,
+          defaultBranch: fixture.environment.defaultBranch,
+          isGitRepo: true,
+          isWorktree: false,
+          path: WORKSPACE + &quot;-moved&quot;,
+        },
+      );
+    }
+
+    const expectedPath = change === &quot;rename&quot; ? &quot;src/example.ts&quot; : FILE_PATH;
+
+    it(&quot;reuses an older-page cursor and refreshes cached render metadata&quot;, async () =&gt; {
+      await withTestHarness(
+        {
+          featureFlags: {
+            ...defaultFeatureFlags,
+            timelineWindowEventBudget: 2,
+          },
+        },
+        async (harness) =&gt; {
+          const fixture = seedThreadFixture(harness, {
+            environment: { path: WORKSPACE },
+            thread: { providerId: &quot;codex&quot;, title: &quot;Original title&quot; },
+          });
+          const { id } = fixture.thread;
+          const end = seedFileEditTurn(harness, fixture, &quot;older&quot;, 1, 1);
+          const middleEnd = seedFileEditTurn(
+            harness,
+            fixture,
+            &quot;middle&quot;,
+            end + 1,
+            1,
+          );
+          seedFileEditTurn(harness, fixture, &quot;latest&quot;, middleEnd + 1, 1);
+
+          const latest = await readTimelinePage(harness, id, null);
+          const cursor = latest.timelinePage.olderCursor;
+          if (cursor === null)
+            throw new Error(&quot;Expected an older timeline page&quot;);
+          const older = await readTimelinePage(harness, id, cursor);
+          expect(filePaths(older.rows)).toEqual([&quot;src/example.ts&quot;]);
+
+          await updateMetadata(harness, fixture);
+
+          const continued = await readTimelinePage(harness, id, cursor);
+          expect(continued.rows.map((row) =&gt; row.id)).toEqual(
+            older.rows.map((row) =&gt; row.id),
+          );
+          expect(filePaths(continued.rows)).toEqual([expectedPath]);
+          expect(
+            filePaths((await readTimelinePage(harness, id, null)).rows),
+          ).toEqual([expectedPath]);
+        },
+      );
+    });
+
+    it(&quot;reuses a turn-details cursor and refreshes the cached projection&quot;, async () =&gt; {
+      await withTestHarness(async (harness) =&gt; {
+        const fixture = seedThreadFixture(harness, {
+          environment: { path: WORKSPACE },
+          thread: { providerId: &quot;codex&quot;, title: &quot;Original title&quot; },
+        });
+        const end = seedFileEditTurn(
+          harness,
+          fixture,
+          &quot;details&quot;,
+          1,
+          TIMELINE_TURN_DETAILS_PAGE_LEAF_LIMIT + 1,
+        );
+        const readDetails = async (cursor: string | null) =&gt; {
+          const query = new URLSearchParams({
+            turnId: &quot;details&quot;,
+            sourceSeqStart: &quot;1&quot;,
+            sourceSeqEnd: String(end),
+          });
+          if (cursor !== null) query.set(&quot;beforeCursor&quot;, cursor);
+          return timelineTurnSummaryDetailsResponseSchema.parse(
+            await okJson(
+              harness,
+              &quot;/api/v1/threads/&quot; +
+                fixture.thread.id +
+                &quot;/timeline/turn-summary-details?&quot; +
+                query,
+            ),
+          );
+        };
+        const { olderCursor } = await readDetails(null);
+        if (olderCursor === null)
+          throw new Error(&quot;Expected an older details page&quot;);
+        const older = await readDetails(olderCursor);
+        expect(filePaths(older.rows)).toEqual([&quot;src/example.ts&quot;]);
+
+        await updateMetadata(harness, fixture);
+
+        const continued = await readDetails(olderCursor);
+        expect(continued.rows.map((row) =&gt; row.id)).toEqual(
+          older.rows.map((row) =&gt; row.id),
+        );
+        expect(filePaths(continued.rows)).toEqual([expectedPath]);
+      });
+    });
+  },
+);
+</pre></details>
+<h2>5. Root cause</h2>
+<p>Both pagination surfaces include the thread title and workspace root in their cursor key, so a metadata-only change fails the snapshot’s surface comparison. The title and root appear directly in <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/server/src/services/threads/timeline.ts#L175-L204">the timeline cursor key</a>, which is passed to <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/server/src/services/threads/timeline.ts#L1509-L1517">the timeline snapshot validator</a>. The details path <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/server/src/services/threads/timeline.ts#L2494-L2539">builds a separate surface</a> with the same dependency and also uses it for its rendered projection cache.</p>
+<pre>if (snapshot.threadId !== thread.id || snapshot.surface !== surface) {
+  throw new Error("Stale snapshot");
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/server/src/services/threads/timeline-snapshot.ts#L36-L75">Snapshot validation</a> runs before paging and translates the mismatch into HTTP 400. Render caching is a separate concern: <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/server/src/services/threads/thread-timeline-windows.ts#L155-L171">timeline window revisions</a> already have a cache-specific surface, and <a href="https://github.com/get-bb/bb/blob/6b9250137326c5aa5888b6c80cc9c141cac286d6/apps/server/src/services/threads/timeline.ts#L2711-L2722">the details renderer</a> reads the current title and root to render rows.</p>
+<h2>6. Proposed fix</h2>
+<p>Separate cursor identity from rendered cache identity. Keep thread ID, bounds, and existing paging options in cursor validation, but keep the display title and workspace root in the timeline window and turn-details projection cache keys. Verify that replaying a saved cursor still returns the same rows and that a file path is recalculated against the updated workspace root even when that page had already been cached.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9371">#9371</a> is also about timeline paging, but covers repeat older-page fetches and UI flicker rather than rejection of a saved cursor.</p>
+<h2>8. Verification</h2>
+<p>The same agent repeated the command with the same test in a second clean worktree at <code>6b9250137326c5aa5888b6c80cc9c141cac286d6</code>, with a separate temporary test directory and no production modifications. The existing test on main took a new cursor after renaming, so it could not detect the stale-cursor failure. The replacement forces pagination in the fixture and explicitly replays the earlier cursor. Both runs with that fixture report the same four HTTP 400 failures.</p>
+<h2>9. Appendix</h2>
+<p>First run, verbatim test output excerpt:</p>
+<pre> FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a rename &gt; reuses an older-page cursor and refreshes cached render metadata
+ FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a workspace move &gt; reuses an older-page cursor and refreshes cached render metadata
+AssertionError: {&quot;code&quot;:&quot;invalid_request&quot;,&quot;message&quot;:&quot;Timeline pagination cursor is not valid or no longer available: beforeAnchorSeq and beforeAnchorId must be the timelinePage.olderCursor of a page of this thread's timeline, unchanged. Reload the latest page and page from its olderCursor&quot;}: expected 400 to be 200 // Object.is equality
+ FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a rename &gt; reuses a turn-details cursor and refreshes the cached projection
+ FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a workspace move &gt; reuses a turn-details cursor and refreshes the cached projection
+AssertionError: {&quot;code&quot;:&quot;invalid_request&quot;,&quot;message&quot;:&quot;Timeline pagination cursor is not valid or no longer available: beforeAnchorSeq and beforeAnchorId must be the timelinePage.olderCursor of a page of this thread's timeline, unchanged. Reload the latest page and page from its olderCursor&quot;}: expected 400 to be 200 // Object.is equality
+ Test Files  1 failed (1)
+      Tests  4 failed (4)</pre>
+<p>Second run, verbatim test output excerpt:</p>
+<pre> FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a rename &gt; reuses an older-page cursor and refreshes cached render metadata
+ FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a workspace move &gt; reuses an older-page cursor and refreshes cached render metadata
+AssertionError: {&quot;code&quot;:&quot;invalid_request&quot;,&quot;message&quot;:&quot;Timeline pagination cursor is not valid or no longer available: beforeAnchorSeq and beforeAnchorId must be the timelinePage.olderCursor of a page of this thread's timeline, unchanged. Reload the latest page and page from its olderCursor&quot;}: expected 400 to be 200 // Object.is equality
+ FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a rename &gt; reuses a turn-details cursor and refreshes the cached projection
+ FAIL  |@bb/server| test/public/public-thread-timeline-rename-cursor.test.ts &gt; timeline paging after a workspace move &gt; reuses a turn-details cursor and refreshes the cached projection
+AssertionError: {&quot;code&quot;:&quot;invalid_request&quot;,&quot;message&quot;:&quot;Timeline pagination cursor is not valid or no longer available: beforeAnchorSeq and beforeAnchorId must be the timelinePage.olderCursor of a page of this thread's timeline, unchanged. Reload the latest page and page from its olderCursor&quot;}: expected 400 to be 200 // Object.is equality
+ Test Files  1 failed (1)
+      Tests  4 failed (4)</pre>
+</main></body></html>
