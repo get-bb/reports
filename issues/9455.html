@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9455 A single failed removal keeps a deleted project waiting for its thread</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9455 · A single failed removal keeps a deleted project waiting for its thread</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium priority</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · host</span>
+    <a href="https://github.com/get-bb/bb/issues/9455">open on GitHub</a>
+    <span>2026-12-11 · base <code>fa3e6bc560</code></span>
+  </p>
+  <p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: <strong>high</strong></p>
+<h2>1. TL;DR</h2>
+<p>The host cannot unlink an artifact when its enclosing directory denies writes to its owner. The delete command fails each time because it never changes the directory mode. The server keeps the thread until storage deletion succeeds, and one remaining thread keeps the project and environment in the database. I reproduced the host failure directly and tested the project lifecycle separately using simulated host replies.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Read-only artifacts defeat repeated deletion.</td><td class="ok">Verified</td><td>Real command dispatch failed on unlink twice per checkout. The enclosing directory, not the file mode alone, matters.</td></tr>
+<tr><td>A transient nonempty-directory error escapes the command.</td><td class="ok">Verified</td><td>A one-shot injected ENOTEMPTY reached the caller without a retry.</td></tr>
+<tr><td>Failed commands leave a project pending.</td><td class="ok">Verified</td><td>Five failures, five blocked advances. Success allowed purge and removal of the project and environment.</td></tr>
+<tr><td>Specific macOS bundle behavior, incident duration and counts.</td><td class="unv">Unverified</td><td>No macOS filesystem or live installation. The server test advances explicitly rather than waiting for a timer.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07</code> · Linux x86_64 · Node 22.23.5 · pnpm 12.26.0 · Vitest 5.1.2. No provider or live instance; no ports needed. Each run used new temporary directories and an isolated server test database.</p>
+<h2 id="repro">4. Minimal reproduction</h2>
+<ol><li>From a clean Linux checkout with the repository toolchain, prepare the base. Building the SDK first avoided a missing SDK output in a parallel build.</li></ol>
+<pre>git switch --detach fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre>
+<p>2. Save the following as <code>apps/host-daemon/src/owner-check.ts</code>. It invokes the same host command twice on a real directory. An open directory handle keeps the scratch area accessible after dropping root. The fixture is removed in the finally block except for the empty owner directory.</p>
+<pre>import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { dispatchCommand } from "./command-dispatch.js";
+import { RuntimeManager } from "./runtime-manager.js";
+import { makeDispatchOptions } from "../test/command/dispatch-helpers.js";
+
+const folder = await fs.mkdtemp("./owner-");
+const handle = await fs.open(folder);
+const root = "/proc/self/fd/" + handle.fd;
+if (process.getuid?.() === 0) {
+  await handle.chown(65534, 65534);
+  process.setuid(65534);
+}
+const threadId = "thr_cache";
+const storage = path.join(root, threadId);
+const pkg = path.join(storage, "cache", "pkg");
+await fs.mkdir(pkg, { recursive: true });
+await fs.writeFile(path.join(pkg, "manifest"), "contents", { mode: 0o444 });
+await fs.chmod(pkg, 0o555);
+const options = makeDispatchOptions({
+  runtimeManager: new RuntimeManager(),
+  threadStorageRootPath: root,
+});
+console.log("uid", process.getuid?.());
+try {
+  for (let i = 1; i &lt;= 2; i++) {
+    try {
+      await dispatchCommand(
+        { type: "thread.storage.delete", threadId, environmentId: "env_cache" },
+        options,
+      );
+      console.log("attempt", i, "completed");
+    } catch (error) {
+      console.log("attempt", i, String(error));
+    }
+  }
+  await assert.rejects(fs.stat(storage), { code: "ENOENT" });
+} finally {
+  await fs.chmod(pkg, 0o755).catch(() =&gt; {});
+  await fs.rm(storage, { recursive: true, force: true });
+  await handle.close();
+}
+</pre>
+<pre>(cd apps/host-daemon &amp;&amp; node --conditions=source --import tsx src/owner-check.ts)</pre>
+<p>Expected: both commands complete and the storage path is absent. Actual (exit 1, excerpt):</p>
+<pre>uid 65534
+attempt 1 Error: EACCES: permission denied, unlink '/proc/self/fd/18/thr_cache/cache/pkg/manifest'
+attempt 2 Error: EACCES: permission denied, unlink '/proc/self/fd/18/thr_cache/cache/pkg/manifest'
+
+AssertionError [ERR_ASSERTION]: Missing expected rejection.</pre>
+<p>3. Additional checks: save these files and run each command separately with a fresh temporary root. A privileged Vitest worker can bypass mode bits, so the owner check above is decisive for EACCES. The transient case injects only the first removal error; it does not simulate a macOS filesystem.</p>
+<details><summary>apps/host-daemon/src/thread-artifacts.test.ts</summary><pre>import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { makeDispatchOptions } from "../test/command/dispatch-helpers.js";
+import { dispatchCommand } from "./command-dispatch.js";
+import { RuntimeManager } from "./runtime-manager.js";
+
+it.each(["locked directory", "transient ENOTEMPTY"])(
+  "deletes thread artifacts despite a %s",
+  async (failure) =&gt; {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-artifacts-"));
+    const threadId = "thr_artifacts";
+    const target = path.join(root, threadId);
+    const nested = path.join(target, "cache", "package");
+    const rm = vi.spyOn(fs, "rm");
+    try {
+      await fs.mkdir(nested, { recursive: true });
+      await fs.writeFile(path.join(nested, "data"), "payload", { mode: 0o444 });
+      if (failure === "locked directory") {
+        await fs.chmod(nested, 0o555);
+      } else {
+        rm.mockRejectedValueOnce(
+          Object.assign(new Error("directory still populated"), {
+            code: "ENOTEMPTY",
+          }),
+        );
+      }
+      await dispatchCommand(
+        {
+          type: "thread.storage.delete",
+          threadId,
+          environmentId: "env_artifacts",
+        },
+        makeDispatchOptions({
+          runtimeManager: new RuntimeManager(),
+          threadStorageRootPath: root,
+        }),
+      );
+      await expect(fs.lstat(target)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      rm.mockRestore();
+      await fs.chmod(nested, 0o755).catch(() =&gt; {});
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  },
+);
+</pre></details>
+<details><summary>apps/server/test/public/storage-stall.test.ts</summary><pre>import { getThread, getProject, getEnvironment } from "@bb/db";
+import { expect, it } from "vitest";
+import {
+  beginProjectDeletion,
+  advanceProjectDeletion,
+} from "../../src/services/projects/project-deletion.js";
+import {
+  reportQueuedCommandError,
+  reportQueuedCommandSuccess,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
+import {
+  seedHostSession,
+  seedProjectWithSource,
+  seedEnvironment,
+  seedThread,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+import { runThreadPurges } from "../helpers/thread-purges.js";
+
+it("retains project and environment after repeated failures until storage succeeds", async () =&gt; {
+  await withTestHarness(async (h) =&gt; {
+    const { host } = seedHostSession(h.deps);
+    const { project } = seedProjectWithSource(h.deps, { hostId: host.id });
+    const args = { projectId: project.id };
+    const env = seedEnvironment(h.deps, { ...args, hostId: host.id });
+    const thread = seedThread(h.deps, {
+      ...args,
+      environmentId: env.id,
+      status: "idle",
+    });
+    const next = () =&gt;
+      waitForQueuedCommand(
+        h,
+        ({ command }) =&gt;
+          command.type === "thread.storage.delete" &amp;&amp;
+          command.threadId === thread.id,
+      );
+    beginProjectDeletion(h.deps, args);
+    for (let attempt = 0; attempt &lt; 5; attempt++) {
+      await reportQueuedCommandError(h, await next(), {
+        errorCode: "command_failed",
+        errorMessage: "EACCES",
+      });
+      await runThreadPurges(h.deps);
+      expect(getThread(h.db, thread.id)?.storageDeletedAt).toBeNull();
+      expect(await advanceProjectDeletion(h.deps, args)).toBe(false);
+      expect(getProject(h.db, project.id)).not.toBeNull();
+      expect(getEnvironment(h.db, env.id)).not.toBeNull();
+    }
+    await reportQueuedCommandSuccess(h, await next(), {
+      providerCheckpointId: null,
+    });
+    await runThreadPurges(h.deps);
+    expect(await advanceProjectDeletion(h.deps, args)).toBe(true);
+    expect(getProject(h.db, project.id)).toBeNull();
+    expect(getEnvironment(h.db, env.id)).toBeNull();
+  });
+});
+</pre></details>
+<pre>(cd apps/host-daemon &amp;&amp; TMPDIR=$(mktemp -d "$PWD/tmp.XXXXXXXX") setpriv --bounding-set=-dac_override,-dac_read_search pnpm exec vitest run src/thread-artifacts.test.ts)
+(cd apps/server &amp;&amp; TMPDIR=$(mktemp -d "$PWD/tmp.XXXXXXXX") pnpm exec vitest run test/public/storage-stall.test.ts)</pre>
+<p>Expected: host removes the target despite a single transient error. Actual: it throws. The server characterization test should pass when failures retain rows and success releases them. Actual (excerpts):</p>
+<pre>Error: directory still populated
+Tests  1 failed | 1 passed (2)
+
+Tests  1 passed (1)</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/apps/host-daemon/src/command-dispatch.ts#L477-L481">Command dispatch (477–481)</a> waits for runtime stop and storage removal before returning success. <a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/apps/host-daemon/src/command-handlers/thread.ts#L62-L73">The host handler (62–73)</a> checks containment and stops processes under the path, then runs just:</p>
+<pre>await fs.rm(storagePath, { recursive: true, force: true });</pre>
+<p>Force tolerates an absent target, not missing permission to unlink a directory entry. Repeating the same operation on an unchanged 0555 directory fails again. There is also no retry budget here for ENOTEMPTY.</p>
+<p><a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/apps/server/src/services/threads/thread-lifecycle.ts#L484-L506">Result settlement (484–506)</a> returns early on a failed report, before marking storage deleted. <a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/apps/server/src/services/threads/thread-lifecycle.ts#L1194-L1204">Thread finalization (1194–1204)</a> enforces the corresponding purge prerequisite:</p>
+<pre>if (thread.environmentId !== null &amp;&amp; thread.storageDeletedAt === null) {
+  return;
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/apps/server/src/services/system/periodic-sweeps.ts#L442-L467">The finalization sweep (442–467)</a> requests another delete while that timestamp is null. <a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/apps/server/src/services/projects/project-deletion.ts#L132-L183">Project deletion (132–183)</a> returns <code>false</code> at <code>hasProjectThreads</code> before environment removal. There is no attempt limit in this path. The test demonstrates a repeatable cycle, not an observation of infinite time.</p>
+<h2>6. Proposed fix</h2>
+<p>Use <a href="https://github.com/get-bb/bb/blob/fa3e6bc560ad06e2f02e68b5a1e45b2ac0816f07/packages/environment-provider-host/src/remove-tree.ts#L12-L34">removeTree (12–34)</a> after process cleanup. It repairs owner permissions on directories rather than modifying files or following directory symlinks. Its built-in retries are Windows-only. Add a short, bounded host retry for transient ENOTEMPTY on other platforms. Propagate persistent errors: abandoning unremoved storage would change the server’s cleanup guarantee and needs a separate policy decision.</p>
+<h2>7. Verification</h2>
+<p>I used a second clean detached worktree at the same full SHA, repeated the frozen install and builds (78 tasks succeeded in each checkout), and ran all three commands above with fresh fixtures. I compared the test files and linked production sources between trees. Both owner attempts again failed on unlink, the injected host case again failed, and the server test passed through five errors and one success. No finding changed. The UID 0 permission test alone passed in both runs despite the requested capability drop; it is not counted as proof of recovery.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8318">#8318</a> concerns workspace removal; <a href="https://github.com/get-bb/bb/issues/7337">#7337</a> concerns repeated deletion. Here the host has not reported success even once. No linked open PR was found at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>History checks: <code>git log -S 'thread.storage.delete' -- apps/host-daemon/src/command-handlers/thread.ts</code> and <code>git log -- packages/environment-provider-host/src/remove-tree.ts</code>. The host path dates to <code>ae3ce8c685</code>; the shared helper gained Windows retries in <code>0f8cac299e</code>. All tests above were written from trusted source. Issue text, suggested commands and links were treated as untrusted evidence, not executed.</p>
+</main></body></html>
