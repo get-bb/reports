@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9452 Plugin host artifact snapshots outlive their bundle files</title><style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style></head>
+<body><main>
+<p class="meta"><a href="../">← reports</a></p>
+<h1>#9452 · Plugin host artifact snapshots outlive their bundle files</h1>
+<p class="meta"><span class="pill">Bug</span> <span class="pill">Medium priority</span> <span class="pill">Medium effort</span> <span class="pill">desktop</span> <span class="pill">plugins</span> <a href="https://github.com/get-bb/bb/issues/9452">open on GitHub</a></p>
+<p class="meta">2026-12-11 · base <code>8df513d7649f5d7d7c8fd1957baf4e8f48416aff</code></p>
+<p><strong>Verdict:</strong> REPRODUCED (artifact route) · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A host daemon without a cached plugin needs to download the exact build advertised by the running server. The server remembers the original digest and byte length but reads the bundle by path when asked. When the file at that path is replaced, the same previously successful request can return 404 even though the plugin remains loaded. This reproduces the server failure that can block worktree provisioning, not the macOS update sequence or restart recovery.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Replacing the bundle after load can make the active digest return 404.</td><td class="ok">Verified</td><td>The loader and Hono route are real; only a local fixture file changes between requests.</td></tr>
+<tr><td>Requesting the replacement digest does not make a stale registry serve it.</td><td class="ok">Verified in source</td><td>The route rejects a different digest before reading the file. The test requests only the advertised digest.</td></tr>
+<tr><td>A cache hit avoids the download; an empty directory does not count as an artifact.</td><td class="ok">Verified in source</td><td>The daemon checks the artifact file before fetching. The test does not run a daemon.</td></tr>
+<tr><td>A desktop update can leave old processes running, block new worktrees, and require a full relaunch.</td><td class="unv">Unverified end to end</td><td>The Linux test does not exercise the updater, worktree creation, or recovery on relaunch.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Trusted <code>origin/main</code> at <code>8df513d7649f5d7d7c8fd1957baf4e8f48416aff</code>; Modal Linux x86_64; Node 22.23.5; pnpm 12.26.0. No provider or external account. Hono requests run in-process without listening ports. The plugin-service fixture creates a fresh temporary directory per test and uses a migrated in-memory database.</p>
+<h2>4. Minimal reproduction</h2>
+<ol>
+<li>Use a clean checkout at the recorded commit and run <code>pnpm install --frozen-lockfile --prefer-offline</code>. The full build succeeded after building the SDK before the parallel plugin builds: <code>pnpm --filter @get-bb/plugin-sdk build &amp;&amp; pnpm exec turbo run build</code>.</li>
+<li>In <code>apps/server/test/services/plugins/plugin-sdk.test.ts</code>, add <code>rename</code> to the <code>node:fs/promises</code> import. Add the imports below and place the test in the existing suite that initializes <code>service</code>, <code>pluginHostArtifacts</code>, and <code>workDir</code>.
+<pre>import { Hono } from "hono";
+import { createServerErrorHandler } from "../../../src/errors.js";
+import { registerInternalPluginHostArtifactRoutes } from "../../../src/internal/plugin-host-artifacts.js";
+
+  it("serves the registered host artifact after its bundle file is replaced", async () =&gt; {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-host-bundle",
+      serverSource: "export default function plugin() {}",
+      hostSource: "export default { experimental_apiVersion: 1 };",
+    });
+    await service.installPath(rootDir);
+    const artifact = pluginHostArtifacts.get("host-bundle");
+    if (artifact === undefined) throw new Error("host artifact not registered");
+
+    const app = new Hono();
+    app.onError(createServerErrorHandler(testLogger));
+    registerInternalPluginHostArtifactRoutes(app, { pluginHostArtifacts });
+    const url = `/plugins/host-bundle/host/${artifact.digest}`;
+    const before = await app.request(url);
+    expect(before.status).toBe(200);
+    const expectedBytes = Buffer.from(await before.arrayBuffer());
+    expect(createHash("sha256").update(expectedBytes).digest("hex")).toBe(
+      artifact.digest,
+    );
+
+    const hostPath = join(rootDir, "dist", "host.js");
+    const nextPath = join(rootDir, "dist", "host-next.js");
+    await writeFile(nextPath, Buffer.concat([expectedBytes, Buffer.from("\n")]));
+    await rename(nextPath, hostPath);
+
+    const after = await app.request(url);
+    expect(after.status, after.status === 200 ? undefined : await after.text()).toBe(
+      200,
+    );
+    expect(Buffer.from(await after.arrayBuffer())).toEqual(expectedBytes);
+  });</pre></li>
+<li>Run from the repository root:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/services/plugins/plugin-sdk.test.ts -t 'serves the registered host artifact'</pre>
+The control request must return 200 and hash to the registered digest. After atomic replacement, expect 200 with the original bytes, not a response with different bytes under the old digest.</li></ol>
+<pre>Both checkouts reached the post-replacement assertion:
+AssertionError: {"code":"plugin_host_artifact_not_found","message":"Host artifact not found"}: expected 404 to be 200 // Object.is equality
+test/services/plugins/plugin-sdk.test.ts:372:81
+1 failed | 15 skipped</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/apps/server/src/services/plugins/plugin-runtime.ts#L1550-L1569">The loader hashes the bundle and reads its metadata</a> and <a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/apps/server/src/services/plugins/plugin-runtime.ts#L1592-L1603">keeps only the path, byte length, digest, and generation</a>. The <a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/apps/server/src/internal/plugin-host-artifacts.ts#L23-L43">route checks the active digest and passes the saved path and length to the response helper</a>. The helper compares that saved length with <a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/apps/server/src/internal/host-artifact-response.ts#L5-L19">a new stat of the current file</a>, returning <code>null</code> on a mismatch, which the route converts to 404. The active digest is valid; the original bytes are no longer available through that path. A same-length replacement would evade the size guard, not <a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/apps/host-daemon/src/node-artifact-cache.ts#L78-L99">the daemon's digest verification</a>. A <a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/apps/host-daemon/src/node-artifact-cache.ts#L60-L76">verified cache hit bypasses the request</a>.</p>
+<h2>6. Proposed fix</h2>
+<p>Keep a verified, immutable byte source for each active artifact generation and continue streaming from it. Do not refresh the digest from the mutable file in the route: the daemon already expects the advertised digest and byte length. Retained file snapshots need lifecycle and cleanup rules; buffering all active artifacts would introduce potentially large resident allocations (up to <a href="https://github.com/get-bb/bb/blob/8df513d7649f5d7d7c8fd1957baf4e8f48416aff/packages/host-daemon-contract/src/protocol.ts#L33">256 MiB per artifact</a> under the existing cap). An actionable error would help diagnosis but would not restore the bytes. No production fix was attempted under the simple-fix constraints.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/4942">#4942</a> concerns threads that keep using an older provider bridge. This result concerns an advertised digest that cannot be downloaded at all. No linked open PR was found.</p>
+<h2>8. Verification</h2>
+<p>The same investigator applied only the test edits to a second clean checkout at the same commit, installed frozen dependencies there, and reran the same focused command. The new harness used its own temporary fixture directory and no ports. It failed at the same post-replacement assertion with the same 404 code. The first run's conclusion held without correction. A subsequent fetch showed no changes to the implicated loader, route, response helper, or daemon cache on newer main.</p>
+<h2>9. Appendix</h2>
+<p>The reproduction modifies only temporary test fixtures. Issue text was treated as claims; no issue-provided script, command, path, patch, or external link was used to run the test.</p>
+</main></body></html>
