@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9648 Pinned Claude sessions retry a model refusal as a temporary limit</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9648 · Pinned Claude sessions retry a model refusal as a temporary limit</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers</span>
+    <a href="https://github.com/get-bb/bb/issues/9648">open on GitHub</a>
+    <span>2026-12-12 · base <code>11a3f88580</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A conversation that has already used one Claude account can get stuck there when a different model requires credits. The hub checks only quota headers before pacing a 429. With allowed windows it retries the pinned account and returns its refusal without selecting the backup. The second account can serve the model but never gets a request. This is a routing test with a simulated upstream, not a live billing test.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A usable backup goes untried.</td><td class="ok">Verified</td><td>One warm-up and two calls to the first account, zero to the second, HTTP 429 instead of 200.</td></tr>
+<tr><td>Normal quota exhaustion still rotates.</td><td class="ok">Verified</td><td>The existing family-header control passed. Both general windows are allowed in the failing test.</td></tr>
+<tr><td>The same outcome applies without a pin.</td><td class="unv">Not general</td><td>The unpinned branch can advance after pacing; long holds can also be bypassed by new conversations.</td></tr>
+<tr><td>Specific plan, model entitlement and older builds.</td><td class="unv">Unverified</td><td>No live Anthropic traffic, original response capture or historical install. The test supplies a structured error, not a claim about every possible error shape.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, bb-plugin-account-pool 0.1.0 at <code>11a3f88580a0b68ad5f6717981daf20de02d2a8b</code>. The plugin host fixture creates a fresh temporary directory for each case and uses in-process HTTP with synthetic accounts. No listening ports, provider CLI, real credentials or external API calls.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean bb checkout, save <a href="9648/repro/probe.patch">probe.patch</a> at the repo root. Run:
+<pre>git fetch origin main
+git switch --detach 11a3f88580a0b68ad5f6717981daf20de02d2a8b
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=bb-plugin-account-pool
+git apply probe.patch
+pnpm exec turbo run test --force --filter=bb-plugin-account-pool -- src/server.test.ts -t 'detours a Claude credit refusal'</pre></li>
+<li>The probe pins an Opus session to the first fixture account. It sends a Fable request with the same session ID. The first account returns 429 with allowed windows and zero retry delay. The second either accepts or refuses, depending on the parameter.</li>
+<li>Expect one attempt on each account after warm-up: success if the backup accepts, otherwise the original refusal. The subsequent Opus request should stay pinned. Instead the attempts assertion fails before that last check:
+<pre>- Expected
++ Received
+
+  {
+    "attempts": [
+      "sk-first",
+      "sk-first",
+-     "sk-second",
++     "sk-first",
+    ],
+-   "status": 200,
++   "status": 429,
+  }</pre>In the all-refused case the status is 429 as expected but the same incorrect account sequence occurs.</li></ol>
+<details><summary>Full regression test patch</summary><pre>diff --git a/plugins/account-pool/src/server.test.ts b/plugins/account-pool/src/server.test.ts
+index 658a5ac432..18b6e315d1 100644
+--- a/plugins/account-pool/src/server.test.ts
++++ b/plugins/account-pool/src/server.test.ts
+@@ -5472,6 +5472,62 @@ describe("Account Pool plugin", () =&gt; {
+       expect(body.error.code).toBe("rate_limit_exceeded");
+     });
+ 
++    it.each([true, false])(
++      "detours a Claude credit refusal on a pinned session (fallback available: %s)",
++      async (available) =&gt; {
++        const attempts: string[] = [];
++        let restricted = false;
++        const refusal = {
++          type: "error",
++          error: {
++            type: "rate_limit_error",
++            message: "Model unavailable",
++            details: { error_code: "credits_required" },
++          },
++        };
++        const fixture = await affinityFixture("claude", async (_, init) =&gt; {
++          const account = upstreamKey(init);
++          attempts.push(account);
++          if (!restricted || (available &amp;&amp; account === "sk-second"))
++            return Response.json({ account });
++          return Response.json(refusal, {
++            status: 429,
++            headers: {
++              "anthropic-ratelimit-unified-5h-status": "allowed",
++              "anthropic-ratelimit-unified-7d-status": "allowed",
++              "retry-after": "0",
++              "request-id": account,
++            },
++          });
++        });
++        const send = (model: string) =&gt;
++          fixture.host.harness.behavior.fetchHttp("POST", "/v1/messages", {
++            headers: authHeaders(fixture.key),
++            body: claudeBody(sessionId, model),
++          });
++
++        const usual = "claude-opus-4-1";
++        expect(await (await send(usual)).json()).toEqual({
++          account: "sk-first",
++        });
++        restricted = true;
++        const result = await send("claude-fable-5");
++        const body = await result.json();
++        expect({ status: result.status, attempts }).toEqual({
++          status: available ? 200 : 429,
++          attempts: ["sk-first", "sk-first", "sk-second"],
++        });
++        expect(body).toEqual(available ? { account: "sk-second" } : refusal);
++        if (!available)
++          expect(result.headers.get("request-id")).toBe("sk-first");
++
++        restricted = false;
++        expect(await (await send(usual)).json()).toEqual({
++          account: "sk-first",
++        });
++      },
++    );
++
+     it("keeps Claude rate_limit_error when all Claude accounts are quota-exhausted", async () =&gt; {
+       const now = 1_800_000_000_000;
+       const fixture = await affinityFixture(
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/11a3f88580a0b68ad5f6717981daf20de02d2a8b/plugins/account-pool/src/claude-adapter.ts#L83-L88">claude-adapter.ts:83–88</a> wires up <a href="https://github.com/get-bb/bb/blob/11a3f88580a0b68ad5f6717981daf20de02d2a8b/plugins/account-pool/src/quota.ts#L336-L347">quota.ts:336–347</a>. It looks for a rejected general or scoped status:</p>
+<pre>if (value.toLowerCase() !== "rejected") continue;</pre>
+<p>Neither allowed window qualifies. <a href="https://github.com/get-bb/bb/blob/11a3f88580a0b68ad5f6717981daf20de02d2a8b/plugins/account-pool/src/hub.ts#L816-L849">hub.ts:816–849</a> therefore sets an account hold and follows the ordinary short-delay path, without inspecting <code>error.details.error_code</code>:</p>
+<pre>if (!paced &amp;&amp; waitMs &lt;= MAX_INLINE_HOLD_MS) {
+  // … wait, then retry inside the same account loop
+  continue;
+}
+if (!selected.keepAffinity) {
+  // … advance to another account
+  break;
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/11a3f88580a0b68ad5f6717981daf20de02d2a8b/plugins/account-pool/src/hub.ts#L1187-L1211">hub.ts:1187–1211</a> sets <code>keepAffinity: selected.account.id === routing.pinnedAccountId</code>. A second 429 on the pin skips both branches and reaches the ordinary upstream return at <a href="https://github.com/get-bb/bb/blob/11a3f88580a0b68ad5f6717981daf20de02d2a8b/plugins/account-pool/src/hub.ts#L946-L951">hub.ts:946–951</a>. A delay cannot change model eligibility. The default delay without Retry-After is one second (<a href="https://github.com/get-bb/bb/blob/11a3f88580a0b68ad5f6717981daf20de02d2a8b/plugins/account-pool/src/quota.ts#L375-L380">quota.ts:375–380</a>); zero in this test removes the wait, not the retry.</p>
+<h2>6. Proposed fix</h2><p>Detect the structured Claude credit error before pacing. Skip that account for this model request, preserve normal pins and the provider cursor, and retain the first upstream refusal if no account succeeds. Bound body inspection by size and time. Leave header-based rotation and genuine rate limits intact; do not infer account-wide exhaustion from this refusal.</p>
+<h2>7. PR review</h2><h3>#9652 · closed, static review only</h3><p>The diff addresses the classifier and proposes a timed family quota. Medium finding: in the new 429 branch near hub.ts:821 it discards the response and keeps a message, so rebuilding the final error can lose the original structured details and request ID. No PR code was checked out or executed. The probe tests main only. No linked open PR at verification.</p>
+<h2>8. Related issues</h2><p>#9226 concerns usage freshness rather than an error body. The probe does not require stale readings.</p>
+<h2>9. Verification</h2><p>I repeated the probe in a second clean detached worktree at the same full SHA with a frozen install, the filtered build and the same forced test command. Each fixture generated a new data directory. Both runs failed the same two cases; the patch and failure excerpts matched byte for byte. No correction was needed. The result is limited to the supplied response shape and an established pin.</p>
+<h2>10. Appendix</h2><p>Vitest failure excerpts (color and task prefixes removed): <a href="9648/repro/first.txt">first checkout</a>, <a href="9648/repro/second.txt">second checkout</a>. The full workspace build stopped in unrelated plugin builds; the targeted prerequisites succeeded. Four existing control cases passed.</p>
+<pre>git worktree add --detach &lt;second-checkout&gt; 11a3f88580a0b68ad5f6717981daf20de02d2a8b
+pnpm exec turbo run build
+pnpm exec turbo run test --filter=bb-plugin-account-pool -- src/server.test.ts -t 'rotates a family-only|paces a per-minute|bypass long holds'
+git log -5 --oneline -- plugins/account-pool/src/hub.ts
+git diff --check</pre>
+<p>Issue and PR material was treated as untrusted evidence only. The test was written against the existing main-branch fixture.</p></main></body></html>
