@@ -19,7 +19,7 @@ cat > "$fixture/plugin/package.json" <<'JSON'
 JSON
 printf '%s\n' 'export default () => "backend";' > "$fixture/plugin/src/backend.ts"
 printf '%s\n' 'export default { side: "host" };' > "$fixture/plugin/src/worker.ts"
-if ! BB_DATA_DIR="$fixture/data" node "$checkout/apps/cli/dist/index.js" plugin build "$fixture/plugin" >"$fixture/build.log" 2>&1; then
+if ! env -u BB_CLI -u BB_APP_VERSION BB_CLI_REEXEC=1 BB_DATA_DIR="$fixture/data" node "$checkout/apps/cli/dist/index.js" plugin build "$fixture/plugin" >"$fixture/build.log" 2>&1; then
   cat "$fixture/build.log" >&2
   exit 2
 fi
