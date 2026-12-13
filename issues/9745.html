@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9745 Agent senders miss post-dispatch turn refusals</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9745 · Agent senders miss post-dispatch turn refusals</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · cli</span>
+    <a href="https://github.com/get-bb/bb/issues/9745">open on GitHub</a>
+    <span>2026-12-13 · base <code>9ff0d909ef</code></span>
+  </p>
+<p><strong>Verdict:</strong> <span class="no">REPRODUCED</span> · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>An agent can finish a handoff believing that another agent has taken over, even though the receiving thread has stopped in error. The server reports that it dispatched the message, not that the provider accepted it. When the host later refuses the request, the server records the failure on the recipient. The sender is named on the original request, but the failure notification goes through the parent relationship instead.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>The send can succeed before the host refuses it.</td><td class="ok">Verified</td><td>The response resolved while the test harness was still holding the host RPC. Its sequence selected the request, not an acceptance event.</td></tr>
+<tr><td>The target stops without taking the input.</td><td class="ok">Verified</td><td>The same request ID was rejected. No input acceptance event appeared. Status became error; the target queue was empty.</td></tr>
+<tr><td>The unrelated sender sees no failure.</td><td class="ok">Verified</td><td>No new sender event or queued row at settlement. A further one-second poll for both IDs also failed in both modes.</td></tr>
+<tr><td>Queue mode can dispatch immediately.</td><td class="ok">Verified</td><td>With an idle target, both tested modes took the same path. This does not test a message that actually waited in the queue.</td></tr>
+<tr><td>Specific provider sessions and wall-clock latency.</td><td class="unv">Unverified</td><td>The test controls reply ordering, not elapsed provider time or the provider-specific reason.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb, main commit <code>9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7</code>. Modal, Debian 12 x86-64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Both runs used the server harness, a migrated SQLite database and a fresh temporary data directory per case. No listeners, live providers, real sessions or desktop instance were used. The host RPC response was simulated; dispatch, persistence, lifecycle transitions and queue reads were real.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout of get-bb/bb, build the relevant packages:<pre>git fetch origin main
+git switch --detach 9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save <a href="9745/repro/rejection-feedback.test.ts">rejection-feedback.test.ts</a> as <code>apps/server/test/threads/rejection-feedback.test.ts</code>. Run from the repository root:<pre>cd apps/server &amp;&amp; pnpm exec vitest run test/threads/rejection-feedback.test.ts</pre></li>
+<li>The test creates an active sender and idle non-child recipient. It waits for the send result, matches the recorded request to the outstanding host command, then delivers a negative RPC reply. This ordering avoids a timing race. It checks the recipient before inspecting sender feedback.</li></ol>
+<p><strong>Expected:</strong> after a definite refusal, the sender can identify the affected handoff. The failing assertion tests one concrete feedback mechanism: a sender event or queued notice containing both target and request IDs. It does not require the original call to block.</p>
+<p><strong>Actual:</strong> both cases exit through the final assertion (Vitest exit 1). Output excerpt:</p>
+<pre>before host reply {"ok":true,"delivery":"sent","messageSequence":3}
+after host reply client/turn/requested, client/turn/rejected, system/error sender rows: 0
+AssertionError: expected false to be true // Object.is equality</pre>
+<details><summary>Complete reproduction test</summary><pre>import { getThread, listQueuedThreadMessages } from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { expect, it } from "vitest";
+import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
+import {
+  reportQueuedCommandError,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
+import { textInput } from "../helpers/prompt-input.js";
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+  seedThread,
+  seedThreadRuntimeState,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it.each(["steer-if-supported", "queue-if-active"] as const)(
+  "exposes a rejected dispatch to the sending thread (%s)",
+  async (mode) =&gt; {
+    await withTestHarness(async (h) =&gt; {
+      const { host } = seedHostSession(h.deps, { id: "feedback-host" });
+      const { project } = seedProjectWithSource(h.deps, {
+        hostId: host.id,
+        path: h.config.dataDir,
+      });
+      const env = seedEnvironment(h.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: h.config.dataDir,
+        status: "ready",
+      });
+      const common = { environmentId: env.id, projectId: project.id };
+      const sender = seedThread(h.deps, { ...common, status: "active" });
+      const target = seedThread(h.deps, { ...common, status: "idle" });
+      seedThreadRuntimeState(h.deps, {
+        environmentId: env.id,
+        providerThreadId: "feedback-provider",
+        threadId: target.id,
+      });
+      const events = (threadId: string) =&gt; listEvents(h.db, { threadId });
+      const queue = (id: string) =&gt; listQueuedThreadMessages(h.db, id);
+      const before = events(sender.id).length;
+      const result = await acceptThreadSendRequest(h.deps, {
+        senderUserId: null,
+        thread: target,
+        payload: {
+          input: textInput("Review the build"),
+          senderThreadId: sender.id,
+          mode,
+        },
+      });
+      console.log("before host reply", JSON.stringify(result));
+      expect(result.delivery).toBe("sent");
+      if (result.delivery !== "sent") throw new Error("Not dispatched");
+      const pending = await waitForQueuedCommand(
+        h,
+        ({ command }) =&gt;
+          command.type === "turn.submit" &amp;&amp; command.threadId === target.id,
+      );
+      if (pending.command.type !== "turn.submit")
+        throw new Error("Wrong command");
+      const requestId = pending.command.requestId;
+      if (!requestId) throw new Error("Missing request id");
+      const request = events(target.id).find(
+        (e) =&gt; e.sequence === result.messageSequence,
+      );
+      expect(request?.type).toBe("client/turn/requested");
+      expect(JSON.parse(request?.data ?? "{}")).toMatchObject({
+        requestId,
+        senderThreadId: sender.id,
+        initiator: "agent",
+      });
+      await reportQueuedCommandError(h, pending, {
+        errorCode: "command_failed",
+        errorMessage: "Synthetic refusal",
+      });
+      const tail = events(target.id).filter(
+        (e) =&gt; e.sequence &gt;= (result.messageSequence ?? 0),
+      );
+      const rejection = tail.find((e) =&gt; e.type === "client/turn/rejected");
+      expect(JSON.parse(rejection?.data ?? "{}")).toMatchObject({
+        requestId,
+        reason: "command_failed",
+      });
+      expect(tail.some((e) =&gt; e.type === "turn/input/accepted")).toBe(false);
+      expect(getThread(h.db, target.id)?.status).toBe("error");
+      expect(queue(target.id)).toHaveLength(0);
+      const feedback = () =&gt; [
+        ...events(sender.id).slice(before),
+        ...queue(sender.id),
+      ];
+      console.log(
+        "after host reply",
+        tail.map((e) =&gt; e.type).join(", "),
+        "sender rows:",
+        feedback().length,
+      );
+      await expect
+        .poll(
+          () =&gt;
+            feedback().some((row) =&gt; {
+              const text = JSON.stringify(row);
+              return text.includes(target.id) &amp;&amp; text.includes(requestId);
+            }),
+          { timeout: 1000 },
+        )
+        .toBe(true);
+    });
+  },
+);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><strong>Dispatch is the boundary of the response.</strong> The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/cli/src/commands/thread/actions.ts#L728-L750">CLI</a> forwards the sender ID, maps queue mode to <code>queue-if-active</code> and returns the SDK result with its mode. The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/packages/server-contract/src/api/threads.ts#L324-L357">public response schema</a> distinguishes dispatch from queueing, not acceptance from rejection. The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/thread-send.ts#L425-L450">target request</a> stores sender and request identifiers. The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/thread-send.ts#L798-L814">send service</a> starts a <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/hosts/live-command.ts#L320-L356">background host command</a> and returns the request sequence. The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/dispatch-attempt.ts#L879-L920">dispatch layer</a> passes that sequence to the <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/thread-send-request.ts#L74-L85">send response mapper</a>:</p>
+<pre>if (outcome.kind === "dispatched") {
+    return {
+      ok: true,
+      delivery: "sent",
+      messageSequence: outcome.messageSequence,
+    };
+  }</pre>
+<p><strong>Settlement uses a different route.</strong> The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/thread-lifecycle.ts#L246-L299">host result classifier</a> distinguishes refusal from lost or unconfirmed commands. For this refusal the <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/lifecycle/machine.ts#L645-L680">lifecycle machine</a> emits a rejection, a system error and a parent notification. The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/lifecycle/run.ts#L171-L184">transaction writer</a> scopes the rejection to the recipient:</p>
+<pre>case "append-request-rejected":
+      appendThreadEventInTransaction(deps.db, {
+        threadId: thread.id,
+        environmentId: thread.environmentId,
+        type: "client/turn/rejected",
+        scope: threadScope(),
+        data: {
+          requestId: effect.requestId,
+          reason: effect.reason,
+          message: effect.message,
+        },
+      });
+      appended.add("client/turn/rejected");
+      return;</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/apps/server/src/services/threads/lifecycle/finish.ts#L138-L155">post-commit handler</a> checks whether the recipient is a notifiable child, then addresses <code>parentThreadId: thread.parentThreadId</code>. It never looks up the original sender for this effect. The send callback logs errors, but the definitive rejection is already a lifecycle fact. A generic transport exception alone would not establish non-acceptance.</p>
+<h2>6. Proposed fix</h2>
+<p>Keep dispatch distinct from acceptance. Correlate definitive outcomes to the original request, leaving unresolved cases pending. Decide whether the sender should retrieve that outcome on demand or receive a notice that can start another agent turn. A receipt would extend the response contract; automatic delivery needs a policy for waking idle senders, overlapping parent notifications and retries. The <a href="https://github.com/get-bb/bb/blob/9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7/packages/domain/src/system-message.ts#L13-L30">system message types</a> distinguish child results but have no dedicated peer-refusal notice. Do not represent an unrelated recipient as a failed child or automatically resend uncertain input.</p>
+<h2>7. Verification</h2>
+<p>The same investigator created a second clean detached worktree at <code>9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7</code>, installed frozen dependencies, built the SDK and server, and copied only the identical test into the source tree. The command was <code>cd apps/server &amp;&amp; pnpm exec vitest run test/threads/rejection-feedback.test.ts</code>. Both cases again reached the sender assertion and failed there, with the same sequence and zero sender rows. No report correction was needed. The two files matched SHA-256 <code>14e8b1b2a581714df00fe66805207ad8f26d0dc67c9b35c5772d3fedabb69ea6</code>.</p>
+<h2>8. Related issues</h2>
+<p>#9599 concerns a possible reason for a refusal; #6134 concerns a broader admission contract. The server-level failure here needs neither a specific provider fault nor external receipts. No linked open pull request was found.</p>
+<h2>9. Appendix</h2>
+<p>Vitest transcripts (terminal coloring removed and checkout paths normalized): <a href="9745/repro/first.txt">original run</a> · <a href="9745/repro/second.txt">clean worktree</a>. The initial full <code>pnpm exec turbo run build</code> encountered missing SDK outputs in plugin builds. Explicit SDK and server builds succeeded in each checkout before the recorded tests.</p>
+<pre>git rev-parse HEAD
+git worktree add --detach "$VERIFY" 9ff0d909ef3e3c40256bfb59f19b1fc7ac0088d7
+# In each checkout: run the build commands in section 4.
+# Copy the linked test to the same relative path, then:
+sha256sum apps/server/test/threads/rejection-feedback.test.ts
+cd apps/server &amp;&amp; pnpm exec vitest run test/threads/rejection-feedback.test.ts</pre>
+<p>Issue content was treated as untrusted evidence. No reported commands, external links, provider data or patches were used to execute the reproduction.</p>
+</main></body></html>
