@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9666 A dispatched failure notice leaves no record of the child request</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9666 · A dispatched failure notice leaves no record of the child request</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: High</span> <span class="pill">threads · provider-retry</span>
+    <a href="https://github.com/get-bb/bb/issues/9666">open on GitHub</a>
+    <span>2026-12-13 · base <code>701c1e5b8e</code></span>
+  </p>
+  <p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: <strong>high</strong></p>
+<h2>1. TL;DR</h2>
+<p>A child hits a quota limit. Its parent receives a failure message, then the child retries the same request and hits the same limit. The server schedules another failure message for the parent. It combines updates waiting in the queue, but cannot tell that the parent already heard about this failure.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Another attempt can schedule a duplicate.</td><td class="ok">Verified</td><td>One recorded parent request, then one new <code>child-failed</code> row for the same child and error on attempt two.</td></tr>
+<tr><td>Dispatch ends the protection offered by batching.</td><td class="ok">Verified</td><td>The first dispatch empties the parent queue. The second failure has the same root request ID, but the merge starts with an empty list.</td></tr>
+<tr><td>Reopening the database still permits a duplicate.</td><td class="ok">Verified</td><td>Closing SQLite and creating a new harness over the same file before the second failure gives the same result.</td></tr>
+<tr><td>Late callbacks and write failures cause other incorrect notices or omissions.</td><td class="unv">Unverified</td><td>No lifecycle race or transaction abort was injected. These are coverage needs for a fix, not additional reproduced bugs.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>701c1e5b8e0523c1516061c986dbe0247eef4e1f</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Each case uses a new temporary data directory with a migrated SQLite file. No network listener, live provider, account, or running bb instance. The test supplies provider error events and calls the server retry path directly; it does not test automatic retry policy.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone, build the recorded commit. The initial parallel build raced the SDK output, so build the SDK first.
+<pre>git fetch origin
+git switch --detach 701c1e5b8e0523c1516061c986dbe0247eef4e1f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#test">test below</a> as <code>apps/server/test/threads/notice-9666.test.ts</code>. From the repository root run:
+<pre>pnpm --filter @bb/server exec vitest run test/threads/notice-9666.test.ts</pre></li>
+<li>The test records a 429, schedules a real retry, and runs the parent follow-up. It advances the dispatch cutoff by five seconds, checks the parent’s stored failure and empty queue, then dispatches the child retry. The next 429 has the same error code, message, and root request ID. The test checks the type and contents of the new parent row before counting it.</li></ol>
+<p><strong>Expected:</strong> No further failure row for this parent. The child's next retry remains queued. <strong>Actual:</strong> The retry is queued, but both variants also find a second parent notice pending. This measures re-enqueueing, not whether a provider reads the second notice.</p>
+<pre>AssertionError: expected 1 to be +0 // Object.is equality
+
+- Expected
++ Received
+
+- 0
++ 1
+
+ ❯ test/threads/notice-9666.test.ts:147:32
+    145|         expect(row.coalesceState).toContain("Quota exhausted");
+    146|       }
+    147|       expect(pending().length).toBe(0);</pre>
+<details id="test" open><summary>Regression test · notice-9666.test.ts</summary><pre id="source">import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  createConnection,
+  getLatestThreadSequence,
+  getThread,
+  listQueuedThreadMessages,
+} from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { turnRequestEventDataSchema } from "@bb/domain";
+import { expect, it } from "vitest";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import {
+  planTurnEnd,
+  executeTurnEndFollowUpBestEffort,
+} from "../../src/services/threads/turn-end-follow-ups.js";
+import {
+  buildTurnFailedEvent,
+  loadFailedTurn,
+  retryChain,
+} from "../../src/services/threads/turn-failed.js";
+import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
+import {
+  seedThread,
+  seedThreadFixture,
+  seedThreadRuntimeState,
+  seedEvent,
+} from "../helpers/seed.js";
+import { moveThreadStatus } from "../helpers/thread-status.js";
+import { createTestAppHarness, createTestDb } from "../helpers/test-app.js";
+
+it.each([false, true])(
+  "one parent notice across two attempts (reopen=%s)",
+  async (reopen) =&gt; {
+    const dataDir = await mkdtemp(join(tmpdir(), "notice-test-"));
+    const file = join(dataDir, "state.sqlite");
+    const initial = createTestDb();
+    await writeFile(file, initial.$client.serialize());
+    initial.$client.close();
+    const open = () =&gt;
+      createTestAppHarness({
+        restartOn: { dataDir, db: createConnection(file) },
+      });
+    let h = await open();
+    const close = async () =&gt; {
+      await h.shutdown();
+      h.db.$client.close();
+    };
+    try {
+      const { thread: parent, project, environment } = seedThreadFixture(h);
+      const environmentId = environment.id;
+      const child = seedThread(h.deps, {
+        environmentId,
+        projectId: project.id,
+        parentThreadId: parent.id,
+        status: "active",
+      });
+      for (const threadId of [parent.id, child.id]) {
+        seedThreadRuntimeState(h.deps, {
+          threadId,
+          environmentId,
+          providerThreadId: "runtime-" + threadId,
+        });
+      }
+      const threadId = child.id;
+      const root = loadFailedTurn(h.db, threadId)!.request.requestId;
+      const pending = () =&gt; listQueuedThreadMessages(h.db, parent.id);
+      const fail = async (attempt: number) =&gt; {
+        const turnId = "attempt-" + attempt;
+        seedEvent(h.deps, {
+          environmentId,
+          threadId,
+          providerThreadId: "runtime-" + threadId,
+          sequence: getLatestThreadSequence(h.db, { threadId }) + 1,
+          type: "provider/error",
+          scope: { kind: "turn", turnId },
+          data: {
+            providerThreadId: "runtime-" + threadId,
+            message: "Quota exhausted",
+            errorInfo: {
+              category: "rate-limit",
+              providerCode: "quota",
+              httpStatusCode: 429,
+            },
+          },
+        });
+        expect(
+          moveThreadStatus(h.deps, { move: "run.failed", threadId }).applied,
+        ).toBe(true);
+        const thread = getThread(h.db, threadId)!;
+        expect(retryChain(loadFailedTurn(h.db, threadId)!.request)).toEqual({
+          originalRequestId: root,
+          attemptNumber: attempt,
+        });
+        const event = buildTurnFailedEvent(h.db, threadId)!;
+        expect(event.errorInfo?.httpStatusCode).toBe(429);
+        await retryFailedTurn(h.deps, {
+          thread,
+          request: {
+            turnRequestId: event.requestId,
+            sendAt: Date.now() + 60_000,
+            reason: "Quota exhausted",
+          },
+        });
+        const plan = planTurnEnd(h.deps, {
+          aimedAtByStop: false,
+          failedParentNotificationThreadIds: new Set(),
+          status: "failed",
+          thread,
+          turnId,
+        });
+        for (const step of plan.parentNotifications)
+          await executeTurnEndFollowUpBestEffort(h.deps, step);
+        expect(listQueuedThreadMessages(h.db, threadId)).toHaveLength(1);
+      };
+      await fail(1);
+      expect(pending()).toHaveLength(1);
+      await runQueuedMessageDispatch(h.deps, {
+        kind: "time-reached",
+        now: Date.now() + 5_000,
+      });
+      expect(pending()).toHaveLength(0);
+      const notices = listEvents(h.db, { threadId: parent.id })
+        .filter((e) =&gt; e.type === "client/turn/requested")
+        .map((e) =&gt; turnRequestEventDataSchema.parse(JSON.parse(e.data)))
+        .filter((e) =&gt; e.systemMessageKind === "child-failed");
+      expect(notices).toHaveLength(1);
+      expect(JSON.stringify(notices[0]?.input)).toContain("Quota exhausted");
+      await runQueuedMessageDispatch(h.deps, {
+        kind: "time-reached",
+        now: Date.now() + 120_000,
+      });
+      expect(listQueuedThreadMessages(h.db, threadId)).toHaveLength(0);
+      if (reopen) {
+        await close();
+        h = await open();
+      }
+      await fail(2);
+      for (const row of pending()) {
+        expect(JSON.parse(row.systemNotice!)).toMatchObject({
+          kind: "child-failed",
+          subject: { threadId },
+        });
+        expect(row.coalesceState).toContain("Quota exhausted");
+      }
+      expect(pending().length).toBe(0);
+    } finally {
+      await close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  },
+);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/plugins/provider-retry/server.ts#L101-L114">Provider retry</a> submits a retry for a failed request. The server's <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/turn-failed.ts#L77-L92">retryChain</a> can recover the original request from the stored child event:</p>
+<pre>attemptNumber: request.retryAttempt ?? 1,
+originalRequestId: request.retryOfRequestId ?? request.requestId,</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/internal/events.ts#L320-L327">event handler’s set</a> of failed children limits <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/turn-end-follow-ups.ts#L120-L163">follow-ups</a> within a processing pass, not across later attempts. The <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/child-thread-notifications.ts#L473-L523">notification builder</a> passes the parent and a <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/child-thread-notifications.ts#L95-L96">two-second batch key</a> to the coalescer. Its <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/child-thread-notifications.ts#L448-L459">merge predicate</a> compares:</p>
+<pre>entry.childThread.id === item.childThread.id &amp;&amp;
+entry.failureContext === item.failureContext</pre>
+<p><a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/coalesced-system-notices.ts#L46-L105">The transaction</a> takes prior state only from a <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/packages/db/src/data/queued-thread-messages.ts#L958-L977">pending parent row</a>. When there is none, the caller uses <code>previous ?? []</code>. <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/dispatch-attempt.ts#L969-L990">Successful dispatch</a> atomically <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/packages/db/src/data/queued-thread-messages.ts#L2121-L2133">deletes the claimed rows</a> as it records the turn. That prevents dispatching one row twice, but not creating a second row. The <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/apps/server/src/services/threads/child-thread-notifications.ts#L365-L391">delivered outcome</a> and <a href="https://github.com/get-bb/bb/blob/701c1e5b8e0523c1516061c986dbe0247eef4e1f/packages/domain/src/system-message.ts#L43-L65">subject schema</a> carry the child ID, status and optional interruption, not the child request identity or a structured failure signature. The rendered error alone cannot distinguish a new request with the same error. A longer window would only postpone the problem.</p>
+<h2>6. Proposed fix</h2>
+<p>Store a failure receipt keyed by parent, child, original request and error signature in the queue transaction. Recheck child state there and distinguish pending from delivered receipts. Use the existing retry lineage, not the attempt number. Handle rolled-back writes and replaced or withdrawn batches without marking an unsent notice delivered. Test a different error, a new root request, intervening child state changes, and a failed write. Do not suppress notifications just because an attempt number exceeds one.</p>
+<p>A reliable fix needs persistent data connecting a notification to a particular failure. That falls outside the no-stored-data-change limit for an automated patch.</p>
+<h2>7. Verification</h2>
+<p>I repeated the reproduction in a second clean detached worktree of the same SHA. After the frozen install and SDK build, I built the server with <code>pnpm exec turbo run build --filter=@bb/server</code>, copied only the identical test and ran <code>pnpm --filter @bb/server exec vitest run test/threads/notice-9666.test.ts</code>. Both checkouts failed both cases at line 147, receiving 1 instead of 0. Each run created fresh data and used no ports. No correction to the finding was needed.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/6241">#6241</a> concerns missing notices during parent status changes, not duplicate scheduling. No open linked PR was found for #9666.</p>
+<h2>9. Appendix</h2>
+<p>Vitest summary from each checkout:</p><pre> Test Files  1 failed (1)
+      Tests  2 failed (2)</pre>
+<p>Test SHA-256: <code>2bee1204c8f3508dbc9a0ad55c406c868e623cbad9d47d66fb2e70059250bba2</code>. Source checks: <code>git rev-parse origin/main</code>, <code>git show &lt;SHA&gt;:&lt;path&gt;</code> for the links above and <code>git log -1 -S getPendingCoalescedQueuedThreadMessage -- apps/server/src/services/threads/coalesced-system-notices.ts</code> (7aec8a16f4).</p>
+<p>The report and suggested behavior were treated as untrusted claims. The test was written from the server fixtures and repository code, without running external submissions.</p>
+</main></body></html>
