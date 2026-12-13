@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9758 Dispatch attempts a request append after an idle thread is archived</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9758 · Dispatch attempts a request append after an idle thread is archived</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/9758">open on GitHub</a>
+    <span>2026-12-13 · base <code>eb6e4d0c40</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Archiving an idle thread while a send is being prepared changes the error the sender sees. Both the host and server paths attempt to append a request and then return <code>409 invalid_request</code> instead of identifying the archive. The lifecycle check rolls back that write. No request survived the transaction in either test.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Archiving need not change status.</td><td class="ok">Verified</td><td>The database row still says idle and now has an archive timestamp.</td></tr>
+<tr><td>The final checks miss that change.</td><td class="ok">Verified</td><td>A call-through spy sees one append per placement after the archive.</td></tr>
+<tr><td>A request could remain on the idle thread.</td><td>Not observed</td><td>Both event queries found zero persisted requests. The later lifecycle refusal aborted the transaction.</td></tr>
+<tr><td>A live provider starts work.</td><td class="unv">Unverified</td><td>No external provider or live desktop session was used.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb <code>eb6e4d0c4048454e495fd85f9660099b2be51883</code>, Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. The server harness creates a fresh temporary data directory and migrated SQLite database per case. It seeds a host session or installs the repository's echo server fixture. No listening ports or external provider versions apply.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a fresh bb checkout, check out the pinned commit and build the server:
+<pre>git switch --detach eb6e4d0c4048454e495fd85f9660099b2be51883
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save <a href="9758/repro/dispatch-archive.test.ts">dispatch-archive.test.ts</a> as <code>apps/server/test/threads/dispatch-archive.test.ts</code>. Run from the repository root:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/dispatch-archive.test.ts</pre></li>
+<li>The test calls the send service directly. It replaces only mention resolution to perform the real archive at a deterministic point. The append spy calls the original function. The final query checks committed events separately from append calls.</li></ol>
+<p><strong>Expected:</strong> 409 <code>thread_not_writable</code>, reason <code>archived</code>, zero append calls and zero persisted requests.</p>
+<p><strong>Actual:</strong> 409 <code>invalid_request</code>, one append call and zero persisted requests for each placement.</p>
+<pre>+     "code": "invalid_request",
+AssertionError: expected [ [ …(2) ] ] to have a length of +0 but got 1
++     "code": "invalid_request",
+      Tests  2 failed (2)</pre>
+<details><summary>Complete regression test</summary><pre>import { fileURLToPath } from "node:url";
+import { archiveThread, getThread } from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { PERSONAL_PROJECT_ID } from "@bb/domain";
+import { afterEach, expect, it, vi } from "vitest";
+import * as mentions from "../../src/services/plugins/plugin-mentions.js";
+import * as threadEvents from "../../src/services/threads/thread-events.js";
+import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
+import { textInput } from "../helpers/prompt-input.js";
+import { seedThread, seedThreadFixture } from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+afterEach(() =&gt; vi.restoreAllMocks());
+
+it.each(["host", "server"] as const)(
+  "refuses a direct %s send if the thread is archived during mention resolution",
+  async (placement) =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const { db, deps, hub } = harness;
+      if (placement === "server") {
+        const echo = await harness.pluginService.installPath(
+          fileURLToPath(
+            new URL(
+              "../fixtures/plugins/bb-plugin-echo-server",
+              import.meta.url,
+            ),
+          ),
+        );
+        expect(echo.status).toBe("running");
+      }
+      const thread =
+        placement === "server"
+          ? seedThread(deps, {
+              projectId: PERSONAL_PROJECT_ID,
+              providerId: "echo-server-placed",
+            })
+          : seedThreadFixture(harness).thread;
+
+      // Both paths await mention resolution after checking the thread snapshot.
+      vi.spyOn(
+        mentions,
+        "resolvePluginMentionContextInputs",
+      ).mockImplementationOnce(async () =&gt; {
+        archiveThread(db, hub, thread.id);
+        expect(getThread(db, thread.id)).toMatchObject({
+          status: "idle",
+          archivedAt: expect.any(Number),
+        });
+        return [];
+      });
+
+      const append = vi.spyOn(
+        threadEvents,
+        "appendPreparedClientTurnRequestedEventWithNotificationInTransaction",
+      );
+      const result = acceptThreadSendRequest(deps, {
+        senderUserId: null,
+        thread,
+        payload: {
+          input: textInput("follow-up"),
+          mode: "auto",
+          model: placement === "server" ? "echo-server-1" : "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+      });
+      await expect.soft(result).rejects.toMatchObject({
+        status: 409,
+        body: { code: "thread_not_writable", details: { reason: "archived" } },
+      });
+      expect.soft(append.mock.calls).toHaveLength(0);
+      const requests = listEvents(db, { threadId: thread.id }).filter(
+        (event) =&gt; event.type === "client/turn/requested",
+      );
+      expect(requests).toHaveLength(0);
+    });
+  },
+);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/thread-send-request.ts#L54-L80">An inline send</a> first passes the <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/dispatch-attempt.ts#L383-L394">writability check</a>. The <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/dispatch-attempt.ts#L579-L591">early snapshot check</a> includes <code>currentThread.archivedAt !== thread.archivedAt</code>. Then <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/thread-send.ts#L555-L579">host preparation</a> or <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/dispatch-attempt.ts#L789-L825">server preparation</a> awaits mention resolution. A concurrent <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/packages/db/src/data/threads.ts#L2823-L2841">archive</a> sets <code>{ archivedAt: now, updatedAt: now }</code> but does not update status.</p>
+<p>Both <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/dispatch-attempt.ts#L879-L916">host</a> and <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/dispatch-attempt.ts#L789-L825">server</a> transaction callbacks use the same narrower condition:</p>
+<pre>if (getThread(tx, thread.id)?.status !== thread.status) {
+  throw new DispatchThreadStatusChangedError();
+}</pre>
+<p>With idle on both sides, the check never triggers the <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/dispatch-attempt.ts#L934-L966">retry</a>. The <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/thread-send.ts#L421-L465">shared transaction</a> calls the preflight, writes the event, then invokes the queue callback. Both <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/thread-send.ts#L757-L799">host</a> and <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/server-placed-thread.ts#L258-L307">server</a> callbacks record the request in the lifecycle. That logic <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/lifecycle/run.ts#L81-L95">reads the archive flag</a> and <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/lifecycle/machine.ts#L908-L935">refuses the start</a>. The <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/thread-send.ts#L477-L503">generic 409</a> unwinds the transaction before handoff. This explains why simply counting committed events misses the defect.</p>
+<h2>6. Proposed fix</h2>
+<p>Share one transaction callback. Compare the archive timestamp as well as status before consuming claims or appending. On mismatch, take the existing retry path with the latest row so the <a href="https://github.com/get-bb/bb/blob/eb6e4d0c4048454e495fd85f9660099b2be51883/apps/server/src/services/threads/thread-send.ts#L194-L206">normal archive refusal</a> reaches the caller. Keep lifecycle validation as a backstop.</p>
+<h2>7. Related issues</h2><p><a href="https://github.com/get-bb/bb/issues/8262">#8262</a> concerns insertion into the queue. These cases send immediately, without a queue claim. No linked open pull request was found at investigation time.</p>
+<h2>8. Verification</h2>
+<p>I repeated the test in a second clean, detached Git worktree at <code>eb6e4d0c4048454e495fd85f9660099b2be51883</code> with its own frozen install, server build, fresh harness directories and databases. After confirming clean status, I added only the identical test (SHA-256 <code>5bb71ee1a3906792e25f9c1278f5f539614080d5ed91c7df8667915f6b74dcd7</code>). No network ports were needed.</p>
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/dispatch-archive.test.ts</pre>
+<p>Both cases failed again with the same error mismatch and single append call. The zero committed requests assertion passed. Direct Vitest in the second checkout gave the same result. No correction was required; the verdict covers the missed preflight, not a committed turn.</p>
+<h2>9. Appendix</h2>
+<p>Vitest failure output (color and task prefixes stripped): <a href="9758/repro/base.txt">first checkout</a> · <a href="9758/repro/verify.txt">second checkout</a>.</p>
+<p>The initial full build hit missing SDK output. Building the SDK before retrying resolved it (78/78 tasks). Additional checks beyond the minimal recipe:</p>
+<pre>git fetch origin
+git rev-parse origin/main
+git log -S DispatchThreadStatusChangedError -- apps/server/src/services/threads/dispatch-attempt.ts
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+git worktree add --detach ../verify eb6e4d0c4048454e495fd85f9660099b2be51883
+# In the second worktree: repeat the install, server build and test above.
+pnpm --dir apps/server exec vitest run test/threads/dispatch-archive.test.ts</pre>
+<p>Issue content was treated as untrusted evidence. No submitted code or linked branches were run. The regression was written against the server's own fixtures.</p>
+</main></body></html>
