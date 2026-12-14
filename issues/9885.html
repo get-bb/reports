@@ -32,98 +32,107 @@
   </p>
 <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
 <h2>1. TL;DR</h2>
-<p>A thread can be created successfully just as the plugin stops. The SDK then throws rather than returning its ID, so Automations records a failure and retries the same prompt. Meanwhile, the old sweep takes the next one-shot off the schedule even though it can no longer start it. In two checkouts, the replacement sweep produced a second dispatch of A and no dispatch of B.</p>
+<p>A thread can be created successfully just as the plugin stops. The SDK then throws rather than returning its ID, so Automations records a failure and retries the same prompt. Meanwhile, the old sweep takes the next one-shot off the schedule even though it can no longer start it. In two checkouts, the replacement sweep produced two daily dispatches in total and no one-shot dispatch.</p>
 <h2>2. Claims vs findings</h2>
 <table><tr><th>Case</th><th>Finding</th><th>Observed at the SDK boundary</th></tr>
 <tr><td>Recurring start</td><td>Verified</td><td>One successful response, a failed run with no ID, then another spawn with identical prompt at +30 seconds.</td></tr>
-<tr><td>Next due one-shot</td><td>Verified</td><td>Disabled, no next date, failed without a thread. No B spawn in either host.</td></tr>
+<tr><td>Next due one-shot</td><td>Verified</td><td>Disabled, no next date, failed without a thread. No one-shot spawn in either host.</td></tr>
 <tr><td>One-shot targeting a thread</td><td>Verified</td><td>The read returned an idle thread. Its ID was stored, but the send never reached the transport and the schedule was consumed.</td></tr>
-<tr><td>Manual start</td><td>Verified</td><td>One accepted spawn, failed run with no thread ID. No automatic retry of that manual start.</td></tr>
+<tr><td>Manual start</td><td>Verified</td><td>One accepted spawn, failed run with no thread ID. The scheduled date did not change.</td></tr>
 <tr><td>Live server restart or disable routes</td><td>Unverified here</td><td>The test controls reload timing in the plugin harness. It does not issue HTTP requests, run provider turns or kill a process.</td></tr></table>
 <h2>3. Environment</h2>
 <p>Public get-bb/bb, origin/main <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>, Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. Real Automations entry, SDK 0.6.324 scope and SQLite migrations. Each fake host uses fresh temporary storage retained across its reload. No listening ports, production data or provider credentials. Project, provider and thread transport are test doubles.</p>
 <h2>4. Minimal reproduction</h2>
-<ol><li>In a clean checkout of the commit above run:
-<pre>pnpm install --frozen-lockfile --prefer-offline
-pnpm exec turbo run build --filter=bb-plugin-automations...</pre></li>
-<li>Append the following TypeScript to <code>plugins/automations/src/server-harness.test.ts</code>, after the final describe block. The test reuses the file’s existing helpers. A and B are one second apart so their order is deterministic; both are overdue at the first tick.
-<details open><summary>Regression test</summary><pre id="test">
-it.each(["batch", "target", "manual"])("reload boundary: %s", async (mode) =&gt; {
+<ol><li>From the root of a clean checkout, prepare the pinned SDK runtime and plugin dependencies:
+<pre>git checkout --detach 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=bb-plugin-automations
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk</pre></li>
+<li>Append this block once to <code>plugins/automations/src/server-harness.test.ts</code> after the last describe block. It uses the existing harness helpers.
+<details id="regression" open><summary>Regression test: reload boundary</summary><pre id="test">
+it.each(["batch", "target", "manual"] as const)("reload boundary: %s", async (kind) =&gt; {
   vi.useFakeTimers({ toFake: ["Date"] });
-  const start = Date.parse("2026-01-01T00:00:00Z");
-  vi.setSystemTime(start);
+  const due = Date.parse("2026-04-01T09:00:00Z");
+  vi.setSystemTime(due - 60_000);
+  // Hooks run in reverse. Match the server: drain services before closing storage.
+  let drain = Promise.resolve();
+  const { harness: old } = await bootAutomationsPlugin(undefined, undefined, undefined, async (bb) =&gt; {
+    bb.onDispose(() =&gt; drain);
+    await plugin(bb);
+  });
+  const first = await createAgentAutomation(old, kind === "batch"
+    ? { name: "daily", trigger: { triggerType: "schedule", cron: "0 9 * * *", timezone: "UTC" } }
+    : { name: kind, targetThreadId: kind === "target" ? THREAD_ID : undefined });
+  vi.setSystemTime(due - 59_000);
+  const other = kind === "batch" ? await createAgentAutomation(old, {
+    name: "later", trigger: { triggerType: "once", runAt: due },
+  }) : undefined;
+
   const entered = Promise.withResolvers&lt;void&gt;();
-  const reply = Promise.withResolvers&lt;void&gt;();
-  let sweep: Promise&lt;void&gt; | undefined;
-  const { harness } = await bootAutomationsPlugin(
-    undefined, undefined, undefined, async (bb) =&gt; {
-      // LIFO: let the scoped plugin stop, then drain before SQLite closes.
-      bb.onDispose(async () =&gt; {
-        await sweep;
-        await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
-      });
-      await plugin(bb);
-      bb.onDispose(() =&gt; { setImmediate(() =&gt; reply.resolve()); });
-    },
-  );
-  const first = await createAgentAutomation(harness, {
-    name: "A",
-    ...(mode === "batch" ? {
-      trigger: { triggerType: "schedule" as const, cron: "1 0 * * *", timezone: "UTC" },
-    } : mode === "target" ? { targetThreadId: THREAD_ID } : {}),
-  });
-  const second = mode === "batch" ? await createAgentAutomation(harness, {
-    name: "B", trigger: { triggerType: "once", runAt: start + 61_000 },
-  }) : null;
-  const path = mode === "target" ? "threads.get" : "threads.spawn";
-  harness.sdk.stub(path, async () =&gt; {
-    entered.resolve();
-    await reply.promise;
-    return makeThreadResponse({
-      id: mode === "target" ? THREAD_ID : "thr_accepted",
-      archivedAt: null, deletedAt: null, status: "idle",
-    });
-  });
-  if (mode === "manual") {
-    await harness.callRpc("automations_run", {
-      projectId: PROJECT_ID, automationId: first.id,
+  const release = Promise.withResolvers&lt;void&gt;();
+  const accepted: string[] = [];
+  const prompts: string[] = [];
+  if (kind === "target") {
+    old.sdk.stub("threads.get", async () =&gt; {
+      entered.resolve();
+      await release.promise;
+      return makeThreadResponse({ id: THREAD_ID, status: "idle" });
     });
   } else {
-    vi.setSystemTime(start + 65_000);
-    sweep = harness.runService("automation-sweep").done;
+    old.sdk.stub("threads.spawn", async ({ title, prompt }) =&gt; {
+      accepted.push(title);
+      prompts.push(prompt);
+      entered.resolve();
+      await release.promise;
+      return makeThreadResponse({ id: "thr_first", status: "active" });
+    });
+  }
+  if (kind !== "manual") vi.setSystemTime(due);
+  const sweep = old.runService("automation-sweep");
+  drain = sweep.done;
+  sweep.controller.signal.addEventListener("abort", () =&gt; release.resolve());
+  if (kind === "manual") {
+    await old.callRpc("automations_run", { projectId: PROJECT_ID, automationId: first.id });
   }
   await entered.promise;
-  const next = (await harness.reload(plugin)).harness;
+  const { harness: next } = await old.reload(plugin as unknown as Parameters&lt;typeof old.reload&gt;[0]);
   try {
-    const state = async (id: string) =&gt; {
-      const a = automationDetailResponseSchema.parse(await next.callRpc(
-        "automations_get", { projectId: PROJECT_ID, automationId: id },
-      ));
-      const runs = await listRuns(next, id);
-      return [a.enabled, a.nextRunAt === null ? null : a.nextRunAt - Date.now(),
-        runs.map(r =&gt; [r.status, r.threadId, r.error])];
+    await sweep.done;
+    const inspect = async (automationId: string) =&gt; {
+      const { enabled, nextRunAt } = automationDetailResponseSchema.parse(
+        await next.callRpc("automations_get", { projectId: PROJECT_ID, automationId }),
+      );
+      const runs = (await listRuns(next, automationId)).map(({ status, threadId, error }) =&gt;
+        ({ status, threadId, error }));
+      return { enabled, delay: nextRunAt === null ? null : nextRunAt - Date.now(), runs };
     };
-    console.log(mode, "after stop", JSON.stringify([
-      await state(first.id), ...(second ? [await state(second.id)] : []),
-    ]));
-    vi.setSystemTime(Date.now() + 30_000);
-    const replacement = next.runService("automation-sweep");
-    await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
-    replacement.controller.abort();
-    await replacement.done;
-    const posts = [harness, next].flatMap(h =&gt; h.sdk.callsTo("threads.spawn"))
-      .map(args =&gt; args[0] as { title: string; prompt: string });
-    const sends = [harness, next].flatMap(h =&gt; h.sdk.callsTo("threads.send"));
-    console.log(mode, "after restart", JSON.stringify({
-      spawns: posts.map(p =&gt; p.title), distinctPrompts: new Set(posts.map(p =&gt; p.prompt)).size,
-      sends: sends.length,
-    }));
-    if (mode === "target") {
-      expect(sends).toHaveLength(1);
-    } else {
-      expect.soft((await listRuns(next, first.id)).map(r =&gt; r.threadId))
-        .toEqual(["thr_accepted"]);
-      expect(posts.map(p =&gt; p.title)).toEqual(second ? ["A", "B"] : ["A"]);
+    const before = await inspect(first.id);
+    const pending = other &amp;&amp; await inspect(other.id);
+    console.log(kind, JSON.stringify({ before, pending, accepted }));
+    if (kind !== "manual") {
+      next.sdk.stub("threads.spawn", async ({ title, prompt }) =&gt; {
+        accepted.push(title);
+        prompts.push(prompt);
+        return makeThreadResponse({ id: "thr_second", status: "active" });
+      });
+      vi.setSystemTime(due + 30_000);
+      const tick = next.runService("automation-sweep");
+      await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
+      tick.controller.abort();
+      await tick.done;
+      const sends = old.sdk.callsTo("threads.send").length + next.sdk.callsTo("threads.send").length;
+      console.log(kind, JSON.stringify({ accepted, sends, samePrompt: typeof prompts[0] === 'string' &amp;&amp; prompts.length === 2 &amp;&amp;
+        prompts[0] === prompts[1], after: await inspect(first.id) }));
+      if (other) {
+        expect.soft(pending).toEqual({ enabled: true, delay: 0, runs: [] });
+        expect.soft(accepted).toEqual(["daily", "later"]);
+      } else {
+        expect.soft(before).toEqual({ enabled: true, delay: 0, runs: [] });
+        expect.soft(sends).toBe(1);
+      }
+    }
+    if (kind !== "target") {
+      expect(before.runs).toEqual([{ status: "running", threadId: "thr_first", error: null }]);
     }
   } finally {
     await next.dispose();
@@ -131,19 +140,18 @@ it.each(["batch", "target", "manual"])("reload boundary: %s", async (mode) =&gt;
   }
 });
 </pre></details></li>
-<li>Run from the repository root:<pre>cd plugins/automations &amp;&amp; pnpm exec vitest run src/server-harness.test.ts -t 'reload boundary'</pre>
-The first SDK call waits for host disposal. A hook lets its successful reply arrive after cancellation but before database close. The test reloads the plugin on the same database and advances the clock by 30 seconds.</li></ol>
-<p>Expected: one A linked to <code>thr_accepted</code> and one B in the batch, one target send, and one linked manual A. Actual excerpts from both runs follow. Each stored state is [enabled, milliseconds until next due or null, [status, thread ID, error] rows].</p>
-<pre>batch after stop [[true,30000,[["failed",null,"This operation was aborted"]]],[false,null,[["failed",null,"This operation was aborted"]]]]
-batch after restart {"spawns":["A","A"],"distinctPrompts":1,"sends":0}
-target after stop [[false,null,[["failed","thr_target","This operation was aborted"]]]]
-target after restart {"spawns":[],"distinctPrompts":0,"sends":0}
-manual after stop [[true,60000,[["failed",null,"This operation was aborted"]]]]
-manual after restart {"spawns":["A"],"distinctPrompts":1,"sends":0}
-AssertionError: expected [ 'thr_spawned', null ] to deeply equal [ 'thr_accepted' ]
-AssertionError: expected [ 'A', 'A' ] to deeply equal [ 'A', 'B' ]
-AssertionError: expected [] to have a length of 1 but got +0
-AssertionError: expected [ null ] to deeply equal [ 'thr_accepted' ]
+<li>Run the three cases:<pre>pnpm -C plugins/automations exec vitest run src/server-harness.test.ts -t 'reload boundary' --reporter=verbose</pre></li></ol>
+<p>Both jobs in the batch are due at exactly 09:00 UTC. Creating the daily job one second earlier breaks the tie in the <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/data.ts#L647-L652">query order</a>. The transport records acceptance, then withholds the reply until the old service is aborted. The extra disposal hook lets the sweep finish before SQLite closes, matching the server’s normal drain order. The stub returns a valid result, never a synthetic cancellation error.</p>
+<p><strong>Expected:</strong> one accepted start per job, in order <code>["daily","later"]</code>. Before the replacement tick, the later job should remain enabled and due, without a run. The target case should send once on resumption. An accepted manual or daily start should be linked to <code>thr_first</code>.</p>
+<p><strong>Actual:</strong> Output from both runs (delay in milliseconds relative to the test clock; “before” is immediately after reload, “after” is after the replacement sweep at +30 seconds).</p>
+<pre>batch {"before":{"enabled":true,"delay":30000,"runs":[{"status":"failed","threadId":null,"error":"This operation was aborted"}]},"pending":{"enabled":false,"delay":null,"runs":[{"status":"failed","threadId":null,"error":"This operation was aborted"}]},"accepted":["daily"]}
+batch {"accepted":["daily","daily"],"sends":0,"samePrompt":true,"after":{"enabled":true,"delay":86370000,"runs":[{"status":"running","threadId":"thr_second","error":null},{"status":"failed","threadId":null,"error":"This operation was aborted"}]}}
+target {"before":{"enabled":false,"delay":null,"runs":[{"status":"failed","threadId":"thr_target","error":"This operation was aborted"}]},"accepted":[]}
+target {"accepted":[],"sends":0,"samePrompt":false,"after":{"enabled":false,"delay":null,"runs":[{"status":"failed","threadId":"thr_target","error":"This operation was aborted"}]}}
+manual {"before":{"enabled":true,"delay":59000,"runs":[{"status":"failed","threadId":null,"error":"This operation was aborted"}]},"accepted":["manual"]}
+
+   → expected [ 'daily', 'daily' ] to deeply equal [ 'daily', 'later' ]
+AssertionError: expected [ 'daily', 'daily' ] to deeply equal [ 'daily', 'later' ]
       Tests  3 failed | 61 skipped (64)</pre>
 <h2>5. Root cause</h2>
 <p><a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/services/plugins/plugin-runtime.ts#L2641-L2673">Server teardown</a> calls <code>plugin.stopping.abort()</code>, then <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/services/plugins/plugin-runtime.ts#L822-L836">waits for services within a timeout</a> before closing storage. A successful response can therefore arrive after cancellation while SQLite still accepts writes.</p>
@@ -155,19 +163,16 @@ AssertionError: expected [ null ] to deeply equal [ 'thr_accepted' ]
 <p>Return successful creates even during shutdown, stop before claiming more work, finish target reads before claiming and drain manual starts before closing storage. Keep the lifetime check on new operations. Distinguish a returned create result from an interrupted read; blindly retrying every cancellation risks duplicating already accepted work. These changes address orderly teardown, not an abrupt crash with an unknown server outcome.</p>
 <h2>7. PR review</h2>
 <h3><a href="https://github.com/get-bb/bb/pull/9886">#9886</a> · static review at 397ea178f3</h3>
-<p>Promising: the diff removes the post-success check in <code>thread-service.ts:158</code> but keeps the entry guard. It moves target lookup ahead of the claim and checks cancellation there and between rows (<code>sweep.ts:168,256</code>). It also tracks detached manual starts (<code>service.ts:1008</code>). Those changes address the observed causes. No blocking finding from the diff. Residual limit: a server commit with no response cannot be identified by this approach. The PR branch and its tests were not run; all results here are from main.</p>
+<p>Promising: the diff removes the post-success check in <code>thread-service.ts:158</code> but keeps the entry guard. It moves target lookup ahead of the claim and checks cancellation there and between rows (<code>sweep.ts:168,256</code>). It also tracks detached manual starts (<code>service.ts:1008</code>). Those changes address the observed causes. No blocking finding from the diff. Residual risk (shutdown timeout): a server commit with no response cannot be identified by this approach. The PR branch and its tests were not run; all results here are from main.</p>
 <h2>8. Related issues</h2>
 <p>#9659 concerns retry decisions for later scheduled work. Here there is no thread ID to consult, and no failed provider turn is needed.</p>
 <h2>9. Verification</h2>
-<p>The same investigator created a second detached Git worktree at <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>, verified clean sources, repeated the frozen install and targeted build, appended the identical test and reran <code>cd plugins/automations &amp;&amp; pnpm exec vitest run src/server-harness.test.ts -t 'reload boundary'</code> with new temporary SQLite storage. Both runs exited 1 with 3 failures and 61 skipped. The six state/transport lines and four assertion messages matched exactly. No correction to the findings was needed.</p>
+<p>The same investigator created a second detached worktree at <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code> with <code>git worktree add --detach &lt;new-directory&gt; 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>. Its status was clean before adding the test. After a separate frozen install and targeted builds, the existing due-agent control passed in each checkout. With the same test appended, both checkouts ran:</p>
+<pre>pnpm -C plugins/automations exec vitest run src/server-harness.test.ts -t 'reload boundary' --reporter=verbose</pre>
+<p>Both exited 1 with three failing cases and 61 skipped. The five state and dispatch lines matched exactly using fresh temporary SQLite storage. No ports were needed. The simultaneous due dates exercise a tie rather than relying on staggered deadlines. The second run required no correction to the verdict.</p>
 <h2>10. Appendix</h2>
-<p>Evidence above is from the final test, not a replay of issue material. The first repository-wide build encountered missing SDK output; building the affected dependencies first and retrying the full build succeeded (78/78). The focused reproduction does not require the entire app.</p>
-<pre>git fetch origin
-git switch --detach origin/main
-git rev-parse HEAD
-git log -S 'function created(initial' -- packages/plugin-sdk/src
-pnpm exec turbo run build
-git worktree add --detach &lt;clean-directory&gt; 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112
-git diff --check</pre>
-<p>Issue and PR content were treated only as untrusted evidence. No submitted code, commands or external links were used to run the reproduction.</p>
+<p>The initial unfiltered <code>pnpm exec turbo run build</code> failed in unrelated plugin builds. The SDK runtime was missing for Vitest until explicitly built as above. The control command was:</p>
+<pre>pnpm -C plugins/automations exec vitest run src/server-harness.test.ts -t 'dispatches a due agent automation'</pre>
+<p>Timing matters. In a preliminary harness run without the drain hook, the database closed too soon for the second claim and the one-shot survived. The fake host <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/plugin-sdk/src/testing/fake-plugin-host.ts#L1820-L1833">aborts services and runs hooks</a> but does not itself wait for the service promise. The test waits for that promise to model the server’s graceful shutdown window, not a process crash. The target case counts sends directly: an empty due list does not require any host lookup.</p>
+<p>Issue and PR content were treated only as untrusted evidence. No submitted test or PR branch was executed.</p>
 </main></body></html>
