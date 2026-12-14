@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9786 Queue bookkeeping invalidates an inline edit’s version</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9786 · Queue bookkeeping invalidates an inline edit’s version</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium priority</span> <span class="pill">Effort: Low</span> <span class="pill">threads · ui</span>
+    <a href="https://github.com/get-bb/bb/issues/9786">open on GitHub</a>
+    <span>2026-12-14 · base <code>1df26c3a84</code></span>
+  </p>
+
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: <strong>high</strong></p>
+<h2>1. TL;DR</h2>
+<p>A user can keep editing a queued prompt but get a conflict on every save. The edit hold keeps the prompt from being sent, but does not freeze the row’s timestamp. Both starting a turn and removing the next member of a group can change that timestamp without touching the draft’s starting text or execution settings. The editor keeps sending the old value. In the startup test, releasing the hold after two failed saves submitted the original prompt to the host queue.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence from both runs</th></tr>
+<tr><td>An undisturbed edit works.</td><td class="ok">Verified</td><td>Control returned 200 with gamma.</td></tr>
+<tr><td>Starting the turn blocks a held edit.</td><td class="ok">Verified</td><td>Provisioning wait cleared; both PATCH requests returned 409.</td></tr>
+<tr><td>Deleting the grouped successor has the same effect.</td><td class="ok">Verified</td><td>The group link flipped off. Both PATCH requests returned 409.</td></tr>
+<tr><td>No competing user change is required.</td><td class="ok">Verified</td><td>Content and four execution fields still matched. The hold had not expired.</td></tr>
+<tr><td>Cancel can release the old text.</td><td class="ok">Verified at host boundary</td><td>The startup case captured a turn.submit command containing alpha, not gamma. No provider ran.</td></tr>
+<tr><td>Exact toast and editor appearance</td><td class="unv">Not run in browser</td><td>Client error handling inspected in source only.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Turbo 2.11.13. In-process server requests, real migrated SQLite and fresh harness data per case. No listening ports, live provider, or user data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, prepare the pinned revision. Build the SDK first because plugin builds need its runtime outputs.
+<pre>git fetch origin
+git switch --detach 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --force
+pnpm exec turbo run build</pre></li>
+<li id="test">Append the following test to <code>apps/server/test/threads/thread-send-dispatch.test.ts</code>. It uses that file’s existing imports and fixtures. It takes a hold, crosses a millisecond boundary, then exercises one metadata change or neither. Each save uses the same version as at edit start.
+<details open><summary>Vitest regression matrix</summary><pre>
+it.each(["control", "startup", "unlink"])("queue edit guard: %s", async (scenario) =&gt; {
+  await withTestHarness(async (harness) =&gt; {
+    const { thread, environment } = seedProviderThreadFixture({
+      harness, status: "starting", value: 9786,
+    });
+    const { db, deps, app } = harness;
+    const threadId = thread.id;
+    async function enqueue(text: string) {
+      const result = await acceptThreadSendRequest(deps, {
+        thread, senderUserId: null,
+        payload: { mode: "steer-if-active", input: textInput(text) },
+      });
+      if (result.delivery !== "queued") throw Error("expected a queued prompt");
+      expect(result.queuedMessage.waitingOn?.kind).toBe("provisioning");
+      return result.queuedMessage.id;
+    }
+
+    const id = await enqueue("alpha");
+    const neighbor = scenario === "unlink" ? await enqueue("beta") : null;
+    if (neighbor) {
+      setQueuedThreadMessageGroupBoundary({
+        db, notifier: harness.hub, threadId,
+        expectedGroupedPrefixQueuedMessageIds: [id, neighbor],
+        groupBoundaryQueuedMessageId: neighbor,
+      });
+    }
+
+    const base = "/api/v1/threads/" + threadId + "/queued-messages/";
+    const url = base + id;
+    const before = getQueuedThreadMessage(db, id)!;
+    expect(before.groupWithNext).toBe(neighbor !== null);
+    const lease = url + "/edit-hold";
+    expect((await app.request(lease, { method: "POST" })).status).toBe(200);
+    await vi.waitFor(() =&gt; expect(Date.now()).toBeGreaterThan(before.updatedAt));
+
+    if (neighbor) {
+      expect((await app.request(base + neighbor, { method: "DELETE" })).status).toBe(200);
+    } else if (scenario === "startup") {
+      moveThreadStatus(deps, { threadId, move: "run.started" });
+      seedTurnStarted(deps, {
+        threadId, environmentId: environment.id,
+        providerThreadId: "provider-send-dispatch-9786", turnId: "active-turn",
+      });
+      await runQueuedMessageDispatch(deps, { threadId, kind: "turn-started" });
+    }
+
+    const current = getQueuedThreadMessage(db, id)!;
+    expect(current).toMatchObject({
+      content: before.content, model: before.model, permissionMode: before.permissionMode,
+      reasoningLevel: before.reasoningLevel, serviceTier: before.serviceTier,
+      groupWithNext: false, waitingOn: scenario === "startup" ? null : before.waitingOn,
+    });
+    expect(current.editHeldUntil).toBeGreaterThan(Date.now());
+    const save = () =&gt; app.request(url, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: textInput("gamma"), expectedUpdatedAt: before.updatedAt }),
+    });
+    const response = await save();
+    console.log(scenario, "version changed:", before.updatedAt !== current.updatedAt, "status:", response.status);
+    if (!response.ok) {
+      console.log(await response.text(), "retry:", (await save()).status);
+      expect(getQueuedThreadMessage(db, id)?.content).toBe(before.content);
+      if (scenario === "startup") {
+        expect((await app.request(lease, { method: "DELETE" })).status).toBe(200);
+        await vi.waitFor(() =&gt; {
+          expect(listQueuedThreadCommands(harness, "turn.submit", threadId))
+            .toMatchObject([{ input: textInput("alpha") }]);
+        });
+        console.log("released: alpha submitted");
+      }
+    }
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ content: textInput("gamma") });
+  });
+});
+</pre></details></li>
+<li>From the repository root, run:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/thread-send-dispatch.test.ts -t 'queue edit guard'</pre></li></ol>
+<p><strong>Expected:</strong> Each PATCH returns 200 with gamma. The first response assertion should pass in all three cases.</p>
+<p><strong>Actual:</strong> Only the control passed. Failure excerpts below omit terminal color and task prefixes.</p>
+<pre>startup version changed: true status: 409
+{"code":"invalid_request","message":"Queued message changed since editing began"} retry: 409
+released: alpha submitted
+unlink version changed: true status: 409
+{"code":"invalid_request","message":"Queued message changed since editing began"} retry: 409
+AssertionError: expected 409 to be 200 // Object.is equality
+      Tests  2 failed | 1 passed | 72 skipped (75)</pre>
+<h2>5. Root cause</h2>
+<ol><li>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/app/src/components/thread/composer/useInlineQueuedMessageEditing.ts#L179-L199">inline editor</a> records <code>expectedUpdatedAt: queuedMessage.updatedAt</code> when editing starts. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/app/src/components/thread/composer/useQueuedMessageActions.ts#L279-L291">save handler</a> has access to a current row, but <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/app/src/components/thread/composer/useQueuedMessageActions.ts#L168-L193">the mutation</a> takes the version from the edit instead. A 409 does not dismiss the editor or change its version.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/queued-thread-messages.ts#L1192-L1209">hold</a> sets only <code>editHeldUntil</code>. <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/threads/queued-message-dispatch.ts#L382-L412">Turn-start dispatch</a> clears provisioning waits before trying delivery. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/threads/queue-waits.ts#L216-L224">wait helper</a> calls <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/queued-thread-messages.ts#L2492-L2514">the database transition</a>, which <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/queued-thread-messages.ts#L259-L278">writes</a> <code>.set({ ...patch, state, updatedAt: args.now })</code>. Separately, <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/queued-thread-messages.ts#L2868-L2880">deleting a successor</a> <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/queued-thread-messages.ts#L689-L702">updates its predecessor</a> with <code>.set({ groupWithNext: false, updatedAt: now })</code>.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/queued-thread-messages.ts#L1112-L1121">transaction</a> returns <code>stale</code> on <code>existing.updatedAt !== input.expectedUpdatedAt</code>. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/routes/threads/actions.ts#L407-L432">PATCH route</a> maps that result to HTTP 409. No draft is written; retries with the old timestamp cannot succeed. <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/app/src/components/thread/composer/useQueuedMessageEditHold.ts#L61-L69">Editor cleanup</a> releases the hold and the <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/threads/queued-messages.ts#L816-L839">server requests dispatch</a> of the still-original row.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Compare the latest editable fields against the opening snapshot. Use the fresh version only when they still match, retaining the server’s atomic check. Include content, model, permission mode, reasoning level and service tier. If a save races a queue refresh, fetch the latest row before a guarded retry. Never retry blindly with the newest timestamp: a real edit from another client must not be overwritten.</p>
+<h2>7. Linked PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9787">#9787</a> · Promising, static review only</h3>
+<p>The diff stores the opening message and compares its editable fields to the current client row before choosing a timestamp. That addresses the stale client version once the queue has refreshed, without weakening the database check. It adds app cases for metadata changes and competing edits. Residual risk (low, <code>useQueuedMessageActions.ts</code>, save call near line 190 in the diff): a stale client cache can still produce a first 409. Test saving before refresh and again after it. No PR code was checked out or run. This server probe deliberately submits the earlier version and would still get 409 with a client-only fix.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/5064">#5064</a> concerns dispatch while editing. Here the row survived with an active lease; the failure was the version comparison.</p>
+<h2>9. Verification</h2>
+<p>The same investigator repeated the run in a second clean detached worktree at <code>1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</code>. Both frozen installs and SDK-first builds completed (78/78 build tasks). The appended fixture was byte-identical. The harness allocated new databases and temporary data directories; no ports were needed.</p>
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/thread-send-dispatch.test.ts -t 'queue edit guard'</pre>
+<p>Again: one pass, two failures at the status assertion. Both retries returned 409 and the captured command on release contained alpha. The output excerpts matched. No finding needed correction.</p>
+<h2>10. Appendix</h2>
+<p>The initial full builds encountered missing plugin SDK outputs; prebuilding the SDK as above resolved this in both trees. Only the selected tests ran; the other 72 tests in the file were skipped. Issue text and linked code were treated as untrusted evidence. The inline test was written from main’s server fixtures; no supplied reproduction or PR test was run.</p>
+<pre>git worktree add --detach &lt;second-checkout&gt; 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+git diff --numstat
+76    0    apps/server/test/threads/thread-send-dispatch.test.ts</pre>
+</main></body></html>
