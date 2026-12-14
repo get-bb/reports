@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9782 Terminal upgrade looks up the paired device under a different origin</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9782 · Terminal upgrade looks up the paired device under a different origin</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">remote · cli</span>
+    <a href="https://github.com/get-bb/bb/issues/9782">open on GitHub</a>
+    <span>2026-12-14 · base <code>1df26c3a84</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>The CLI signs in and can read terminal metadata, but interactive attach fails before the server can look up the terminal. Login stores the device under the HTTP server origin. Attach asks for it under the WebSocket origin, which has a different scheme. That leaves the upgrade without sign-in headers: the server returns 401 instead of opening the socket. Using the HTTP URL for header lookup alone changes that result to 101 Switching Protocols.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Pairing succeeds and HTTP still works.</td><td class="ok">Verified</td><td>Login and device listing exited successfully. The HTTP form of attach reached the expected 404 for an absent terminal.</td></tr>
+<tr><td>Interactive attach fails during upgrade.</td><td class="ok">Verified</td><td>The built CLI printed the socket error. A separate probe using the CLI callback received 401.</td></tr>
+<tr><td>The server accepts a correctly signed socket.</td><td>Verified</td><td>On the same endpoint the HTTP lookup supplied both headers and the handshake succeeded.</td></tr>
+<tr><td>Local access and optional sign-in mask the defect.</td><td class="unv">Code only</td><td>There are separate local-token and open-access paths. Neither is needed for the reproduction.</td></tr>
+<tr><td>Other commands and a live terminal on another computer.</td><td class="unv">Not exhaustively tested</td><td>Creation with attach shares the same function. No live shell or second device was used.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86-64 · Node 22.23.5 · pnpm 12.26.0 · Vitest 5.1.2 · <a href="https://github.com/get-bb/bb/commit/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34">origin/main at 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</a>. No model provider, proxy, or external account. The server harness assigns a loopback port and temporary data directory. A separate client directory models a paired device without the server's local token. The CLI runs as a subprocess with only the TTY flags and raw-mode setter simulated; HTTP, device pairing, signing, and WebSocket transport are real. This tests HTTP/WS, not a live TLS connection.</p>
+<h2 id="reproduction">4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout with the indicated toolchain, build the CLI:
+<pre>git fetch origin
+git switch --detach 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/cli</pre></li>
+<li>Save the <a href="#test">inline test</a> as <code>apps/server/test/security/cli-upgrade-origin.test.ts</code>. Run from the repository root:
+<pre>pnpm exec turbo run test --filter=@bb/server --force -- test/security/cli-upgrade-origin.test.ts</pre></li>
+<li>Compare the two probes. Both connect to the same WebSocket URL. Only the lookup URL changes. The absent terminal is intentional: after authentication the CLI should report a missing session, not a handshake failure.</li></ol>
+<pre>Expected: 101, ["authorization","dpop"]
+Actual:   401, []
+
+Expected: "Error: Terminal session not found"
+Received: "Error: Terminal websocket failed"</pre>
+<details id="test"><summary>Regression test · cli-upgrade-origin.test.ts</summary><pre>import { execFile } from "node:child_process";
+import { join, resolve } from "node:path";
+import { setExperiments, setRequireSignIn } from "@bb/db";
+import { createNodeBbSdk } from "@bb/sdk/node";
+import { expect, it, vi } from "vitest";
+import WebSocket from "ws";
+import { websocketHeaders } from "../../../cli/src/server-auth.js";
+import { startTestServer } from "../helpers/test-app.js";
+
+async function probe(socketUrl: string, lookup: string) {
+  const headers = await websocketHeaders(lookup);
+  const status = await new Promise&lt;number&gt;((done, fail) =&gt; {
+    const ws = new WebSocket(socketUrl, { headers, handshakeTimeout: 5000 });
+    ws.on("error", fail);
+    ws.once("unexpected-response", (_, res) =&gt; {
+      res.resume();
+      done(res.statusCode ?? 0);
+      ws.terminate();
+    });
+    ws.once("open", () =&gt; {
+      done(101);
+      ws.close();
+    });
+  });
+  return { status, names: Object.keys(headers).sort() };
+}
+
+it("keeps a paired CLI signed in through terminal upgrade", async () =&gt; {
+  const server = await startTestServer();
+  try {
+    setExperiments(server.db, { serverRoutes: true });
+    setRequireSignIn(server.db, true);
+    const baseUrl = server.baseUrl;
+    const clientDir = join(server.config.dataDir, "separate-client");
+    vi.stubEnv("BB_DATA_DIR", clientDir);
+    const owner = createNodeBbSdk({
+      baseUrl,
+      fetch: (input, init) =&gt; {
+        const headers = new Headers(init?.headers);
+        headers.set("authorization", server.localAuthorization);
+        return fetch(input, { ...init, headers });
+      },
+    });
+    const { code } = await owner.experimental_access.createPairing();
+    const cli = resolve(import.meta.dirname, "../../../cli/dist/index.js");
+    const tty =
+      "data:text/javascript," +
+      encodeURIComponent(
+        "process.stdin.isTTY = process.stdout.isTTY = true; process.stdin.setRawMode = () =&gt; {};",
+      );
+    const run = (...args: string[]) =&gt;
+      new Promise&lt;{ ok: boolean; error: string }&gt;((done) =&gt; {
+        execFile(
+          process.execPath,
+          ["--import", tty, cli, ...args],
+          {
+            env: {
+              BB_DATA_DIR: clientDir,
+              HOME: clientDir,
+              BB_SERVER_URL: baseUrl,
+            },
+            timeout: 8000,
+          },
+          (err, _out, stderr) =&gt;
+            done({
+              ok: !err,
+              error:
+                stderr.split("\n").find((line) =&gt; line.startsWith("Error:")) ??
+                "",
+            }),
+        );
+      });
+
+    expect((await run("access", "login", "--code", code)).ok).toBe(true);
+    expect((await run("access", "list")).ok).toBe(true);
+    const id = "term_probe00001";
+    const metadata = await run("terminal", "attach", id, "--json");
+    expect(metadata.error).toContain("HTTP 404");
+    const target = new URL("/ws/terminals/" + id, baseUrl);
+    const http = target.href;
+    target.protocol = "ws:";
+    const control = await probe(target.href, http);
+    expect(control).toEqual({ status: 101, names: ["authorization", "dpop"] });
+    const actual = await probe(target.href, target.href);
+    const attach = await run("terminal", "attach", id);
+    console.log(
+      "port",
+      target.port,
+      JSON.stringify({ metadata, control, actual, attach }),
+    );
+    expect.soft(actual).toEqual(control);
+    expect(attach.error).toBe("Error: Terminal session not found");
+  } finally {
+    vi.unstubAllEnvs();
+    await server.close();
+  }
+}, 45000);
+</pre></details>
+<h2>5. Root cause</h2>
+<ol>
+<li><a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/commands/access.ts#L41-L60">Login</a> saves the device using the server URL. <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/server-credentials.ts#L62-L83">Storage and lookup</a> use the exact origin as the key:<pre>return new URL(serverUrl).origin;
+return readCredentialsFile(path).servers[serverOrigin(serverUrl)] ?? null;</pre>The scheme is part of the origin. An identical host and port are not sufficient.</li>
+<li><a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/commands/terminal.ts#L282-L294">JSON mode</a> uses HTTP. Interactive attach and <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/commands/terminal.ts#L183-L189">attach after creation</a> use <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/commands/terminal.ts#L747-L774">the socket path</a>:
+<pre>url.protocol = url.protocol === "https:" ? "wss:" : "ws:";</pre>
+The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/sdk/src/node-websocket.ts#L89-L103">SDK factory</a> calls <code>args.headers?.(url)</code> with that rewritten URL.</li>
+<li><a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/server-auth.ts#L31-L42">Authorization resolution</a> misses the device. There is no local token in the isolated client directory. <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/server-auth.ts#L122-L138">The header callback</a> returns <code>{}</code> instead of preparing a signed GET. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/sdk/src/dpop.ts#L58-L65">SDK proof normalizer</a> already maps socket schemes to HTTP schemes but runs too late to help with lookup.</li>
+<li>Both <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/request-access.ts#L350-L365">API and WebSocket paths</a> go through the <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/server.ts#L594-L608">sign-in check</a>. The anonymous request gets 401 before <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/server.ts#L1100-L1130">terminal handling</a>. The CLI <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/cli/src/commands/terminal.ts#L801-L808">reports a generic error</a> from <code>socket.onerror</code>. When sign-in is optional, <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/request-access.ts#L283-L306">direct access</a> can instead allow an anonymous request.</li>
+</ol>
+<h2>6. Proposed fix</h2>
+<p>Use the corresponding HTTP(S) origin for device lookup and renewal, preserving the host, port and transport security. Keep the WebSocket connection URL unchanged. Map WS only to HTTP and WSS only to HTTPS. Test both pairs, a different port, a secure credential with an insecure socket, and a device due for renewal.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9783">#9783</a> · likely addresses the cause (static review)</h3>
+<p>The diff at <code>apps/cli/src/server-credentials.ts:63</code> normalizes the URL before taking its origin. That addresses the demonstrated mismatch. At <code>apps/cli/src/commands/terminal.ts:769</code> it also awaits header preparation before opening the socket, so renewal failures can surface directly. Its tests cover both scheme pairs, renewal, downgrade isolation and a renewal error. No blocking finding from this reading. Low-risk coverage gap: the diff does not exercise the paired CLI against a real upgrade; use the test above. Only trusted main was run, not the PR.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8264">#8264</a> also concerns CLI routing and a 401. This reproduction needs no enrolled-machine launcher or proxy.</p>
+<h2>9. Verification</h2>
+<p>The same investigator repeated the test in a clean detached checkout at the same commit with a frozen install, CLI build and byte-identical test. Each run used fresh server and client data and a new device pairing:</p>
+<pre>pnpm exec turbo run test --filter=@bb/server --force -- test/security/cli-upgrade-origin.test.ts</pre>
+<table><tr><th>Checkout</th><th>HTTP lookup → socket</th><th>WS lookup → socket</th><th>Result</th></tr>
+<tr><td>First · port 58354</td><td>101</td><td>401</td><td>Both assertions failed as predicted</td></tr>
+<tr><td>Clean repeat · port 41519</td><td>101</td><td>401</td><td>Same failure and CLI message</td></tr></table>
+<p>The second run required no correction to the findings. During test development a scope-dependent listing was replaced with a device listing and the HTTP form of attach before recording either run.</p>
+<h2>10. Appendix</h2>
+<p>Output from both runs (header names only):</p><pre>@bb/server:test: port 58354 {"metadata":{"ok":false,"error":"Error: HTTP 404: Terminal session not found"},"control":{"status":101,"names":["authorization","dpop"]},"actual":{"status":401,"names":[]},"attach":{"ok":false,"error":"Error: Terminal websocket failed"}}
+@bb/server:test: port 41519 {"metadata":{"ok":false,"error":"Error: HTTP 404: Terminal session not found"},"control":{"status":101,"names":["authorization","dpop"]},"actual":{"status":401,"names":[]},"attach":{"ok":false,"error":"Error: Terminal websocket failed"}}
+</pre>
+<p>Test SHA-256: <code>7c58ca31659559c9087c1c3a3cb8c69de096ad24ca238aa75ef807283217bd33</code>. For a fresh repeat, add a worktree and repeat the install, build and test there.</p>
+<pre>git worktree add --detach ../bb-verify-9782 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</pre>
+<p>Issue material and PR changes were treated as untrusted evidence. No supplied script, test, or PR code was executed.</p>
+</main></body></html>
