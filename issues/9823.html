@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9823 Host proxy waits for a TLS handshake that already finished</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9823 · Host proxy waits for a TLS handshake that already finished</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">host · cli</span>
+    <a href="https://github.com/get-bb/bb/issues/9823">open on GitHub</a>
+    <span>2026-12-14 · base <code>1df26c3a84</code></span>
+  </p>
+  <p><strong>Verdict:</strong> <span class="ok">REPRODUCED</span> · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>One POST through the host daemon returned 504 after 30 seconds in both runs. Node’s HTTPS agent hands the daemon a new socket after TLS completes. The daemon waits for another secureConnect event and times out before forwarding the body. Three tunnels opened, but the server received zero bodies.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>The local proxy can time out despite a working TLS tunnel.</td><td class="ok">Verified</td><td>Each assigned socket was new and already authorized. No later secureConnect fired.</td></tr>
+<tr><td>Retries repeat the delay.</td><td class="ok">Verified</td><td>Three attempts, 30,038 and 30,042 ms end to end, HTTP 504.</td></tr>
+<tr><td>Upgrades pass the same gate.</td><td>Verified in source</td><td>The upgrade callback defers end() through the same function. No live upgrade tested here.</td></tr>
+<tr><td>All CLI commands and occasional 502s in the deployed setup.</td><td class="unv">Unverified</td><td>One controlled POST exercised the shared forwarding path. Neither run produced 502.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb main at <code>1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</code>, Debian 12 x86_64, Node 22.23.5 and pnpm 12.26.0. Tested the actual host proxy with Node’s proxyEnv agent and a loopback CONNECT fixture, not a deployed CLI, Node 24, or a live relay. No provider or persistent data needed. Both listeners bound kernel-selected loopback ports. Each run used its own temporary directory. The TLS endpoint used the repository’s test-only PSK fixture.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From the repository root, prepare a clean checkout. Build the SDK first to avoid a missing SDK output in parallel plugin builds.
+<pre>git fetch origin main
+git switch --detach 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Insert this test inside the existing <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/machine-auth-proxy.test.ts#L673-L700">machine-auth-proxy.test.ts suite before line 673</a>. The HTTP CONNECT listener passes the same stream to a local HTTPS server instead of making an external connection. The agent uses Node’s own proxy handling. The observer only logs socket state and events.
+<pre id="repro">  it("forwards a POST through a tunneled HTTPS agent", async () =&gt; {
+    const bodies: string[] = [];
+    const origin = https.createServer(
+      { ...TLS_PSK_OPTIONS, pskCallback: () =&gt; TLS_PSK },
+      async (request, response) =&gt; {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        bodies.push(body);
+        response.end("received");
+      },
+    );
+    let tunnels = 0;
+    const tunnel = http.createServer();
+    tunnel.on("connect", (_request, socket) =&gt; {
+      tunnels++;
+      socket.write("HTTP/1.1 200 OK\r\n\r\n");
+      origin.emit("connection", socket);
+    });
+    const port = await listen(tunnel);
+    const options = {
+      ...TLS_PSK_OPTIONS,
+      pskCallback: () =&gt; ({ psk: TLS_PSK, identity: "test" }),
+      checkServerIdentity: () =&gt; undefined,
+      proxyEnv: { HTTPS_PROXY: `http://127.0.0.1:${port}` },
+    };
+    const previous = https.globalAgent;
+    https.globalAgent = new https.Agent(options);
+    const proxy = await startMachineAuthProxy({
+      target: () =&gt; ({ url: "https://upstream.invalid", headers: {} }),
+    });
+    proxies.push(proxy);
+    const start = performance.now();
+    const original = https.request;
+    const spy = vi.spyOn(https, "request").mockImplementation((options) =&gt; {
+      const req = original(options);
+      req.once("socket", (socket) =&gt; {
+        console.log("assigned", req.reusedSocket, socket instanceof tls.TLSSocket &amp;&amp; socket.authorized);
+        socket.once("secureConnect", () =&gt; console.log("late secureConnect"));
+      });
+      return req;
+    });
+    try {
+      const result = await postThroughProxy(proxy, "sample");
+      console.log("result", result.status, "tunnels", tunnels, "bodies", bodies.length, "ms", Math.round(performance.now() - start));
+      expect(result).toEqual({ status: 200, text: "received" });
+      expect(bodies).toEqual(["sample"]);
+      expect(tunnels).toBe(1);
+    } finally {
+      spy.mockRestore();
+      https.globalAgent.destroy();
+      https.globalAgent = previous;
+    }
+  }, 45000);
+</pre></li>
+<li>Run the test with real deadlines:<pre>pnpm exec turbo run test --filter=@bb/host-daemon -- src/machine-auth-proxy.test.ts -t 'tunneled HTTPS agent'</pre>
+Expected: a single tunnel and a single delivery of <code>sample</code>, with response <code>{ status: 200, text: 'received' }</code>. Actual (ANSI colors removed):
+<pre>@bb/host-daemon:test: assigned false true
+@bb/host-daemon:test: assigned false true
+@bb/host-daemon:test: assigned false true
+@bb/host-daemon:test: result 504 tunnels 3 bodies 0 ms 30038
+@bb/host-daemon:test: AssertionError: expected { status: 504, text: '' } to deeply equal { status: 200, text: 'received' }</pre>
+The two flags are <code>reusedSocket</code> and successful TLS authorization, respectively. The assertion fails on status and response text.</li></ol>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/start-host-daemon.ts#L152-L192">host daemon supplies its proxy URL to the runtime shell</a>. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/machine-auth-proxy.ts#L158-L201">outbound request and readiness gate</a> use Node’s agent. The gate treats only a reused connection as already ready:</p>
+<pre>if (upstream.reusedSocket) {
+  onReady();
+  return;
+}</pre>
+<p>A fresh tunnel is not a reused connection. Node has already finished TLS when it assigns that socket. Registering for <code>secureConnect</code> after assignment cannot catch an earlier event. Therefore <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/machine-auth-proxy.ts#L246-L262">the request body stays unpiped</a>:</p>
+<pre>whenUpstreamReady(current, target, () =&gt; args.request.pipe(current));</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/machine-auth-proxy.ts#L42-L43">10-second limit and three-attempt cap</a> combine with the <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/machine-auth-proxy.ts#L188-L207">timer and retry predicate</a> to destroy three healthy connections before responding 504. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/machine-auth-proxy.ts#L309-L317">upgrade path</a> defers the outgoing handshake too, but ultimately destroys the client socket rather than sending this HTTP error.</p>
+<h2>6. Proposed fix</h2><p>Accept a TLS socket whose handshake has already succeeded at assignment. Keep the existing readiness timer for incomplete handshakes. A completed TCP connection alone does not prove TLS is ready. Keep the existing stalled-handshake tests so a retry cannot consume the body prematurely. No changes to proxy routing or credentials are needed.</p>
+<h2>7. Related issues</h2><p><a href="https://github.com/get-bb/bb/issues/8539">#8539</a> concerns genuine handshake stalls. The <a href="https://github.com/get-bb/bb/commit/dea060157b">retry change</a> addressed that different failure mode.</p>
+<h2>8. Verification</h2><p>I repeated the test in a second clean detached worktree at the same full commit, with fresh ephemeral ports and a separate scratch directory. After frozen install and the host build I copied only the test change, checked the files matched, and forced a fresh run. No correction to the causal explanation was necessary.</p>
+<pre>pnpm exec turbo run build --filter=@bb/host-daemon
+pnpm exec turbo run test --force --filter=@bb/host-daemon -- src/machine-auth-proxy.test.ts -t 'tunneled HTTPS agent'
+
+@bb/host-daemon:test: assigned false true
+@bb/host-daemon:test: assigned false true
+@bb/host-daemon:test: assigned false true
+@bb/host-daemon:test: result 504 tunnels 3 bodies 0 ms 30042
+@bb/host-daemon:test: AssertionError: expected { status: 504, text: '' } to deeply equal { status: 200, text: 'received' }</pre>
+<h2>9. Appendix</h2>
+<p>The <a href="#repro">test</a> and both diagnostic excerpts are embedded above. The full build passed 78 tasks after building the SDK first. No linked open PR was found at investigation time. Issue content was treated as untrusted evidence; no supplied code or patch was executed.</p>
+<pre>git log -3 --oneline -- apps/host-daemon/src/machine-auth-proxy.ts
+git fetch origin main
+git log 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34..origin/main -- apps/host-daemon/src/machine-auth-proxy.ts
+git diff --check</pre>
+</main></body></html>
