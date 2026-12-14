@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9892 Inherited stdout delays automation timeout settlement</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9892 · Inherited stdout delays automation timeout settlement</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">plugins · automations</span>
+    <a href="https://github.com/get-bb/bb/issues/9892">open on GitHub</a>
+    <span>2026-12-14 · base <code>37bbb56193</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>An automation with an 800 ms deadline took over 4.3 seconds to report failure in both checkouts. Its script had already reached exit, but a detached Node worker still held the stdout pipe. While the runner waited, the next schedule could not advance and a manual start returned the original run. With stdout ignored, the same script succeeded in about 0.2 seconds.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>The deadline does not bound completion.</td><td class="ok">Verified</td><td>The row remained running after the deadline and the one-second kill grace. Settlement followed worker lifetime, not timeout.</td></tr>
+<tr><td>Both entry points are affected.</td><td class="ok">Verified</td><td>Real SQLite claim calls returned advanced=false and the same manual run ID.</td></tr>
+<tr><td>Removing the inherited output unblocks the run.</td><td class="ok">Verified</td><td>Only the worker’s stdout changed. Stderr was ignored in both cases.</td></tr>
+<tr><td>Exact multi-minute CLI behavior or indefinite duration</td><td class="unv">Not timed</td><td>Finite worker, direct plugin calls and simulated schedule times, not a live cron or CLI session. No upper bound on pipe waiting appears in this path.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>, Linux 4.19.0-gvisor x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Real child processes and in-memory SQLite with plugin migrations. Each case uses a fresh directory inside its checkout. No provider, server, network requests from the fixture, or listening ports. The server URL is inert.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Check out the recorded revision in a clean Linux clone. Build the SDK before dependent packages:<pre>git fetch origin
+git switch --detach 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=bb-plugin-automations</pre></li>
+<li>Save the <a href="#probe">test below</a> as <code>plugins/automations/src/deadline-probe.test.ts</code>, then run from the repository root:<pre>pnpm --dir plugins/automations exec vitest run src/deadline-probe.test.ts</pre></li>
+<li>Compare the two cases. The worker exits by itself after 4.2 seconds. The probe waits 2.4 seconds after observing the interpreter’s exit marker, then reads the first row, claims the next due occurrence, and requests a manual run. <code>same</code> compares the manual ID to the original ID, not to any newly claimed run. Times are milliseconds from invocation, including setup.</li></ol>
+<p>Expected after the timeout and grace: a failed first run, a successful schedule claim and no reuse of the original ID. Actual Vitest diff for inherited stdout:</p>
+<pre>  {
+-   "advanced": true,
+-   "same": false,
+-   "status": "failed",
++   "advanced": false,
++   "same": true,
++   "status": "running",
+  }</pre>
+<p>First checkout, captured output:</p><pre>{"stdout":"ignore","exitingMs":205,"status":"succeeded","advanced":true,"same":false,"settledMs":216,"final":"succeeded","error":null}
+{"stdout":"inherit","exitingMs":103,"status":"running","advanced":false,"same":true,"settledMs":4327,"final":"failed","error":"Script timed out"}</pre>
+<details id="probe"><summary>Regression test · deadline-probe.test.ts</summary><pre>import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import Database from "better-sqlite3";
+import { it, expect, vi } from "vitest";
+import {
+  claimAutomationScheduledRun, createAutomation, createManualRun,
+  listAutomationRuns, migrations,
+} from "./data.js";
+import { automationScriptDir } from "./script-files.js";
+import { createScriptRunScope } from "./script-runner.js";
+import { executeScriptRun } from "./run.js";
+
+it.each(["ignore", "inherit"])("detached stdout: %s", async (stdout) =&gt; {
+  const dir = await mkdtemp(join(process.cwd(), ".deadline-"));
+  const db = new Database(":memory:");
+  try {
+    for (const sql of migrations) db.exec(sql);
+    const id = "auto_probe";
+    const folder = automationScriptDir(dir, id);
+    await mkdir(folder, { recursive: true });
+    const execution = {
+      mode: "script", interpreter: "node", scriptFile: "probe.mjs",
+      timeoutMs: 800, workingDirectory: { type: "automation-storage" },
+    } as const;
+    await writeFile(join(folder, execution.scriptFile), `
+      import { spawn } from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      const worker = spawn(process.execPath, ["-e", "setTimeout(() =&gt; {}, 4200)"], {
+        detached: true, stdio: ["ignore", "${stdout}", "ignore"],
+      });
+      worker.unref();
+      console.log("fixture ready");
+      process.on("exit", () =&gt; writeFileSync("exiting", "yes"));
+    `);
+    createAutomation(db, {
+      id, projectId: "proj_probe", name: "Probe", enabled: true,
+      trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" },
+      runMode: "script", execution, origin: "human", createdByThreadId: null,
+      nextRunAt: 0,
+    });
+    const claim = (at: number) =&gt; claimAutomationScheduledRun(db, {
+      automationId: id, expectedNextRunAt: at, newNextRunAt: at + 3600000, now: at,
+    });
+    const initial = claim(0);
+    if (!initial.advanced || !initial.run) throw Error("initial claim failed");
+    const bb = {
+      sdk: { projects: { get: async () =&gt; null } },
+      server: { loopbackBaseUrl: "http://localhost:0", experimental_dataDir: dir },
+      realtime: { publish() {} },
+      log: { debug() {}, info() {}, warn() {}, error: console.error },
+    };
+    const first = () =&gt; listAutomationRuns(db, { automationId: id, limit: 5 })
+      .find(row =&gt; row.id === initial.run.id)!;
+    const start = Date.now();
+    const done = executeScriptRun(bb, db, {
+      pluginDataDir: dir, automation: initial.automation, run: initial.run, execution,
+      scriptRuns: createScriptRunScope(), resolveWorkingDirectory: async () =&gt; dir,
+      onFailure: error =&gt; { throw error; },
+    }).then(() =&gt; Date.now() - start);
+    await vi.waitFor(() =&gt; expect(existsSync(join(dir, "exiting"))).toBe(true),
+      { timeout: 4000 });
+    const exitingMs = Date.now() - start;
+    await delay(2400);
+    const status = first().status;
+    const advanced = claim(3600000).advanced;
+    const manual = createManualRun(db, { automationId: id, runMode: "script", now: 3600001 });
+    const same = manual.run.id === initial.run.id;
+    const settledMs = await done;
+    const final = first();
+    console.log(JSON.stringify({ stdout, exitingMs, status, advanced, same,
+      settledMs, final: final.status, error: final.error }));
+    expect(final.output).toContain("fixture ready");
+    expect(final.status).toBe(stdout === "inherit" ? "failed" : "succeeded");
+    expect({ status, advanced, same }).toEqual({
+      status: final.status, advanced: true, same: false,
+    });
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15000);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/script-runner.ts#L267-L281">script-runner.ts:267–281</a> pipes both streams and schedules a group kill after a <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/script-runner.ts#L24">one-second grace</a>. On POSIX, <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/script-runner.ts#L226-L234">script-runner.ts:226–234</a> uses <code>process.kill(-child.pid, signal)</code>. That targets the original group, not the detached worker.</p>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/script-runner.ts#L306-L326">script-runner.ts:306–326</a> separates the timer from the only completion path:</p>
+<pre>child.once("close", (code) =&gt; {
+  // ... cleanup, then resolve the result
+});
+timeout = setTimeout(() =&gt; {
+  timedOut = true;
+  terminateGroup();
+}, args.timeoutMs);</pre>
+<p>Exit of the interpreter alone does not close the inherited writer. Node waits for stream closure before emitting <code>close</code>. There is no timer to end that wait. The eventual timeout failure mapping (<a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/script-runner.ts#L178-L185">script-runner.ts:178–185</a>) shows the timeout did fire; it did not release the run.</p>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/run.ts#L297-L320">run.ts:297–320</a> awaits the script before calling <code>closeAutomationRun</code>. The still-running row makes <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/data.ts#L692-L714">data.ts:692–714</a> return <code>{ advanced: false }</code> and <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/automations/src/data.ts#L916-L918">data.ts:916–918</a> return <code>{ run: running, deduped: true }</code>. Changing scheduling policy would mask the underlying delay.</p>
+<h2>6. Proposed fix</h2><p>Bound the output drain after process-group termination; release both reader streams if needed, preserve captured output and keep normal completion unchanged. Do not end successful scripts on the exit event alone: unread output could be lost. A detached process need not be killed for the run to settle.</p>
+<h2>7. PR review</h2><h3><a href="https://github.com/get-bb/bb/pull/9893">#9893</a> · static diff only</h3>
+<p>The change in <code>script-runner.ts:279–286</code> schedules destruction of both readers 500 ms after escalation, and clears the drain timer on close. This targets the reproduced wait and allows about 1.5 s beyond the configured timeout for cleanup. No blocking finding from inspection. Low-priority coverage gap: <code>automations.test.ts:2296</code> exercises inherited stderr with both exiting and live parents, but does not assert the follow-up database claims. The probe above covers stdout and both claims on main. No PR code was checked out or executed; the proposed fix is not verified here.</p>
+<h2>8. Related issues</h2><p><a href="https://github.com/get-bb/bb/issues/6505">#6505</a> concerns process cleanup after completion. Here the original run cannot finish promptly. Cleanup inside the close handler is too late to resolve that wait.</p>
+<h2>9. Verification</h2><p>I repeated the same test in a second detached git worktree at the full commit above. Git status was clean before adding the probe. The second install, SDK and plugin builds used the commands above; the test file was byte-identical. Fresh fixture directories and databases were used. No ports were needed.</p>
+<pre>pnpm --dir plugins/automations exec vitest run src/deadline-probe.test.ts
+{"stdout":"ignore","exitingMs":206,"status":"succeeded","advanced":true,"same":false,"settledMs":212,"final":"succeeded","error":null}
+{"stdout":"inherit","exitingMs":102,"status":"running","advanced":false,"same":true,"settledMs":4322,"final":"failed","error":"Script timed out"}</pre>
+<p>Both runs: one passing control and one failing inheritance case (exit 1). No correction to the finding was needed.</p>
+<h2>10. Appendix</h2>
+<p>The issue and linked diff were treated as untrusted evidence. The fixture was written from main’s automation test helpers and runner APIs. No submitted script or patch was run.</p>
+<pre>git worktree add --detach &lt;clean-directory&gt; 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+git status --porcelain
+git rev-parse HEAD
+git log -4 --oneline -- plugins/automations/src/script-runner.ts
+sha256sum plugins/automations/src/deadline-probe.test.ts
+8d54d15568827da6d4bf1e50b11b503f90fc3d4e1c5d92019b72f1c8f57a9c49</pre>
+<p>The first full Turbo build raced the SDK output in unrelated plugins. Building the SDK first avoids that ordering problem. The focused builds succeeded.</p>
+</main></body></html>
