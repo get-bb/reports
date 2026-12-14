@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9894 Shared HTTP requests stop after an IPv4 refusal</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9894 · Shared HTTP requests stop after an IPv4 refusal</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">remote · connect</span>
+    <a href="https://github.com/get-bb/bb/issues/9894">open on GitHub</a>
+    <span>2026-12-14 · base <code>37bbb56193</code></span>
+  </p>
+  <p class="verdict"><span class="v-partial">PARTIALLY REPRODUCED</span> · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>A local service can be reachable on IPv6 but invisible to a shared link. The tunnel connects to the IPv4 loopback address only. In two checkouts, a real HTTP server answered through the tunnel until its IPv4 listener stopped. The tunnel then reported a refusal without trying IPv6. The sandbox could not bind an IPv6 listener, so the live IPv6-only case remains unverified.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>IPv4 loopback works.</td><td class="ok">Verified</td><td>The tunnel returned status 200 in both control runs.</td></tr>
+<tr><td>The share gives up before reaching a server on another address.</td><td class="ok">Verified for HTTP</td><td>Node emitted one connection attempt per failed request, to IPv4 only. The stream then closed with ECONNREFUSED.</td></tr>
+<tr><td>An HTTP host check caused the refusal.</td><td class="no">Ruled out</td><td>TCP never connected on the failing request; no HTTP request reached an application.</td></tr>
+<tr><td>A local IPv6-only Vite instance responds directly but fails through a share.</td><td class="unv">Unverified end to end</td><td>The kernel rejected the IPv6 bind. No live Vite or public gateway was used.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>, Linux x86_64 Modal sandbox, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. Real Node HTTP client and server, Connect share helpers and TunnelSession. An in-memory frame transport replaces the gateway and supplies a registered target. No bb instance, provider or persistent data directory was needed. The OS allocated ports 39005 and 33976. Each session and listener is disposed by the test.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Start in a clean repository checkout at the recorded commit.
+<pre>git fetch origin main
+git switch --detach 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+pnpm install --frozen-lockfile --prefer-offline</pre></li>
+<li>Save the <a href="#test">inline test</a> as <code>plugins/connect/src/port-family.test.ts</code>.</li>
+<li>Run from the repository root:<pre>pnpm --dir plugins/connect exec vitest run --config vitest.config.ts src/port-family.test.ts</pre></li></ol>
+<p>Expected: the IPv4 control returns 200. After the listener moves, the socket attempts include <code>::1</code> and a live IPv6 server returns 200. On a host without IPv6 the test still checks for a second attempt; it does not require success. Actual, selected output:</p>
+<pre>{"port":39005,"attempts":["127.0.0.1"],"result":200}
+IPv6 bind: EADDRNOTAVAIL (attempt check only)
+{"port":39005,"attempts":["127.0.0.1"],"result":"Error: connect ECONNREFUSED 127.0.0.1:39005"}
+AssertionError: expected [ '127.0.0.1' ] to include '::1'</pre>
+<p>Only the IPv4 address appears in the second trace. The assertion checks the attempted addresses, not merely that a closed port refused a connection.</p>
+<details id="test" open><summary>Regression test · port-family.test.ts</summary><pre>import { channel } from "node:diagnostics_channel";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import type { Socket } from "node:net";
+import { expect, it } from "vitest";
+import { TunnelSession } from "@bb/tunnel-client";
+import { decodeFrame, encodeFrame } from "@bb/tunnel-contract";
+import { shareLoopbackHost, shareLoopbackOrigin } from "./shares.js";
+
+async function requestShare(port: number) {
+  const wire = new EventEmitter();
+  const attempts: string[] = [];
+  const sockets = channel("net.client.socket");
+  function observe(event: unknown) {
+    const { socket } = event as { socket: Socket };
+    socket.on("connectionAttempt", (ip, dest) =&gt; {
+      if (dest === port) attempts.push(ip);
+    });
+  }
+  let status = 0;
+  const reply = Promise.withResolvers&lt;number | string&gt;();
+  const tunnel = Object.assign(wire, {
+    readyState: 1,
+    send(packet: Uint8Array) {
+      const frame = decodeFrame(packet);
+      if (frame.type === "resp-head") status = frame.status;
+      if (frame.type === "body-end") reply.resolve(status);
+      if (frame.type === "close-stream") reply.resolve(frame.reason);
+    },
+  });
+  const session = new TunnelSession({
+    tunnel: tunnel as never,
+    log: { warn: () =&gt; {} },
+    resolveOrigin: (target) =&gt; ({
+      kind: "ok",
+      resolved: {
+        origin: shareLoopbackOrigin(Number(target)),
+        host: shareLoopbackHost(Number(target)),
+        publicOrigin: "https://port.example",
+      },
+    }),
+  });
+  sockets.subscribe(observe);
+  try {
+    session.start();
+    const packet = encodeFrame({
+      type: "open-http",
+      streamId: 7,
+      target: String(port),
+      method: "GET",
+      path: "/",
+      headers: [],
+      hasBody: false,
+    });
+    wire.emit("message", Buffer.from(packet), true);
+    const result = await reply.promise;
+    console.log(JSON.stringify({ port, attempts, result }));
+    return { result, attempts };
+  } finally {
+    sockets.unsubscribe(observe);
+    session.dispose();
+  }
+}
+
+it("tries IPv6 loopback when IPv4 refuses a shared request", async () =&gt; {
+  const origin = createServer((_req, res) =&gt; res.end("ok"));
+  origin.listen(0, "127.0.0.1");
+  await once(origin, "listening");
+  const addr = origin.address();
+  if (!addr || typeof addr === "string") throw Error("missing port");
+  const port = addr.port;
+  try {
+    expect((await requestShare(port)).result).toBe(200);
+  } finally {
+    origin.closeAllConnections();
+    await new Promise&lt;void&gt;((resolve) =&gt; origin.close(() =&gt; resolve()));
+  }
+
+  origin.listen(port, "::1");
+  try {
+    await once(origin, "listening");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EADDRNOTAVAIL" &amp;&amp; code !== "EAFNOSUPPORT") throw error;
+    console.log("IPv6 bind:", code, "(attempt check only)");
+  }
+  try {
+    const response = await requestShare(port);
+    expect(response.attempts).toContain("::1");
+    if (origin.listening) expect(response.result).toBe(200);
+  } finally {
+    origin.closeAllConnections();
+    if (origin.listening)
+      await new Promise&lt;void&gt;((resolve) =&gt; origin.close(() =&gt; resolve()));
+  }
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/connect/src/tunnel.ts#L342-L349">Connect’s registered-port resolver</a> obtains the destination from <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/connect/src/shares.ts#L79-L85">the share helper</a>. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/connect-tunnel/index.ts#L474-L490">machine tunnel resolver</a> constructs the same IPv4 address directly. The latter was inspected, not exercised.</p>
+<pre>export function shareLoopbackOrigin(port: number): string {
+  return `http://127.0.0.1:${port}`;
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/tunnel-client/src/session.ts#L461-L470">TunnelSession.executeHttp</a> appends the request path to this origin. <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/tunnel-client/src/session.ts#L52-L65">requestOriginHttp</a> passes the resulting URL straight to Node:</p>
+<pre>const originRequest = request(args.url, options, resolve);
+originRequest.once("error", reject);
+originRequest.end(args.body);</pre>
+<p>The numeric address gives Node no hostname to resolve into alternate addresses. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/tunnel-client/src/session.ts#L514-L525">error handler</a> records the failure and sends a close-stream frame (1011) instead of trying another loopback address. The same port on IPv6 is a different TCP endpoint. Changing an HTTP header cannot change the chosen TCP endpoint.</p>
+<h2>6. Proposed fix</h2>
+<p>For shared ports, try IPv4 loopback first and IPv6 loopback second during connection setup, before sending the request or recording a refusal. Limit the candidates to loopback literals, preserve the current HTTP headers and leave the primary bb origin alone. Apply the same rule to WebSocket upgrades. Do not replay a request after any bytes have been sent. Test IPv4 preference, IPv6-only operation, and failure on both families. Until then the <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/web/src/guides/pages/remote-dev-servers.tsx#L239-L245">remote server guide</a> documents binding the service to IPv4 loopback.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9895">#9895</a> · static review only</h3>
+<p>The diff in <code>packages/tunnel-client/src/session.ts</code> (new lines 30–66, 503 and 587) supplies both loopback addresses to Node for targeted HTTP and WebSocket connections. That addresses the observed missing attempt at the common dial point. Verification gap: <code>packages/tunnel-client/test/origin-loopback.test.ts</code> skips live IPv6 cases when the host cannot bind that address. Run those cases on an IPv6-capable runner. Only the main-branch test above ran here; no PR code was checked out or executed.</p>
+<h2>8. Related issues</h2>
+<p>No additional issue was needed to isolate this failure. The linked change above already targets #9894.</p>
+<h2>9. Verification</h2>
+<p>The same investigator created a second clean detached worktree at the full SHA above, checked its clean status, installed with the frozen lockfile, copied only the test, and ran <code>pnpm --dir plugins/connect exec vitest run --config vitest.config.ts src/port-family.test.ts</code> again. New process, fresh in-memory state and new ephemeral port. The same assertion failed:</p>
+<pre>{"port":33976,"attempts":["127.0.0.1"],"result":200}
+IPv6 bind: EADDRNOTAVAIL (attempt check only)
+{"port":33976,"attempts":["127.0.0.1"],"result":"Error: connect ECONNREFUSED 127.0.0.1:33976"}
+AssertionError: expected [ '127.0.0.1' ] to include '::1'</pre>
+<p>No correction to the first trace was needed. Both runs establish the IPv4-only attempt; neither establishes a successful IPv6 bind.</p>
+<h2>10. Appendix</h2>
+<p>Setup and source checks, in addition to the reproduction commands:</p>
+<pre>git rev-parse HEAD
+git worktree add --detach CHECKOUT 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+git -C CHECKOUT status --short
+pnpm --dir CHECKOUT install --frozen-lockfile --prefer-offline
+git blame -L79,81 plugins/connect/src/shares.ts
+git fetch origin main
+git rev-parse origin/main</pre>
+<p>The final main check matched the tested commit. Test file SHA-256 (both trees): <code>82260d86d018ad0550f52a6f674e7f62816b0c50dee4cfa9073b53edd3cb3301</code>.</p>
+<p>The initial workspace build (<code>pnpm exec turbo run build</code>) failed in unrelated plugin builds. The focused test runs from source. A preliminary harness disposed the session before the control response finished; the published test waits for body-end and the two results above use that corrected harness.</p>
+<p>Issue content was treated as untrusted evidence. The test was written from repository sources and Node socket diagnostics; no commands supplied in the report were executed.</p>
+</main></body></html>
