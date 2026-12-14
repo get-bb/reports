@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9807 Server records terminal exit before the daemon receives a close</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9807 · Server records terminal exit before the daemon receives a close</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">host · workspaces</span>
+    <a href="https://github.com/get-bb/bb/issues/9807">open on GitHub</a>
+    <span>2026-12-14 · base <code>1df26c3a84</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>The server accepted a close, but the process was still alive six seconds after the same daemon reconnected. Manual close, archive after undo expiry, and thread deletion all left the daemon without a close message. The server had already recorded an exit without hearing from the process. Closing while connected, including after a normal reconnect, stopped the process.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Case</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Manual close during an outage</td><td>Verified</td><td>HTTP 200, exited/user, no close delivered. Retrying after reconnect also returned 200 without sending a close.</td></tr>
+<tr><td>Archive and delete during an outage</td><td>Verified</td><td>Both routes returned 200. Both recorded exits; both processes survived. Archive used the lifecycle sweep after simulated undo expiry.</td></tr>
+<tr><td>Connected controls</td><td>Verified</td><td>One close and no surviving PID for both online manual close and manual close following successful reattachment.</td></tr>
+<tr><td>Terminal disappears from view</td><td>Code supported</td><td>The visible query excludes exited rows. No browser check or online archive control was run.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</code>. Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. Real server routes, SQLite, daemon terminal manager and Linux PTY. In-process transport and stub workspace runtime; no network outage or UI was exercised. No provider. Each case creates a fresh test data directory and separate PTY working directory. No listening ports are needed. Only the test process’s PID is checked; cleanup shuts down the manager.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Use a clean checkout at the recorded revision. Build dependencies from the root:
+<pre>git fetch origin
+git switch --detach 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server --filter=@bb/host-daemon</pre></li>
+<li>Save the <a href="#probe">probe below</a> as <code>apps/server/test/public/reconnect-pty.test.ts</code>, then run:
+<pre>pnpm --dir apps/server exec vitest run test/public/reconnect-pty.test.ts --silent=false</pre></li>
+<li>Compare the two controls with the three offline actions. The socket stub forwards terminal frames to a single manager. The test releases output streams, calls the server’s disconnect handler, performs the action, and opens another session for the same daemon instance. It samples PID existence after six seconds and again after the manual retry.</li></ol>
+<p>Columns: case, recorded state, reason, close count, PID alive, final close count, final PID alive. Expected for each case: <code>1 false 1 false</code> after the reason. Actual output (color codes omitted):</p>
+<pre>online exited user 1 false 1 false
+after exited user 1 false 1 false
+manual exited user 0 true 0 true
+archive exited thread-archived 0 true 0 true
+delete exited thread-deleted 0 true 0 true
+
+AssertionError: expected true to be false // Object.is equality
+Tests  3 failed | 2 passed (5)</pre>
+<details id="probe"><summary>Full test · reconnect-pty.test.ts</summary><pre>import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import { getTerminalSession } from "@bb/db";
+import { TerminalManager } from "../../../host-daemon/src/terminals/terminal-manager.js";
+import { handleDaemonSocketClosed } from "../../src/internal/session-owner-side-effects.js";
+import { onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
+import { runThreadLifecycleSweep } from "../../src/services/system/periodic-sweeps.js";
+import { createTestAppHarness } from "../helpers/test-app.js";
+import {
+  seedHostSession, seedProjectWithSource, seedEnvironment, seedThread,
+  seedSession, expireArchiveUndoGrace,
+} from "../helpers/seed.js";
+
+it.each(["online", "after", "manual", "archive", "delete"])("PTY cleanup: %s", async (mode) =&gt; {
+  const h = await createTestAppHarness();
+  const path = mkdtempSync(join(process.cwd(), ".pty-check-"));
+  const { host, session } = seedHostSession(h.deps, { id: "test-pty", platform: "linux" });
+  const hostId = host.id;
+  const { project } = seedProjectWithSource(h.deps, { hostId, path });
+  const env = seedEnvironment(h.deps, { hostId, path, projectId: project.id, status: "ready" });
+  const { id: threadId } = seedThread(h.deps, {
+    environmentId: env.id, projectId: project.id, status: "idle",
+  });
+  let sessionId = session.id;
+  let connected = true;
+  let closes = 0;
+  const manager = new TerminalManager({
+    logger: h.deps.logger,
+    resolveShell: async () =&gt; "/bin/sh",
+    runtimeManager: {
+      getOrAwait: async () =&gt; null,
+      ensureEnvironment: async () =&gt; ({ path }),
+      getShellEnv: () =&gt; ({ PATH: "/usr/bin:/bin" }),
+      markTerminalActive() {}, markTerminalInactive() {},
+    } as unknown as import("../../../host-daemon/src/runtime-manager.js").RuntimeManager,
+    sendMessage(message) {
+      if (connected &amp;&amp; message.type.startsWith("terminal.")) {
+        h.deps.terminalSessions.handleDaemonTerminalMessage({ hostId, sessionId, message });
+      }
+      return connected;
+    },
+  });
+  const socket = () =&gt; ({
+    close() {},
+    send(data: string) {
+      const message = JSON.parse(data);
+      if (!message.type.startsWith("terminal.")) return;
+      if (message.type === "terminal.close") closes++;
+      void manager.handleMessage(message);
+    },
+  });
+  const reconnect = () =&gt; {
+    sessionId = seedSession(h.deps, hostId, { platform: "linux" }).id;
+    connected = true;
+    onDaemonSocketOpen(h.deps, { hostId, sessionId, socket: socket() });
+  };
+  const post = (url: string, body: object) =&gt; h.app.request("/api/v1/" + url, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  try {
+    h.hub.registerDaemon(sessionId, hostId, socket());
+    const opened = await post("terminals", {
+      cols: 80, rows: 24, target: { kind: "thread", threadId },
+      start: { mode: "command", command:
+        "exec node -e 'require(\"node:fs\").writeFileSync(\"pid\",String(process.pid));setTimeout(()=&gt;{},60000)'" },
+    });
+    expect(opened.status).toBe(201);
+    const { id: terminalId } = await opened.json();
+    const row = () =&gt; getTerminalSession(h.db, { kind: "terminal", terminalId });
+    const pid = await vi.waitFor(() =&gt; {
+      const value = Number(readFileSync(join(path, "pid"), "utf8"));
+      expect(value).toBeGreaterThan(1);
+      return value;
+    }, { timeout: 3000 });
+    const alive = () =&gt; {
+      try { process.kill(pid, 0); return true; }
+      catch (e) { if (e.code === "ESRCH") return false; throw e; }
+    };
+    expect(alive()).toBe(true);
+    if (mode !== "online") {
+      connected = false;
+      manager.releaseOutputStreams();
+      handleDaemonSocketClosed(h.deps, { sessionId });
+      expect(row()).toMatchObject({ status: "disconnected", daemonSessionId: session.id });
+    }
+    if (mode === "after") {
+      reconnect();
+      expect(row()?.status).toBe("running");
+    }
+    const close = () =&gt; post("terminals/" + terminalId + "/close", { mode: "force", reason: "user" });
+    if (mode === "archive") {
+      expect((await post("threads/" + threadId + "/archive-all", {})).status).toBe(200);
+      expireArchiveUndoGrace(h.deps, threadId);
+      await runThreadLifecycleSweep(h.deps);
+    } else if (mode === "delete") {
+      const res = await h.app.request("/api/v1/threads/" + threadId, {
+        method: "DELETE", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ childThreadsConfirmed: false }),
+      });
+      expect(res.status).toBe(200);
+    } else {
+      expect((await close()).status).toBe(200);
+    }
+    const stored = row();
+    if (stored) expect(stored).toMatchObject({ status: "exited", daemonSessionId: null });
+    if (!connected) reconnect();
+    await delay(6000);
+    const survived = alive();
+    const sent = closes;
+    if (mode === "manual") expect((await close()).status).toBe(200);
+    await delay(100);
+    console.log(mode, stored?.status ?? "absent", stored?.closeReason, sent, survived, closes, alive());
+    expect(survived).toBe(false);
+    expect(sent).toBe(1);
+  } finally {
+    connected = false;
+    await manager.shutdownAll();
+    manager.dispose();
+    await h.cleanup();
+    rmSync(path, { recursive: true, force: true });
+  }
+}, 25000);
+</pre></details>
+<h2>5. Root cause</h2>
+<ol>
+<li>Loss of transport is not a process exit. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/app.ts#L1056-L1063">daemon releases output streams</a> while the <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L2003-L2022">server disconnects running terminals</a> with <code>retainDaemonSession: true</code>. The manager still owns the PTY. A <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/terminals/terminal-manager.ts#L560-L570">close message</a> normally <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/terminals/terminal-manager.ts#L801-L825">calls session.pty.kill()</a>.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1073-L1091">manual close guard</a> only dispatches for starting or running terminals. For a disconnected row it <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1132-L1148">finalizes locally</a> with <code>kind: "exit"</code>. Thread <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1382-L1396">archive and deletion</a> use a <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1767-L1789">bulk exit path</a>; the <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1806-L1818">send loop</a> <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L483-L495">skips disconnected targets</a>.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/terminal-sessions.ts#L163-L170">exit mutation</a> writes <code>status: "exited"</code> and <code>daemonSessionId: null</code>. The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/terminal-sessions.ts#L229-L242">visible query</a> only shows <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/terminal-sessions.ts#L86-L90">nonterminal states</a>. A later close returns the exited row immediately.</li>
+<li><a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/ws/daemon-protocol.ts#L243-L259">Socket registration</a> calls reconciliation, but both <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1424-L1451">reattachment</a> and <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/terminals/terminal-session-lifecycle.ts#L1470-L1488">fallback close</a> select <code>statuses: ["disconnected"]</code>. Neither sees this row. The server has lost the distinction between a requested stop and a confirmed exit.</li>
+</ol>
+<h2>6. Proposed fix</h2>
+<p>Keep an unconfirmed close separate from a confirmed process exit. Retry it on reconnect until acknowledged, including after thread cleanup. Keep it hidden, scoped to the right host and terminal, and out of normal reattachment. Distinguish a late acknowledgement from a new exit. Test a second disconnect before confirmation and make sure a genuinely live, unclosed session still reattaches.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9808">#9808</a> · static review only</h3>
+<p>The diff distinguishes local closure from confirmed exit, retains a daemon reference, resends outstanding closes during reconnect and detaches pending rows before thread deletion. This addresses the observed short-outage mechanism. The probe ran on main only; the PR was not checked out or executed.</p>
+<p><strong>Medium risk for long outages:</strong> <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/data/terminal-sessions.ts#L298-L325">terminal-sessions.ts:298–325</a> prunes exited rows after seven days without checking for pending delivery, via the <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/services/system/periodic-sweeps.ts#L615-L623">periodic sweep</a>. A <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/packages/db/src/schema.ts#L1423-L1439">removed daemon session also nulls its reference</a>. Test a reconnect after retention sweeps before assuming the marker survives indefinitely. This is a static risk, not a measured failure on the PR.</p>
+<h2>8. Related work</h2>
+<p><a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/host-daemon/src/app.ts#L1056-L1063">Stream cleanup</a> and reattachment are compatible with preserving work through outages. The original reconciliation change came from <a href="https://github.com/get-bb/bb/pull/4271">#4271</a>, identified with git history. The problem is the missing stop request, not survival of an ordinary disconnect.</p>
+<h2>9. Verification</h2>
+<p>I repeated the test in a second detached worktree at the same SHA after verifying a clean Git status. I ran the frozen install and filtered build from section 4, copied just the probe and ran <code>pnpm --dir apps/server exec vitest run test/public/reconnect-pty.test.ts --silent=false</code>. The test harness allocated fresh directories; no TCP ports were shared. All five output rows matched the first run. Manual, archive and delete failed at <code>expect(survived).toBe(false)</code>; both controls passed. No correction was needed.</p>
+<h2>10. Appendix</h2>
+<p>The first full build encountered an unbuilt plugin SDK. Running <code>pnpm exec turbo run build --filter=@get-bb/plugin-sdk</code> before <code>pnpm exec turbo run build</code> succeeded (78 tasks). Only the filtered server/daemon build was needed for the second run. No production changes. Test SHA-256 in both checkouts:</p>
+<pre>ac80638089108e124c6bce5e4dd9fc67b8a6d6afac592746cf71601f57e9f0d8</pre>
+<p>The report was treated as untrusted evidence. The test derives from repository route fixtures, not submitted code.</p>
+</main></body></html>
