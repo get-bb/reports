@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9879 Delivery warnings age the stream instead of its pending events</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9879 · Delivery warnings age the stream instead of its pending events</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Low</span> <span class="pill">Effort: Low</span> <span class="pill">host</span>
+    <a href="https://github.com/get-bb/bb/issues/9879">open on GitHub</a>
+    <span>2026-12-14 · base <code>7f90a45f00</code></span>
+  </p>
+
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>The daemon warned at 30 seconds even though every simulated upload succeeded in 125 ms. The sink retains the first enqueue time until both queued and in-flight work drain, even after that event was delivered. A new event arrived during every upload, so the sink stayed busy but never fell behind. The test delivered all 310 events.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Regular successful posts can still produce a stall warning.</td><td class="ok">Verified</td><td>Both runs warned once at depth 1 and age 30,000 ms.</td></tr>
+<tr><td>Overlap keeps an obsolete timestamp alive.</td><td class="ok">Verified</td><td>Enqueue initializes it only once; successful settlement requires a complete drain to clear it.</td></tr>
+<tr><td>Frequency on a remote macOS host</td><td class="unv">Unverified</td><td>Neither production logs nor that network path were needed to reproduce the defect.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb main at <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>. Debian 12 x86-64, Node v22.23.5, pnpm 12.26.0. Vitest fake timers, real sink, always-open session and a delayed accepting transport. No provider, live server, port, or application data directory used.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Start with a clean bb checkout. Install locked dependencies and build the host package:
+<pre>git fetch origin
+git switch --detach 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/host-daemon</pre></li>
+<li id="test">In <code>apps/host-daemon/src/event-sink.test.ts</code>, insert this case inside the existing <code>event sink stream tick</code> suite, immediately before its slow-thread test. It reuses that suite’s helpers and timer cleanup.
+<pre>  it("does not count delivered deltas toward the age of pending work", async () =&gt; {
+    vi.useFakeTimers();
+    const logger = createLogger();
+    const accept = acceptingPostEvents();
+    const sink = createEventSink({
+      isSessionOpen: () =&gt; true,
+      logger,
+      postEvents: async (events) =&gt; {
+        await new Promise((resolve) =&gt; setTimeout(resolve, 125));
+        return accept(events);
+      },
+    });
+
+    // Each post overlaps the next delta, but the sink keeps up by batching.
+    for (let i = 0; i &lt; 310; i++) {
+      sink.emit({ threadId: "thr_1", event: textDelta("thr_1", "x") });
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    await vi.runAllTimersAsync();
+    expect(accept.mock.calls.flatMap(([events]) =&gt; events)).toHaveLength(310);
+    expect(sink.listUndeliveredThreadIds()).toEqual([]);
+    expect(logger.warn).not.toHaveBeenCalled();
+    await sink.dispose();
+  });</pre></li>
+<li>Run the file from the repository root:<pre>pnpm exec turbo run test --filter=@bb/host-daemon --force -- src/event-sink.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> 310 events accepted, no undelivered threads, zero warnings. <strong>Actual:</strong> The first two assertions pass, then the last fails. Vitest excerpt, with color and task prefixes removed:</p>
+<pre>AssertionError: expected "vi.fn()" to not be called at all, but actually been called 1 times
+
+Received:
+
+  1st vi.fn() call:
+
+    Array [
+      Object {
+        "queueAgeMs": 30000,
+        "queueDepth": 1,
+      },
+      "Daemon event queue is backing up; delivery may be stalled",
+    ]
+
+
+Number of calls: 1</pre>
+<h2>5. Root cause</h2>
+<p>The daemon forwards <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/app.ts#L636-L642">runtime events</a> to the <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/app.ts#L505-L513">session-backed sink</a>. On <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/event-sink.ts#L400-L410">emit</a>, it records an individual timestamp but also starts a separate clock:</p>
+<pre>if (backedUpSinceMs === null) {
+  backedUpSinceMs = now();
+}</pre>
+<p>When a post starts, <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/event-sink.ts#L296-L311">batch selection</a> leaves further work for the same thread in the queue. At 100 ms another delta arrives. At 125 ms the first upload finishes, but the waiting delta prevents <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/event-sink.ts#L324-L335">settlement</a> from resetting the clock:</p>
+<pre>if (queue.length === 0 &amp;&amp; inFlightByThreadId.size === 0) {
+  backedUpSinceMs = null;</pre>
+<p>Each subsequent post also overlaps a delta. A delta waits at most one post interval plus scheduling before joining a batch, not 30 seconds. Nevertheless <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/event-sink.ts#L129-L150">the pressure check</a> uses <code>const queueAgeMs = now() - backedUpSinceMs;</code>. The 30-second branch fires regardless of depth, and the warning latch then remains set until full drain. This is a diagnostic error, not evidence of lost events.</p>
+<h2>6. Proposed fix</h2>
+<p>Measure age from the earliest outstanding event, retaining its original time through posts and retries and retiring it on completion. Don’t reset on every success: a fast thread can finish beside a stuck request. Don’t use just the queue head: active posts leave the queue and concurrent failures can reinsert events out of order. Preserve the depth and age thresholds and once-per-stall behavior.</p>
+<h2>7. Verification</h2>
+<p>I created a second clean detached worktree at the full commit above, installed frozen dependencies, built the host daemon, applied only the <a href="#test">same test</a> and reran <code>pnpm exec turbo run test --filter=@bb/host-daemon --force -- src/event-sink.test.ts</code> without cache reuse. Both runs exited 1 with the same warning and <code>1 failed | 20 passed (21)</code>. The two test diffs matched byte for byte. No report correction was needed.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8172">#8172</a> concerns reconnect failure and <a href="https://github.com/get-bb/bb/issues/8312">#8312</a> concerns HTTP rejection. Neither failure is necessary here. No linked open PR was found during verification.</p>
+<h2>9. Appendix</h2>
+<p>Test times (UTC, 2026-12-14): 19:38:52 and 19:39:04. Both reported <code>Number of calls: 1</code> at <code>src/event-sink.test.ts:624:29</code>. Additional checks:</p>
+<pre>git rev-parse origin/main
+git log -SbackedUpSinceMs -- apps/host-daemon/src/event-sink.ts
+git diff --stat
+git diff --exit-code -- apps/host-daemon/src/event-sink.ts</pre>
+<p>The issue and its sample code were treated as untrusted evidence. This test was written from repository fixtures; no submitted code was run.</p>
+</main></body></html>
