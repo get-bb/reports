@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9896 Linux desktop launches hold local API connections until process exit</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9896 · Linux desktop launches hold local API connections until process exit</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">host</span>
+    <a href="https://github.com/get-bb/bb/issues/9896">open on GitHub</a>
+    <span>2026-12-14 · base <code>37bbb56193</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Opening a file succeeds, but bb waits for the launched program to quit before replying. A client with six HTTP connections can therefore get stuck after six launches. The next two launches and a status check waited in the client queue. A status check on a separate connection returned 200 while all six programs were still running.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Behavior</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Reading a file does not finish the request.</td><td class="ok">Verified</td><td>Six child processes copied their files. Five seconds later none of the six POSTs had returned.</td></tr>
+<tr><td>Later opens and status stall together.</td><td class="ok">Verified with a six-slot client</td><td>Three queued requests. The seventh reader started only after one exit. All nine responses eventually returned 200.</td></tr>
+<tr><td>The daemon itself stops responding.</td><td>Ruled out in this test</td><td>A parallel request outside the pool returned 200 during the stall.</td></tr>
+<tr><td>Specific desktop apps and browser limits</td><td class="unv">Not directly tested</td><td>No Kate, Chromium or GUI session. Six is a client limit in this experiment, not a constant in bb. The frequency across installed apps was not measured.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Public get-bb/bb main at <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>. Real host local API on loopback, OS-assigned ports 30043 then 59299. Each run used its own temporary directory inside the package, removed at teardown. No provider, external server, existing bb instance or user data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean Linux checkout run:
+<pre>git fetch origin
+git switch --detach 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+pnpm install --frozen-lockfile --prefer-offline</pre></li>
+<li>Save the <a href="#test">test below</a> as <code>apps/host-daemon/src/launch-slots.test.ts</code>. It substitutes only the desktop search directory in the runtime passed to the real opener. Each launched reader copies the selected file and waits for a release marker, with a safety timeout.</li>
+<li>Run from the repository root:
+<pre>pnpm --dir apps/host-daemon exec vitest run src/launch-slots.test.ts</pre></li>
+<li>Compare the snapshot after five seconds with the snapshot after releasing one reader. Requests 1–8 open files and request 0 checks status. The separate control request is not part of the nine.</li></ol>
+<p>Expected before closing any reader:</p><pre>held {"started":8,"replies":9,"queued":0} separate status 200</pre>
+<p>Actual output (selected lines, identical on both runs):</p><pre>held {"started":6,"replies":0,"queued":3} separate status 200
+released one {"started":7,"replies":1,"queued":2}
+released all {"started":8,"replies":9,"queued":0}
+AssertionError: expected { started: 6, replies: +0, queued: 3 } to deeply equal { started: 8, replies: 9, queued: +0 }</pre>
+<details id="test"><summary>Full regression test · launch-slots.test.ts</summary><pre>import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import { createWorkspaceOpenTargetRuntime, openPathInTargetWithRuntime } from "@bb/local-open-targets";
+import { startLocalApiServer } from "./local-api.js";
+
+it.runIf(process.platform === "linux")("releases local HTTP slots before desktop apps exit", async () =&gt; {
+  const dir = await mkdtemp(join(process.cwd(), ".launch-"));
+  const file = (n: number) =&gt; join(dir, n + ".txt");
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 6 });
+  const runtime = createWorkspaceOpenTargetRuntime();
+  runtime.desktopFileDirectories = [dir];
+  const api = await startLocalApiServer({
+    hostId: "test", dataDir: dir, getConnected: () =&gt; true,
+    serverUrl: "http://localhost:51001", serverPort: 51001,
+    localApiConfig: { bindHost: "127.0.0.1", port: 0, healthPath: "/health", healthValue: "ok" },
+    openInTarget: args =&gt; openPathInTargetWithRuntime(args, runtime),
+  });
+  console.log("test port", api.port);
+  const answers: number[] = [];
+  const requests: Promise&lt;void&gt;[] = [];
+  function send(n: number, pool: http.Agent | false = agent) {
+    const body = n ? JSON.stringify({
+      path: file(n), context: { kind: "local" }, targetId: "desktop-app:probe",
+      lineNumber: null, columnNumber: null,
+    }) : undefined;
+    return new Promise&lt;number&gt;((resolve, reject) =&gt; {
+      const req = http.request({
+        host: api.bindHost, port: api.port, agent: pool,
+        path: n ? "/open-in-target" : "/status", method: n ? "POST" : "GET",
+        headers: { "content-type": "application/json" },
+      }, res =&gt; {
+        res.resume();
+        res.on("end", () =&gt; resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  }
+  const submit = (n: number) =&gt; requests.push(send(n).then(code =&gt; {
+    expect(code).toBe(200);
+    answers.push(n);
+  }));
+  const started = () =&gt; [1,2,3,4,5,6,7,8].filter(n =&gt; existsSync(file(n) + ".read")).length;
+  const queued = () =&gt; Object.values(agent.requests).reduce((s, q) =&gt; s + (q?.length ?? 0), 0);
+  const snapshot = () =&gt; ({ started: started(), replies: answers.length, queued: queued() });
+  try {
+    await writeFile(join(dir, "reader.cjs"), `
+      const fs = require("node:fs");
+      const f = process.argv[2];
+      fs.writeFileSync(f + ".read", fs.readFileSync(f));
+      const t = setInterval(() =&gt; {
+        if (fs.existsSync(f + ".done") || !fs.existsSync(f)) clearInterval(t);
+      }, 25);
+      setTimeout(() =&gt; clearInterval(t), 12000).unref();
+    `);
+    await writeFile(join(dir, "probe.desktop"), [
+      "[Desktop Entry]", "Name=Reader", "Type=Application", "Categories=TextEditor;",
+      'Exec="' + process.execPath + '" "' + join(dir, "reader.cjs") + '" %f',
+    ].join("\n"));
+    for (let n = 1; n &lt;= 8; n++) await writeFile(file(n), String(n));
+    for (let n = 1; n &lt;= 6; n++) submit(n);
+    await vi.waitFor(() =&gt; expect(started()).toBe(6), { timeout: 4000 });
+    submit(7);
+    submit(8);
+    submit(0);
+    await delay(5000);
+    const before = snapshot();
+    console.log("held", JSON.stringify(before), "separate status", await send(0, false));
+    await writeFile(file(1) + ".done", "");
+    await vi.waitFor(() =&gt; expect(started()).toBeGreaterThanOrEqual(7), { timeout: 2000 });
+    console.log("released one", JSON.stringify(snapshot()));
+    for (let n = 2; n &lt;= 8; n++) await writeFile(file(n) + ".done", "");
+    await Promise.all(requests);
+    console.log("released all", JSON.stringify(snapshot()));
+    expect(before).toEqual({ started: 8, replies: 9, queued: 0 });
+  } finally {
+    for (let n = 1; n &lt;= 8; n++) await writeFile(file(n) + ".done", "");
+    await Promise.allSettled(requests);
+    agent.destroy();
+    await api.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 25000);
+</pre></details>
+<h2>5. Root cause</h2>
+<p>The local API awaits execFile completion for a foreground desktop process, holding a client connection for the life of the process.</p>
+<ol><li>The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/app/src/lib/api-host-daemon.ts#L62-L79">app client</a> posts to the <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/local-api.ts#L300-L323">local handler</a>. Its success response, <code>return c.json({});</code>, follows an awaited call to the opener.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/local-open-targets/src/index.ts#L1881-L1905">Linux resolver</a> builds an invocation from the desktop entry and path. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/local-open-targets/src/index.ts#L2021-L2029">platform dispatch</a> then runs <code>await execInvocation(invocation, runtime);</code>.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/local-open-targets/src/index.ts#L539-L568">default runtime</a> calls <code>await runtime.execFile(...)</code> and on Linux awaits <code>execFileAsync(file, args, { env })</code>. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/process-utils/src/host-process.ts#L136-L185">process wrapper</a> completes its promise from the Node execFile callback, not from the spawn event.</li></ol>
+<p>A short-lived launcher masks this distinction. A foreground app keeps its request outstanding, so when every slot is occupied the next request cannot even reach the handler. One exit produces exactly one reply and frees a slot. This explains why unrelated requests from the same pool stall without blocking the host event loop.</p>
+<h2>6. Proposed fix</h2>
+<p>Acknowledge Linux launches after successful spawn or a bounded startup check. Preserve early errors and avoid buffering output for the lifetime of the app. Keep completion semantics for commands that actually return data. Retain the pool test and check missing executables and immediate nonzero exits separately.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9897">#9897</a> · static review only</h3>
+<p>The proposed Linux launch path detaches the process, ignores stdio and ends the wait on early exit or after two seconds. This addresses the unbounded wait. Low-severity trade-off at <code>packages/local-open-targets/src/index.ts:562–595</code> in the diff: startup failures after the timer cannot reach the caller, and earlier failures lose stderr. Six launches can still fill the pool briefly. No blocking finding from the diff. Only trusted main was tested; the PR was not checked out or run.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9480">#9480</a> concerns remote editor routing, distinct from this local launch lifetime.</p>
+<h2>9. Verification</h2>
+<p>The same investigator created a second clean detached worktree at the recorded SHA, checked its clean status, performed a separate frozen install and copied only the same test. Running <code>pnpm --dir apps/host-daemon exec vitest run src/launch-slots.test.ts</code> there failed the same assertion on line 79 with the same three snapshots and control response. Both runs exited 1. No report correction was necessary.</p>
+<h2>10. Appendix</h2>
+<p>The first full build encountered missing SDK output. Building that prerequisite first and rerunning succeeded (78/78 tasks). The focused test also ran in the second checkout without a full build.</p>
+<pre>pnpm exec turbo run build
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+git log -1 -S'buildLinuxDesktopApplicationInvocation' -- packages/local-open-targets/src/index.ts
+git worktree add --detach "$SECOND" 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+git -C "$SECOND" status --porcelain
+pnpm --dir "$SECOND" install --frozen-lockfile --prefer-offline
+cp apps/host-daemon/src/launch-slots.test.ts "$SECOND/apps/host-daemon/src/launch-slots.test.ts"
+pnpm --dir "$SECOND/apps/host-daemon" exec vitest run src/launch-slots.test.ts</pre>
+<p>Use a fresh worktree path for <code>SECOND</code>. Issue and PR material was treated as untrusted evidence; no supplied scripts or patches were executed.</p>
+</main></body></html>
