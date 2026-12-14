@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9883 Windows machine registration is invisible to moved-mode service discovery</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9883 · Windows machine registration is invisible to moved-mode service discovery</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">desktop · host</span>
+    <a href="https://github.com/get-bb/bb/issues/9883">open on GitHub</a>
+    <span>2026-12-14 · base <code>7f90a45f00</code></span>
+  </p>
+  <p><strong>Verdict: REPRODUCED</strong> at the service discovery, supervision and lock boundary · <strong>Root-cause confidence: high</strong></p>
+<h2>1. TL;DR</h2>
+<p>A moved server leaves the original computer acting as a machine. On Windows, the launcher cannot see that the installer already manages that machine. Both clean runs triggered an unnecessary installation attempt and two competing daemon starts, each rejected by a live lock after about 13 seconds. This reproduces the software defect without running a Windows desktop session.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Existing Windows installation missed</td><td class="ok">Verified</td><td>Explicit win32 lookup returns null with installer metadata and simulated registration available.</td></tr>
+<tr><td>Desktop takes the install path</td><td class="ok">Verified</td><td>One invocation of the install callback instead of zero.</td></tr>
+<tr><td>Launcher retries against a held lock</td><td class="ok">Verified</td><td>Real moved-mode supervision and lock acquisition, two ELOCKED failures in each run.</td></tr>
+<tr><td>Native shell error, executable exit code, reboot behavior and exact cadence</td><td class="unv">Unverified</td><td>No Windows host or Electron session. Neither the OS process launcher nor shell was run.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>. Modal Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. No provider, credentials, sockets or running bb instance. Port fields are inert. Each run creates and removes a new temporary data directory inside its checkout.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone, prepare the pinned tree:<pre>git fetch origin
+git switch --detach 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#probe">test below</a> as <code>packages/bb-app/test/machine-discovery-9883.test.ts</code>. It creates a matching service record and uses the actual installer functions to construct a synthetic registry response. The baseline never even asks for it. The test holds the real daemon lock, replaces the child start with an attempt to take that same lock, and stops after two failures. Desktop and launcher are invoked separately with the same lookup.</li>
+<li>Run from the repository root:<pre>pnpm --dir packages/bb-app exec vitest run test/machine-discovery-9883.test.ts</pre>Expected: detection succeeds, no installation or launcher starts. Actual (selected lines):<pre>start at ms 2
+failure at ms 13026 ELOCKED
+start at ms 13027
+failure at ms 26100 ELOCKED
+AssertionError: expected { detected: false, installs: 1, …(1) } to deeply equal { detected: true, installs: +0, …(1) }
+- Expected
++ Received
+-   "detected": true,
+-   "errors": [],
+-   "installs": 0,
++   "detected": false,
++   "errors": [
++     "ELOCKED",
++     "ELOCKED",
++   ],
++   "installs": 1,
+ Test Files  1 failed (1)</pre></li></ol>
+<details id="probe"><summary>Reproduction test (Vitest, transpile only)</summary><pre>import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import { execHostFile } from "@bb/process-utils";
+import { findMachineServiceFile } from "@bb/config/machine-service";
+import { runMovedMode } from "../src/launcher.js";
+import { acquireDaemonLock } from "../../../apps/host-daemon/src/lock.js";
+import { keepMovedMachineConnected } from "../../../apps/desktop/src/moved-machine-service.js";
+import { serviceName, startupCommand } from "../../../apps/server/src/assets/install-machine-windows.mjs";
+
+vi.mock("@bb/process-utils", async (original) =&gt; ({ ...(await original()), execHostFile: vi.fn() }));
+
+it("leaves an installed Windows machine in charge after a move", async () =&gt; {
+  const dataDir = await realpath(await mkdtemp(join(process.cwd(), "probe-")));
+  const hostId = "host-a";
+  const serverUrl = "https://destination.example";
+  const service = { hostId, serverUrl, npmPrefix: join(dataDir, "npm"), hostDaemonPort: 48212 };
+  const record = join(dataDir, "machine-service.json");
+  const command = startupCommand({ dataDir, hostId, nodePath: "node.exe" });
+  const value = serviceName(serverUrl, hostId);
+  vi.mocked(execHostFile).mockResolvedValue({
+    stdout: "    " + value + "    REG_SZ    " + command + "\r\n", stderr: "",
+  });
+  await writeFile(record, JSON.stringify(service));
+  await writeFile(join(dataDir, "install-machine-windows.mjs"), "// inert fixture");
+  const release = await acquireDaemonLock(dataDir);
+  try {
+    const find = () =&gt; findMachineServiceFile({ dataDir, homeDir: dataDir, platform: "win32" });
+    const move = { moveId: "move", toHostName: "destination", serverUrl };
+    let installs = 0;
+    await keepMovedMachineConnected({
+      findService: find, move, stopLocalRuntime: async () =&gt; {},
+      install: async () =&gt; { installs++; return { ok: true }; },
+      logInfo: () =&gt; {},
+    });
+    let stop = false;
+    const errors: string[] = [];
+    const started = performance.now();
+    await runMovedMode({
+      context: { dataDir, logDir: dataDir, serverPort: 48211, daemonPort: 48212 },
+      bindHost: "127.0.0.1", movedFile: move, findMachineService: find,
+      processes: { daemonRun: null, serverRun: null },
+      readServerMoveMarkers: async () =&gt; ({ movedFile: move, pendingMoveImport: false }),
+      waitForMarkerPoll: () =&gt; new Promise(() =&gt; {}),
+      startResponder: async () =&gt; null,
+      isShutdownRequested: () =&gt; stop,
+      delayMilliseconds: async ({ ms }) =&gt; {
+        if (errors.length === 0) stop = true;
+        else await sleep(ms);
+      },
+      startDaemon: async () =&gt; {
+        console.log("start at ms", Math.round(performance.now() - started));
+        try {
+          const unexpectedRelease = await acquireDaemonLock(dataDir);
+          await unexpectedRelease();
+          throw Error("double acquisition");
+        } catch (e) {
+          errors.push(e.code);
+          console.log("failure at ms", Math.round(performance.now() - started), e.code);
+          if (errors.length === 2) stop = true;
+          throw e;
+        }
+      },
+    });
+    expect({ detected: (await find()) === record, installs, errors })
+      .toEqual({ detected: true, installs: 0, errors: [] });
+  } finally {
+    await release();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}, 45000);
+</pre></details>
+<h2>5. Root cause</h2>
+<p>The Windows installer (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/assets/install-machine-windows.mjs#L31-L34">install-machine-windows.mjs:31–34</a>, <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/assets/install-machine-windows.mjs#L1022-L1040">install-machine-windows.mjs:1022–1040</a>) writes <code>machine-service.json</code> under the canonical data directory and copies its own script. It starts the service, then writes a per-user Run value (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/assets/install-machine-windows.mjs#L167-L188">install-machine-windows.mjs:167–188</a>, <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/assets/install-machine-windows.mjs#L832-L851">install-machine-windows.mjs:832–851</a>). A record alone can outlive failed startup or disabled registration.</p>
+<p>The detector (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/config/src/machine-service.ts#L59-L84">machine-service.ts:59–84</a>, <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/config/src/machine-service.ts#L126-L151">machine-service.ts:126–151</a>) has no Windows source. After the Darwin and Linux branches it reaches <code>return [];</code>. No files are inspected; the lookup returns <code>null</code> even with a valid installation.</p>
+<ul><li>Desktop (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/desktop/src/main.ts#L1525-L1548">main.ts:1525–1548</a>) supplies that lookup to <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/desktop/src/moved-machine-service.ts#L130-L139">moved-machine-service.ts:130–139</a>. Only <code>existing !== null</code> prevents a stop and install. The installation path (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/desktop/src/moved-machine-service.ts#L82-L94">moved-machine-service.ts:82–94</a>) invokes <code>"/bin/sh"</code> unconditionally. A missing Unix shell explains a secondary error, not the lock contention.</li>
+<li>The launcher (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/bb-app/src/launcher.ts#L4412-L4417">launcher.ts:4412–4417</a>) makes the same decision independently in <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/bb-app/src/launcher.ts#L3754-L3793">launcher.ts:3754–3793</a>. With no service, it calls <code>await args.startDaemon()</code> and then supervises that process.</li>
+<li>A live lock heartbeat prevents reclamation. <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/lock.ts#L10-L12">lock.ts:10–12</a> and <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/host-daemon/src/lock.ts#L116-L155">lock.ts:116–155</a> give the contender 13 one-second retries before propagating <code>ELOCKED</code>. This is expected exclusion, not a stale lock.</li>
+<li>There are two retry paths. A managed process exiting after readiness triggers <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/bb-app/src/launcher.ts#L3576-L3613">launcher.ts:3576–3613</a> with the <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/bb-app/src/launcher.ts#L155-L155">launcher.ts:155–155</a> delay. A startup failure clears the run (<a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/bb-app/src/launcher.ts#L3287-L3326">launcher.ts:3287–3326</a>); the first retry may be immediate, and subsequent failures inside <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/bb-app/src/launcher.ts#L3360-L3388">launcher.ts:3360–3388</a> wait one second. The probe exercises failed startup, not a child that already passed readiness. The exact process-to-process interval is not guaranteed.</li></ul>
+<h2>6. Proposed fix</h2><p>Teach shared service discovery to verify the Windows installer record and the matching per-user startup registration for the canonical data directory. Do not rely on a leftover JSON file, change lock recovery, or slow down legitimate retries. Test matching, missing and stale installations and verify the behavior on Windows with and without a registration. Keep Windows service removal guidance separate from systemd commands.</p>
+<h2>7. Verification</h2><p>I created a second clean detached worktree at the same SHA with <code>git worktree add --detach &lt;second-checkout&gt; 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>, verified its clean status, ran the frozen install, copied only the test, and repeated <code>pnpm --dir packages/bb-app exec vitest run test/machine-discovery-9883.test.ts</code>. The same assertion failed with another fresh directory; no ports were bound. No correction to the diagnosis was needed. Timing is limited to lock acquisition and failed startup, not the native restart interval.</p>
+<pre>start at ms 2
+failure at ms 13025 ELOCKED
+start at ms 13026
+failure at ms 26050 ELOCKED
+AssertionError: expected { detected: false, installs: 1, …(1) } to deeply equal { detected: true, installs: +0, …(1) }
+- Expected
++ Received
+-   "detected": true,
+-   "errors": [],
+-   "installs": 0,
++   "detected": false,
++   "errors": [
++     "ELOCKED",
++     "ELOCKED",
++   ],
++   "installs": 1,
+ Test Files  1 failed (1)</pre>
+<h2>8. Related issues</h2><p>#7563 concerns recovery after an unclean shutdown. This test keeps the original holder alive the entire time. No linked open pull request was found at verification.</p>
+<h2>9. Appendix</h2><p>Source checks: <code>git rev-parse HEAD</code>, <code>git show &lt;base&gt;:&lt;path&gt;</code> for the lines above, and <code>git log -S findMachineServiceFile</code>. The first full Turbo build lacked SDK output; building the SDK first as shown above cleared it (78/78 tasks). The first draft of the harness failed to load a module spy; both measured runs used the corrected factory shown here. All issue material was treated only as untrusted evidence.</p>
+</main></body></html>
