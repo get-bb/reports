@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9799 A pooled HTTP request can race the bb listener’s idle close</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9799 · A pooled HTTP request can race the bb listener’s idle close</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium priority</span> <span class="pill">Effort: Low</span> <span class="pill">remote</span>
+    <a href="https://github.com/get-bb/bb/issues/9799">open on GitHub</a>
+    <span>2026-12-14 · base <code>1df26c3a84</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>The proxy returned 502 on its second request. An immediate retry reached bb over a new connection. bb passes no idle timeout to the HTTP adapter. On Node 22.23.5 a pooled socket closes at about six seconds, so a request selected just before expiry can fail before reaching the handler. A local Node proxy controls the scheduling gap. This demonstrates the race, not its frequency or the behavior of any particular proxy product.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>bb uses a short HTTP idle window.</td><td class="ok">Verified</td><td>The running listener reported 5,000 ms plus a 1,000 ms buffer. It advertised five seconds and closed the first socket at 6,005 ms in both runs.</td></tr>
+<tr><td>A pooled request can fail and a fresh retry can succeed.</td><td class="ok">Verified</td><td>Both runs showed ECONNRESET on a reused connection. Only two handler hits for three requests. No authentication, RPC, or database required.</td></tr>
+<tr><td>The header alone demonstrates a proxy error.</td><td>Insufficient</td><td>The same header appeared in a successful shorter-gap control. The relative timing of selection, write and close matters.</td></tr>
+<tr><td>Specific proxy implementations and the released build behave identically.</td><td class="unv">Unverified</td><td>Only the pinned main listener and a local HTTP/1.1 proxy were exercised. No packet capture or measurement of field incidence.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Linux x86_64, Node v22.23.5, pnpm 12.26.0, <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/pnpm-lock.yaml#L1400-L1402">@hono/node-server 2.1.11</a>.</li>
+<li>get-bb/bb main: <code>1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</code>. Frozen install. No provider, saved data, or live bb instance.</li>
+<li>Listener and proxy on IPv4 loopback: 47120/47121, then 48120/48121. Control: 49120/49121. Separate empty BB_DATA_DIR directories for the two checkouts; the listener does not open a store.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb clone, build the listener. Building the SDK first avoids a cold build ordering error.
+<pre>git fetch origin
+git switch --detach 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save this test as <code>idle-probe.mjs</code> in the checkout root. It runs the built bb listener in a separate worker so its idle timer keeps running while the proxy pauses. The second request selects the socket after 5.8 seconds; a 400 ms pause delays the write across expiry. The proxy maps upstream errors to 502, not a preselected request number.
+<pre id="probe">import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+import { Agent, createServer, get } from 'node:http';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+import assert from 'node:assert/strict';
+
+const host = '127.0.0.1';
+const port = Number(process.argv[2]);
+if (!isMainThread) {
+  const { startHttpListener } = await import('./apps/server/dist/start-server.js');
+  let hits = 0;
+  const server = startHttpListener({
+    serverConfig: { BB_SERVER_BIND_HOST: host, BB_SERVER_PORT: port },
+    fetch: () =&gt; new Response('hit ' + (++hits)),
+  });
+  server.once('connection', socket =&gt; {
+    const start = Date.now();
+    socket.once('close', () =&gt; parentPort.postMessage(Date.now() - start));
+  });
+  await once(server, 'listening');
+  parentPort.postMessage([server.keepAliveTimeout, server.keepAliveTimeoutBuffer]);
+  parentPort.once('message', () =&gt; server.close());
+} else {
+  const worker = new Worker(new URL(import.meta.url), { argv: process.argv.slice(2) });
+  const [limits] = await once(worker, 'message');
+  console.log('idle + buffer (ms):', ...limits);
+  let closed;
+  worker.once('message', ms =&gt; { closed = ms; });
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  let calls = 0;
+  const proxy = createServer((req, res) =&gt; {
+    // Overlap the proxy's reuse decision with expiry on the separate bb loop.
+    const second = ++calls === 2;
+    const upstream = get({ host, port, agent }, incoming =&gt; {
+      res.setHeader('x-hint', incoming.headers['keep-alive'] ?? 'none');
+      incoming.pipe(res);
+    });
+    if (second) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+    upstream.on('socket', () =&gt; res.setHeader('x-reused', String(upstream.reusedSocket)));
+    upstream.on('error', err =&gt; { res.writeHead(502); res.end(err.code); });
+  });
+  proxy.listen(port + 1, host);
+  await once(proxy, 'listening');
+  async function call() {
+    const r = await fetch('http://' + host + ':' + (port + 1));
+    console.log(r.status, 'reused=' + r.headers.get('x-reused'),
+                r.headers.get('x-hint') ?? '-', await r.text());
+    return r.status;
+  }
+  try {
+    const first = await call();
+    await sleep(5800);
+    const next = await call();
+    const retry = await call();
+    console.log('first socket closed after (ms):', closed ?? 'not yet');
+    assert.deepEqual([first, next, retry], [200, 200, 200]);
+  } finally {
+    agent.destroy();
+    proxy.close();
+    worker.postMessage('stop');
+  }
+}
+</pre></li>
+<li>With the two ports free, run:
+<pre>BB_DATA_DIR="$(mktemp -d ./data-XXXXXX)" node idle-probe.mjs 47120</pre>
+Expected: three successful responses and a passing assertion. Actual stdout and assertion excerpt (exit 1):
+<pre>idle + buffer (ms): 5000 1000
+200 reused=false timeout=5 hit 1
+502 reused=true - ECONNRESET
+200 reused=false timeout=5 hit 2
+first socket closed after (ms): 6005
+AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+
+  [
+    200,
++   502,
+    200,
+-   200
+  ]</pre></li>
+<li>Control: change only <code>sleep(5800)</code> to <code>sleep(4500)</code> in a copy named <code>idle-control.mjs</code>. Keep the same scheduling pause.
+<pre>BB_DATA_DIR="$(mktemp -d ./data-XXXXXX)" node idle-control.mjs 49120</pre>
+Actual (exit 0):
+<pre>idle + buffer (ms): 5000 1000
+200 reused=false timeout=5 hit 1
+200 reused=true timeout=5 hit 2
+200 reused=true timeout=5 hit 3
+first socket closed after (ms): not yet</pre></li></ol>
+<p>Scheduling is important: if the proxy processes the close before selecting a socket, it can open a new one instead. Check the reuse flag before interpreting the result.</p>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/start-server.ts#L547-L554">runServer</a> passes the application handler to <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/start-server.ts#L118-L124">startHttpListener</a>. The latter delegates to <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/start-server.ts#L12">Hono’s Node adapter</a>:</p>
+<pre>return serve({
+  hostname: args.serverConfig.BB_SERVER_BIND_HOST,
+  port: args.serverConfig.BB_SERVER_PORT,
+  fetch: args.fetch,
+});</pre>
+<p>No server options override Node’s idle policy. The installed adapter calls <code>(options.createServer || createServer)(options.serverOptions || {}, requestListener)</code>. Node arms the idle timer after a response for <code>keepAliveTimeout + keepAliveTimeoutBuffer</code>. This is not a limit on the time to process the next request.</p>
+<p>The pool still has a usable socket when it assigns the second request. The server then expires that socket before the proxy flushes the request. Node reports ECONNRESET to the proxy; bb never sees that request. This explains why a subsequent fresh request is only hit 2. An orderly close noticed before reuse does not by itself cause an error.</p>
+<h2>6. Proposed fix</h2>
+<p>Set an explicit HTTP idle lifetime longer than the intended upstream pool window. Check both socket reuse and shutdown with in-flight requests. For a 60-second pool, a modest extra margin moves the server close beyond pool retirement. Longer idle lifetimes retain more sockets; they cannot protect every possible pool. Retire upstream connections earlier where possible. Keep header-read policy distinct from idle time and check <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34/apps/server/src/start-server.ts#L657-L669">server shutdown</a> separately.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9800">#9800</a> · static review only</h3>
+<p>At <code>883d943a6d</code>, the change passes explicit timeouts to the adapter and shortens the idle timer during shutdown. It addresses the measured cause for a one-minute pool. The tests cover configuration, advertised lifetime and shutdown. Low severity, <code>apps/server/test/app/http-listener-keep-alive.test.ts:83–112</code>: values and a single response do not exercise reuse across the old expiry boundary. A two-request check would add coverage. No blocking finding from the diff. Only trusted main was built and exercised; PR behavior remains unverified.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9471">#9471</a> also involves a reverse proxy, but concerns request validation. Here the failing request never reaches the handler.</p>
+<h2>9. Verification</h2>
+<p>The same investigator repeated the test in a second clean detached worktree at the exact SHA above, with a fresh frozen install, SDK and server builds, a separate empty directory, and new ports. The same unmodified test failed again (exit 1). No verdict correction was needed.</p>
+<pre>BB_DATA_DIR="$(mktemp -d ./data-XXXXXX)" node idle-probe.mjs 48120
+idle + buffer (ms): 5000 1000
+200 reused=false timeout=5 hit 1
+502 reused=true - ECONNRESET
+200 reused=false timeout=5 hit 2
+first socket closed after (ms): 6005</pre>
+<h2>10. Appendix</h2>
+<p>Build note: the first full Turbo run encountered a missing plugin SDK build. After building the SDK, all 78 workspace tasks succeeded. The second checkout used the filtered server build. Inspection and verification commands in addition to those above:</p>
+<pre>git rev-parse HEAD
+git log -1 -L 118,124:apps/server/src/start-server.ts
+pnpm exec turbo run build
+git worktree add --detach ./verify 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
+git -C ./verify status --short
+git -C ./verify rev-parse HEAD</pre>
+<p>The test and observed results are embedded above. The issue and linked diff were treated as untrusted evidence; no supplied code or PR branch was executed.</p>
+</main></body></html>
