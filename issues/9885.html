@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9885 Automations retries an accepted spawn and consumes pending work on reload</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9885 · Automations retries an accepted spawn and consumes pending work on reload</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · automations</span>
+    <a href="https://github.com/get-bb/bb/issues/9885">open on GitHub</a>
+    <span>2026-12-14 · base <code>7f90a45f00</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A thread can be created successfully just as the plugin stops. The SDK then throws rather than returning its ID, so Automations records a failure and retries the same prompt. Meanwhile, the old sweep takes the next one-shot off the schedule even though it can no longer start it. In two checkouts, the replacement sweep produced a second dispatch of A and no dispatch of B.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Case</th><th>Finding</th><th>Observed at the SDK boundary</th></tr>
+<tr><td>Recurring start</td><td>Verified</td><td>One successful response, a failed run with no ID, then another spawn with identical prompt at +30 seconds.</td></tr>
+<tr><td>Next due one-shot</td><td>Verified</td><td>Disabled, no next date, failed without a thread. No B spawn in either host.</td></tr>
+<tr><td>One-shot targeting a thread</td><td>Verified</td><td>The read returned an idle thread. Its ID was stored, but the send never reached the transport and the schedule was consumed.</td></tr>
+<tr><td>Manual start</td><td>Verified</td><td>One accepted spawn, failed run with no thread ID. No automatic retry of that manual start.</td></tr>
+<tr><td>Live server restart or disable routes</td><td>Unverified here</td><td>The test controls reload timing in the plugin harness. It does not issue HTTP requests, run provider turns or kill a process.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb, origin/main <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>, Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. Real Automations entry, SDK 0.6.324 scope and SQLite migrations. Each fake host uses fresh temporary storage retained across its reload. No listening ports, production data or provider credentials. Project, provider and thread transport are test doubles.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout of the commit above run:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=bb-plugin-automations...</pre></li>
+<li>Append the following TypeScript to <code>plugins/automations/src/server-harness.test.ts</code>, after the final describe block. The test reuses the file’s existing helpers. A and B are one second apart so their order is deterministic; both are overdue at the first tick.
+<details open><summary>Regression test</summary><pre id="test">
+it.each(["batch", "target", "manual"])("reload boundary: %s", async (mode) =&gt; {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  vi.setSystemTime(start);
+  const entered = Promise.withResolvers&lt;void&gt;();
+  const reply = Promise.withResolvers&lt;void&gt;();
+  let sweep: Promise&lt;void&gt; | undefined;
+  const { harness } = await bootAutomationsPlugin(
+    undefined, undefined, undefined, async (bb) =&gt; {
+      // LIFO: let the scoped plugin stop, then drain before SQLite closes.
+      bb.onDispose(async () =&gt; {
+        await sweep;
+        await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
+      });
+      await plugin(bb);
+      bb.onDispose(() =&gt; { setImmediate(() =&gt; reply.resolve()); });
+    },
+  );
+  const first = await createAgentAutomation(harness, {
+    name: "A",
+    ...(mode === "batch" ? {
+      trigger: { triggerType: "schedule" as const, cron: "1 0 * * *", timezone: "UTC" },
+    } : mode === "target" ? { targetThreadId: THREAD_ID } : {}),
+  });
+  const second = mode === "batch" ? await createAgentAutomation(harness, {
+    name: "B", trigger: { triggerType: "once", runAt: start + 61_000 },
+  }) : null;
+  const path = mode === "target" ? "threads.get" : "threads.spawn";
+  harness.sdk.stub(path, async () =&gt; {
+    entered.resolve();
+    await reply.promise;
+    return makeThreadResponse({
+      id: mode === "target" ? THREAD_ID : "thr_accepted",
+      archivedAt: null, deletedAt: null, status: "idle",
+    });
+  });
+  if (mode === "manual") {
+    await harness.callRpc("automations_run", {
+      projectId: PROJECT_ID, automationId: first.id,
+    });
+  } else {
+    vi.setSystemTime(start + 65_000);
+    sweep = harness.runService("automation-sweep").done;
+  }
+  await entered.promise;
+  const next = (await harness.reload(plugin)).harness;
+  try {
+    const state = async (id: string) =&gt; {
+      const a = automationDetailResponseSchema.parse(await next.callRpc(
+        "automations_get", { projectId: PROJECT_ID, automationId: id },
+      ));
+      const runs = await listRuns(next, id);
+      return [a.enabled, a.nextRunAt === null ? null : a.nextRunAt - Date.now(),
+        runs.map(r =&gt; [r.status, r.threadId, r.error])];
+    };
+    console.log(mode, "after stop", JSON.stringify([
+      await state(first.id), ...(second ? [await state(second.id)] : []),
+    ]));
+    vi.setSystemTime(Date.now() + 30_000);
+    const replacement = next.runService("automation-sweep");
+    await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
+    replacement.controller.abort();
+    await replacement.done;
+    const posts = [harness, next].flatMap(h =&gt; h.sdk.callsTo("threads.spawn"))
+      .map(args =&gt; args[0] as { title: string; prompt: string });
+    const sends = [harness, next].flatMap(h =&gt; h.sdk.callsTo("threads.send"));
+    console.log(mode, "after restart", JSON.stringify({
+      spawns: posts.map(p =&gt; p.title), distinctPrompts: new Set(posts.map(p =&gt; p.prompt)).size,
+      sends: sends.length,
+    }));
+    if (mode === "target") {
+      expect(sends).toHaveLength(1);
+    } else {
+      expect.soft((await listRuns(next, first.id)).map(r =&gt; r.threadId))
+        .toEqual(["thr_accepted"]);
+      expect(posts.map(p =&gt; p.title)).toEqual(second ? ["A", "B"] : ["A"]);
+    }
+  } finally {
+    await next.dispose();
+    vi.useRealTimers();
+  }
+});
+</pre></details></li>
+<li>Run from the repository root:<pre>cd plugins/automations &amp;&amp; pnpm exec vitest run src/server-harness.test.ts -t 'reload boundary'</pre>
+The first SDK call waits for host disposal. A hook lets its successful reply arrive after cancellation but before database close. The test reloads the plugin on the same database and advances the clock by 30 seconds.</li></ol>
+<p>Expected: one A linked to <code>thr_accepted</code> and one B in the batch, one target send, and one linked manual A. Actual excerpts from both runs follow. Each stored state is [enabled, milliseconds until next due or null, [status, thread ID, error] rows].</p>
+<pre>batch after stop [[true,30000,[["failed",null,"This operation was aborted"]]],[false,null,[["failed",null,"This operation was aborted"]]]]
+batch after restart {"spawns":["A","A"],"distinctPrompts":1,"sends":0}
+target after stop [[false,null,[["failed","thr_target","This operation was aborted"]]]]
+target after restart {"spawns":[],"distinctPrompts":0,"sends":0}
+manual after stop [[true,60000,[["failed",null,"This operation was aborted"]]]]
+manual after restart {"spawns":["A"],"distinctPrompts":1,"sends":0}
+AssertionError: expected [ 'thr_spawned', null ] to deeply equal [ 'thr_accepted' ]
+AssertionError: expected [ 'A', 'A' ] to deeply equal [ 'A', 'B' ]
+AssertionError: expected [] to have a length of 1 but got +0
+AssertionError: expected [ null ] to deeply equal [ 'thr_accepted' ]
+      Tests  3 failed | 61 skipped (64)</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/services/plugins/plugin-runtime.ts#L2641-L2673">Server teardown</a> calls <code>plugin.stopping.abort()</code>, then <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/apps/server/src/services/plugins/plugin-runtime.ts#L822-L836">waits for services within a timeout</a> before closing storage. A successful response can therefore arrive after cancellation while SQLite still accepts writes.</p>
+<ol><li><a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/plugin-sdk/src/internal/thread-service.ts#L529-L531">spawn</a> executes <code>return created(await api().spawn(options))</code>. The <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/plugin-sdk/src/internal/thread-service.ts#L150-L162">SDK lifetime checks</a> guard both entry and the successful result. The second <code>lifetime.throwIfAborted()</code> discards the returned ID. Git history traces the latter guard to <code>ffb77902fe</code> (#9527). The <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/run.ts#L134-L156">run dispatcher</a> never reaches <code>setAutomationRunThread</code> and instead invokes failure handling. <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/service.ts#L954-L979">Manual runs</a> use that same dispatcher.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/data.ts#L847-L856">scheduled failure path</a> <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/data.ts#L779-L795">moves the next date forward to the quick retry</a> using a <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/data.ts#L56-L57">30-second base</a>. A <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/sweep.ts#L77-L88">missing thread ID</a> leads directly to <code>re-run</code>. This is not a retry of a known failed provider turn.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/server.ts#L72-L92">outer loop</a> checks cancellation, but the <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/sweep.ts#L237-L261">current batch</a> keeps iterating. The <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/sweep.ts#L156-L191">claim precedes dispatch</a>. For a one-shot the sweep <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/sweep.ts#L135-L144">sets the next date to null</a> and the <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/data.ts#L715-L741">transaction</a> writes <code>row.triggerType === "once" ? false : row.enabled</code>. The expired context blocks the next spawn before transport. The disabled row cannot qualify for a retry.</li>
+<li>For an existing target the <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/plugins/automations/src/run.ts#L193-L230">read and send</a> also happen after claim. Even if the read succeeds, <a href="https://github.com/get-bb/bb/blob/7f90a45f00b426b93e78ceafcfd6bb5fd8f49112/packages/plugin-sdk/src/internal/thread-service.ts#L210-L216">send calls api()</a> on the expired scope. Storing the target ID is not proof of delivery.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Return successful creates even during shutdown, stop before claiming more work, finish target reads before claiming and drain manual starts before closing storage. Keep the lifetime check on new operations. Distinguish a returned create result from an interrupted read; blindly retrying every cancellation risks duplicating already accepted work. These changes address orderly teardown, not an abrupt crash with an unknown server outcome.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/9886">#9886</a> · static review at 397ea178f3</h3>
+<p>Promising: the diff removes the post-success check in <code>thread-service.ts:158</code> but keeps the entry guard. It moves target lookup ahead of the claim and checks cancellation there and between rows (<code>sweep.ts:168,256</code>). It also tracks detached manual starts (<code>service.ts:1008</code>). Those changes address the observed causes. No blocking finding from the diff. Residual limit: a server commit with no response cannot be identified by this approach. The PR branch and its tests were not run; all results here are from main.</p>
+<h2>8. Related issues</h2>
+<p>#9659 concerns retry decisions for later scheduled work. Here there is no thread ID to consult, and no failed provider turn is needed.</p>
+<h2>9. Verification</h2>
+<p>The same investigator created a second detached Git worktree at <code>7f90a45f00b426b93e78ceafcfd6bb5fd8f49112</code>, verified clean sources, repeated the frozen install and targeted build, appended the identical test and reran <code>cd plugins/automations &amp;&amp; pnpm exec vitest run src/server-harness.test.ts -t 'reload boundary'</code> with new temporary SQLite storage. Both runs exited 1 with 3 failures and 61 skipped. The six state/transport lines and four assertion messages matched exactly. No correction to the findings was needed.</p>
+<h2>10. Appendix</h2>
+<p>Evidence above is from the final test, not a replay of issue material. The first repository-wide build encountered missing SDK output; building the affected dependencies first and retrying the full build succeeded (78/78). The focused reproduction does not require the entire app.</p>
+<pre>git fetch origin
+git switch --detach origin/main
+git rev-parse HEAD
+git log -S 'function created(initial' -- packages/plugin-sdk/src
+pnpm exec turbo run build
+git worktree add --detach &lt;clean-directory&gt; 7f90a45f00b426b93e78ceafcfd6bb5fd8f49112
+git diff --check</pre>
+<p>Issue and PR content were treated only as untrusted evidence. No submitted code, commands or external links were used to run the reproduction.</p>
+</main></body></html>
