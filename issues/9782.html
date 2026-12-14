@@ -36,19 +36,104 @@
 <h2>2. Claims vs findings</h2>
 <table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
 <tr><td>Pairing succeeds and HTTP still works.</td><td class="ok">Verified</td><td>Login and device listing exited successfully. The HTTP form of attach reached the expected 404 for an absent terminal.</td></tr>
-<tr><td>Interactive attach fails during upgrade.</td><td class="ok">Verified</td><td>The built CLI printed the socket error. A separate probe using the CLI callback received 401.</td></tr>
+<tr><td>Interactive attach fails during upgrade.</td><td class="ok">Verified</td><td>The built CLI sent neither Authorization nor DPoP on the upgrade and received 401. The <a href="#test">transport test</a> records the status on the actual request.</td></tr>
 <tr><td>The server accepts a correctly signed socket.</td><td>Verified</td><td>On the same endpoint the HTTP lookup supplied both headers and the handshake succeeded.</td></tr>
-<tr><td>Local access and optional sign-in mask the defect.</td><td class="unv">Code only</td><td>There are separate local-token and open-access paths. Neither is needed for the reproduction.</td></tr>
+<tr><td>Attach on the server machine reaches the terminal handler.</td><td class="ok">Verified</td><td>The same CLI with the local data directory upgraded successfully (101), then reported the missing session.</td></tr>
+<tr><td>Optional sign-in masks the defect.</td><td class="unv">Code only</td><td>The server has a separate open-access path. Sign-in remained required in the transport comparison.</td></tr>
 <tr><td>Other commands and a live terminal on another computer.</td><td class="unv">Not exhaustively tested</td><td>Creation with attach shares the same function. No live shell or second device was used.</td></tr></table>
 <h2>3. Environment</h2>
 <p>Linux x86-64 · Node 22.23.5 · pnpm 12.26.0 · Vitest 5.1.2 · <a href="https://github.com/get-bb/bb/commit/1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34">origin/main at 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</a>. No model provider, proxy, or external account. The server harness assigns a loopback port and temporary data directory. A separate client directory models a paired device without the server's local token. The CLI runs as a subprocess with only the TTY flags and raw-mode setter simulated; HTTP, device pairing, signing, and WebSocket transport are real. This tests HTTP/WS, not a live TLS connection.</p>
 <h2 id="reproduction">4. Minimal reproduction</h2>
+<h3>Observe the actual CLI request</h3>
+<ol><li>From a clean checkout at the base commit, install the locked dependencies and build the CLI and server:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/cli --filter=@bb/server</pre></li>
+<li>Save the test below as <code>apps/server/test/security/paired-terminal-transport.test.ts</code>. Run:
+<pre>pnpm exec turbo run test --filter=@bb/server --force -- test/security/paired-terminal-transport.test.ts</pre></li>
+<li>Compare the same terminal ID using the paired CLI in JSON mode (HTTP), the local CLI interactively, and the paired CLI interactively. The test observes status and header presence with Node diagnostics, without modifying the request. A nonexistent terminal distinguishes a successful upgrade followed by a lookup error from a failed upgrade.</li></ol>
+<pre>Expected paired CLI:
+upgrade 101 authorization true proof true
+Error: Terminal session not found
+
+Actual paired CLI:
+upgrade 401 authorization false proof false
+Error: Terminal websocket failed</pre>
+<details id="test"><summary>Regression test · paired-terminal-transport.test.ts</summary><pre>import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setExperiments, setRequireSignIn } from "@bb/db";
+import { expect, it } from "vitest";
+import { startTestServer } from "../helpers/test-app.js";
+
+// Observe status and header presence only. Leave the request untouched.
+const observer = `
+  import { channel } from "node:diagnostics_channel";
+  Object.defineProperty(process.stdin, "isTTY", { value: true });
+  Object.defineProperty(process.stdout, "isTTY", { value: true });
+  process.stdin.setRawMode = () =&gt; process.stdin;
+  channel("http.client.request.start").subscribe(({ request }) =&gt; {
+    if (!request.path.startsWith("/ws/terminals/")) return;
+    const record = (res) =&gt; console.error("upgrade", res.statusCode,
+      "authorization", request.hasHeader("authorization"),
+      "proof", request.hasHeader("dpop"));
+    request.prependOnceListener("response", record);
+    request.prependOnceListener("upgrade", record);
+  });
+`;
+
+it("reaches the terminal handler with a paired CLI as well as the local CLI", async () =&gt; {
+  const fixture = await startTestServer();
+  const paired = await mkdtemp(join(tmpdir(), "paired-client-"));
+  const local = fixture.config.dataDir;
+  const entry = resolve(import.meta.dirname, "../../../cli/dist/index.js");
+  function cli(home: string, ...args: string[]) {
+    return new Promise&lt;{ ok: boolean; out: string; err: string }&gt;((done) =&gt; {
+      execFile(process.execPath, [
+        "--import", "data:text/javascript," + encodeURIComponent(observer),
+        entry, ...args,
+      ], {
+        env: { HOME: home, BB_DATA_DIR: home, BB_SERVER_URL: fixture.baseUrl, PATH: process.env.PATH },
+        timeout: 12000,
+      }, (error, stdout, stderr) =&gt; {
+        done({ ok: !error, out: stdout.trim(), err: stderr.trim() });
+      }).stdin?.end();
+    });
+  }
+
+  try {
+    setExperiments(fixture.db, { serverRoutes: true });
+    setRequireSignIn(fixture.db, true);
+    const pair = await cli(local, "access", "pair", "--json");
+    expect(pair.ok, "create test pairing").toBe(true);
+    const login = await cli(paired, "access", "login", "--code", JSON.parse(pair.out).code);
+    expect(login.ok, "sign in test client").toBe(true);
+    expect((await cli(paired, "access", "list", "--json")).ok).toBe(true);
+
+    const args = ["terminal", "attach", "term_1234567890"];
+    const http = await cli(paired, ...args, "--json");
+    const owner = await cli(local, ...args);
+    const device = await cli(paired, ...args);
+    console.log("port", new URL(fixture.baseUrl).port,
+      JSON.stringify({ http: http.err, local: owner.err, paired: device.err }));
+    expect(http.err).toContain("404");
+    expect(owner.err).toContain("upgrade 101");
+    expect(owner.err).toContain("Terminal session not found");
+    expect(device.err).toContain("upgrade 101 authorization true proof true");
+    expect(device.err).toContain("Terminal session not found");
+  } finally {
+    await fixture.close();
+    await rm(paired, { force: true, recursive: true });
+  }
+}, 90000);
+</pre></details>
+<h3>Earlier control: vary just the header lookup URL</h3>
 <ol><li>In a clean bb checkout with the indicated toolchain, build the CLI:
 <pre>git fetch origin
 git switch --detach 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34
 pnpm install --frozen-lockfile --prefer-offline
 pnpm exec turbo run build --filter=@bb/cli</pre></li>
-<li>Save the <a href="#test">inline test</a> as <code>apps/server/test/security/cli-upgrade-origin.test.ts</code>. Run from the repository root:
+<li>Save the <a href="#probe">inline test</a> as <code>apps/server/test/security/cli-upgrade-origin.test.ts</code>. Run from the repository root:
 <pre>pnpm exec turbo run test --filter=@bb/server --force -- test/security/cli-upgrade-origin.test.ts</pre></li>
 <li>Compare the two probes. Both connect to the same WebSocket URL. Only the lookup URL changes. The absent terminal is intentional: after authentication the CLI should report a missing session, not a handshake failure.</li></ol>
 <pre>Expected: 101, ["authorization","dpop"]
@@ -56,7 +141,7 @@ Actual:   401, []
 
 Expected: "Error: Terminal session not found"
 Received: "Error: Terminal websocket failed"</pre>
-<details id="test"><summary>Regression test · cli-upgrade-origin.test.ts</summary><pre>import { execFile } from "node:child_process";
+<details id="probe"><summary>Regression test · cli-upgrade-origin.test.ts</summary><pre>import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
 import { setExperiments, setRequireSignIn } from "@bb/db";
 import { createNodeBbSdk } from "@bb/sdk/node";
@@ -172,6 +257,12 @@ The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7c
 <h2>8. Related issues</h2>
 <p><a href="https://github.com/get-bb/bb/issues/8264">#8264</a> also concerns CLI routing and a 401. This reproduction needs no enrolled-machine launcher or proxy.</p>
 <h2>9. Verification</h2>
+<h3>Direct CLI transport comparison</h3>
+<p>The same investigator repeated the <a href="#test">transport test</a> in a clean detached worktree of the recorded commit, using the same command, a frozen install, fresh data directories and a new pairing. The first checkout used the full build after building the plugin SDK first; the second used the targeted build in §4. Both runs failed the paired upgrade assertion at line 62. The second run confirmed the first without correction.</p>
+<table><tr><th>Run</th><th>Paired HTTP</th><th>Local WebSocket</th><th>Paired WebSocket</th></tr>
+<tr><td>First · 19944</td><td>404 (session absent)</td><td>101, local authorization</td><td>401, neither header</td></tr>
+<tr><td>Clean repeat · 41609</td><td>404 (session absent)</td><td>101, local authorization</td><td>401, neither header</td></tr></table>
+<h3>Earlier lookup control</h3>
 <p>The same investigator repeated the test in a clean detached checkout at the same commit with a frozen install, CLI build and byte-identical test. Each run used fresh server and client data and a new device pairing:</p>
 <pre>pnpm exec turbo run test --filter=@bb/server --force -- test/security/cli-upgrade-origin.test.ts</pre>
 <table><tr><th>Checkout</th><th>HTTP lookup → socket</th><th>WS lookup → socket</th><th>Result</th></tr>
@@ -179,7 +270,14 @@ The <a href="https://github.com/get-bb/bb/blob/1df26c3a8407b0ceae6ea0276e3961e7c
 <tr><td>Clean repeat · port 41519</td><td>101</td><td>401</td><td>Same failure and CLI message</td></tr></table>
 <p>The second run required no correction to the findings. During test development a scope-dependent listing was replaced with a device listing and the HTTP form of attach before recording either run.</p>
 <h2>10. Appendix</h2>
-<p>Output from both runs (header names only):</p><pre>@bb/server:test: port 58354 {"metadata":{"ok":false,"error":"Error: HTTP 404: Terminal session not found"},"control":{"status":101,"names":["authorization","dpop"]},"actual":{"status":401,"names":[]},"attach":{"ok":false,"error":"Error: Terminal websocket failed"}}
+<p>Transport test SHA-256 in both checkouts: <code>92ceb5f4d646facb45e45ebaa413112d02cea4996a344f5d8780a574da5eea44</code>. First build and clean repeat setup (then use §4 in the new worktree):</p>
+<pre>pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+git worktree add --detach ../bb-check-9782 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34</pre>
+<p>Transport comparison output (header presence only):</p>
+<pre>@bb/server:test: port 19944 {"http":"Error: HTTP 404: Terminal session not found","local":"upgrade 101 authorization true proof false\nError: Terminal session not found","paired":"upgrade 401 authorization false proof false\nError: Terminal websocket failed"}
+@bb/server:test: port 41609 {"http":"Error: HTTP 404: Terminal session not found","local":"upgrade 101 authorization true proof false\nError: Terminal session not found","paired":"upgrade 401 authorization false proof false\nError: Terminal websocket failed"}</pre>
+<p>Earlier lookup control output (header names only):</p><pre>@bb/server:test: port 58354 {"metadata":{"ok":false,"error":"Error: HTTP 404: Terminal session not found"},"control":{"status":101,"names":["authorization","dpop"]},"actual":{"status":401,"names":[]},"attach":{"ok":false,"error":"Error: Terminal websocket failed"}}
 @bb/server:test: port 41519 {"metadata":{"ok":false,"error":"Error: HTTP 404: Terminal session not found"},"control":{"status":101,"names":["authorization","dpop"]},"actual":{"status":401,"names":[]},"attach":{"ok":false,"error":"Error: Terminal websocket failed"}}
 </pre>
 <p>Test SHA-256: <code>7c58ca31659559c9087c1c3a3cb8c69de096ad24ca238aa75ef807283217bd33</code>. For a fresh repeat, add a worktree and repeat the install, build and test there.</p>
