@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9915 Windows PTY output workers outlive their closed sockets</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9915 · Windows PTY output workers outlive their closed sockets</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">host · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/9915">open on GitHub</a>
+    <span>2026-12-15 · base <code>37bbb56193</code></span>
+  </p>
+  <p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: <strong>high</strong></p>
+<h2>1. TL;DR</h2>
+<p>Three terminals exited normally and bb finished all three sessions. All three actual Node output workers were still alive 2.5 seconds later. In DLL mode node-pty waits for more output to schedule worker disposal, but bb destroys the terminal after its output socket closes. The test runs the Windows JavaScript path on Linux, not a Windows daemon.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A completed terminal can retain its worker.</td><td class="ok">Verified</td><td>Two clean-base runs each left 3 of 3 worker threads alive past the one-second drain interval.</td></tr>
+<tr><td>DLL mode exposes a cleanup gap.</td><td class="ok">Verified</td><td>Only the non-DLL kill branch starts disposal unconditionally. The DLL branch waits for a future data event.</td></tr>
+<tr><td>This path was enabled to address separate console processes.</td><td class="ok">Verified</td><td>Commit 75e81f802a added the Windows option. No historical binary comparison.</td></tr>
+<tr><td>Specific memory cost, build range, Windows console counts and results of a local workaround.</td><td class="unv">Unverified</td><td>No Windows kernel, release comparison, or reporter patch used.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/package.json#L47">node-pty 1.2.0-beta.15</a>. No provider, daemon, TCP port or bb data store. Each run creates fresh local IPC paths and removes them in teardown.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout on Linux with mkfifo available, run:
+<pre>git fetch origin
+git switch --detach 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/host-daemon</pre></li>
+<li>Save the <a href="#probe">inline test</a> as <code>apps/host-daemon/src/terminals/conout-probe.test.ts</code>. It selects the pinned WindowsTerminal with bb’s Windows options. A FIFO and local sockets stand in for console pipes. A stub provides the native exit callback and counts releases. The terminal, agent, worker server, data flow and bb teardown are real.</li>
+<li>Run from the checkout root:<pre>pnpm --dir apps/host-daemon exec vitest run src/terminals/conout-probe.test.ts --silent=false</pre></li></ol>
+<p>Expected after the last byte and exit:</p><pre>exits=3 nativeReleases=3 liveWorkers=0</pre>
+<p>Actual, before test cleanup:</p><pre>exits=3 nativeReleases=3 liveWorkers=3
+AssertionError: expected 3 to be +0 // Object.is equality</pre>
+<p>Each worker is checked directly via its thread ID (−1 once stopped). Keeping the handle for inspection does not prevent explicit termination. The test terminates survivors in a finally block.</p>
+<h2>5. Root cause</h2>
+<ol><li>bb <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/terminals/terminal-manager.ts#L252-L275">selects the DLL backend on Windows</a> and wraps the PTY. Its <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/terminals/terminal-manager.ts#L651-L661">exit listener</a> finishes the session. After removing listeners, bb <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/terminals/terminal-manager.ts#L1118-L1126">disposes the PTY</a> through <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/terminals/terminal-manager.ts#L244-L250">the destroy method</a>.
+<pre>return platform === "win32" ? { useConptyDll: true } : {};
+// …
+dispose: () =&gt; disposeNodePty(pty),</pre></li>
+<li>In the pinned package under <code>apps/host-daemon/node_modules/node-pty/lib</code>, <code>windowsTerminal.js:106–110,151–165</code> emits normal exit on output socket close. Once ready, destroy delegates to kill. The native exit notification only records the exit code in DLL mode (<code>windowsPtyAgent.js:246–253</code>).</li>
+<li><code>windowsPtyAgent.js:184–214</code> releases native resources but registers this DLL cleanup too late:
+<pre>this._outSocket.on('data', function () {
+    _this._conoutSocketWorker.dispose();
+});</pre>
+No further data can arrive on that closed socket. With no initial data at all, WindowsTerminal can also defer destroy pending readiness.</li>
+<li><code>worker/conoutSocketWorker.js</code> leaves a listening server in the worker. EOF ends the stream but does not close that server. Only <code>windowsConoutConnection.js:98–120</code> starts the one-second drain timer that calls <code>this._worker.terminate()</code>. The missing call explains why a completed session still costs a thread, separate from any child process.</li></ol>
+<h2>6. Proposed fix</h2><p>Start the existing worker drain timer during PTY disposal without changing the Windows backend or adding a kill. Guard the private connection shape in the node-pty adapter and remove that workaround once upstream guarantees disposal. Preserve the dependency’s timer reset for any pending output. On Windows, check both silent and verbose exits, user closure, output integrity and console-host counts.</p>
+<h2>7. Verification</h2><p>The same investigator created a second clean detached worktree at <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>, checked clean status, installed frozen dependencies and built the host package. The byte-identical probe ran with fresh IPC paths:</p>
+<pre>pnpm --dir apps/host-daemon exec vitest run src/terminals/conout-probe.test.ts --silent=false
+exits=3 nativeReleases=3 liveWorkers=3
+AssertionError: expected 3 to be +0 // Object.is equality</pre><p>No correction was needed. This verifies the worker leak, not Windows private-byte growth.</p>
+<h2>8. Related issues</h2><p>#7272 concerned child console hosts, not threads. No linked open PR was found at investigation time.</p>
+<h2>9. Appendix</h2><p>Issue content was treated as untrusted evidence. No supplied commands or patches were executed. Inspection used git log and git show for the manager and read the installed dependency from the frozen install. Both scoped builds passed; the initial workspace-wide build encountered a plugin build failure.</p>
+<h3 id="probe">conout-probe.test.ts</h3>
+<pre>import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { closeSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { createServer } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import { nodePtyPlatformOptions, TerminalManager } from "./terminal-manager.js";
+
+const require = createRequire(import.meta.url);
+const { WindowsTerminal } = require("node-pty/lib/windowsTerminal");
+const utils = require("node-pty/lib/utils");
+const terminals = [];
+vi.mock("node-pty", () =&gt; ({
+  spawn(file, args, options) {
+    const pty = new WindowsTerminal(file, args, {
+      ...options,
+      ...nodePtyPlatformOptions("win32"),
+    });
+    terminals.push(pty);
+    return pty;
+  },
+}));
+
+it("releases the output workers once the terminals have exited", async () =&gt; {
+  const dir = mkdtempSync("./conout-");
+  const conin = dir + "/in";
+  execFileSync("mkfifo", [conin]);
+  const reader = openSync(conin, "r+");
+  const messages = [];
+  let conout,
+    onExit,
+    kills = 0;
+  const native = {
+    startProcess: () =&gt; ({ conin, conout, pty: 1, fd: -1 }),
+    connect(...args) {
+      onExit = args.at(-1);
+      return { pid: 12345 };
+    },
+    kill() {
+      kills++;
+    },
+  };
+  const load = vi
+    .spyOn(utils, "loadNativeModule")
+    .mockReturnValue({ module: native });
+  const manager = new TerminalManager({
+    logger: console,
+    resolveShell: async () =&gt; "/bin/sh",
+    runtimeManager: { getShellEnv: () =&gt; ({}) },
+    sendMessage(message) {
+      messages.push(message);
+      return true;
+    },
+  });
+  const workers = [];
+  try {
+    for (let i = 0; i &lt; 3; i++) {
+      conout = dir + "/out" + i;
+      const server = createServer();
+      server.listen(conout);
+      await once(server, "listening");
+      const client = once(server, "connection");
+      const id = "probe-" + i;
+      await manager.handleMessage({
+        type: "terminal.open",
+        requestId: id,
+        terminalId: id,
+        threadId: "probe",
+        target: { kind: "host_path", cwd: process.cwd() },
+        contributedEnv: [],
+        start: { mode: "shell" },
+        rows: 24,
+        cols: 80,
+      });
+      expect(messages.at(-1).type).toBe("terminal.opened");
+      const pty = terminals[i];
+      workers.push(pty._agent._conoutSocketWorker._worker);
+      const [socket] = await client;
+      server.close();
+      const data = once(pty._agent.outSocket, "data");
+      socket.write("last chunk");
+      expect((await data)[0]).toBe("last chunk");
+      onExit(0);
+      socket.end();
+      await vi.waitFor(() =&gt;
+        expect(messages.at(-1)).toMatchObject({
+          type: "terminal.exited",
+          terminalId: id,
+          exitCode: 0,
+          closeReason: "process-exit",
+        }),
+      );
+    }
+    await sleep(2500);
+    const live = workers.filter((w) =&gt; w.threadId !== -1).length;
+    console.log("exits=3 nativeReleases=" + kills + " liveWorkers=" + live);
+    expect(kills).toBe(3);
+    expect(live).toBe(0);
+  } finally {
+    manager.dispose();
+    await Promise.all(workers.map((w) =&gt; w.terminate()));
+    load.mockRestore();
+    closeSync(reader);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+</pre>
+</main></body></html>
