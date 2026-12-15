@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9938 Idle session release drops task state before emitting a terminal event</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9938 · Idle session release drops task state before emitting a terminal event</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">host · threads</span>
+    <a href="https://github.com/get-bb/bb/issues/9938">open on GitHub</a>
+    <span>2026-12-15 · base <code>37bbb56193</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>An idle thread can leave a task looking active even though neither runtime can manage it. I provisioned two directories with the host daemon’s runtime manager and moved a thread between them after a scripted turn. The source lost its only open task without reporting a completion, and the destination returned <code>stopped: false</code>. A separate server test shows why merely emitting a task completion can still leave the parent command open.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Staying in place preserves the task.</td><td>Verified</td><td>Owner and task both present, zero terminal events.</td></tr>
+<tr><td>Switching loses the task without a terminal event.</td><td>Verified</td><td>No owner or task in the source after release. Zero completions before and after resume.</td></tr>
+<tr><td>The resumed session can no longer stop the item.</td><td>Verified</td><td>Stop by the original item ID returned false.</td></tr>
+<tr><td>Specific HTTP responses, visible UI and the fate of external processes.</td><td>Unverified</td><td>Neither fixture exercises that path. An absent task is not evidence of process termination.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>, Debian 12 x86_64, Node 22.23.5, pnpm 12.26.0, repository scripted echo provider 0.0.1. Two detached checkouts in one isolated Modal sandbox. Each probe used new temporary directories for both workspaces and the bridge data. The server control used the repository test harness and fixture DB. No running bb instance, fixed ports, user data or external provider needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a disposable checkout, prepare the pinned sources:
+<pre>git fetch origin
+git switch --detach 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run generate:test-bridges --filter=@bb/agent-runtime</pre></li>
+<li>Save this as <code>check-release.ts</code> at the checkout root. It uses public manager methods, a real scripted bridge, and the policy that retains active turns. The thread is already idle.
+<pre>import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { RuntimeManager } from "./apps/host-daemon/src/runtime-manager.ts";
+import { promptTextInput } from "./packages/agent-runtime/src/test/prompt-input.ts";
+import {
+  createScriptedEchoLaunch, fullRuntimeOptions, scriptedEchoBridgeModulePath,
+  waitForThreadTurnCompleted, withBridgeLaunch,
+} from "./packages/agent-runtime/src/test/runtime-test-harness.ts";
+
+const events = [];
+const manager = new RuntimeManager({
+  bridgeBundleDir: dirname(scriptedEchoBridgeModulePath),
+  onEvent: ({ event }) =&gt; events.push(event),
+});
+const launch = createScriptedEchoLaunch({ scripted: { sessionRestorable: true } });
+async function provision(environmentId) {
+  const entry = await manager.ensureEnvironment({
+    environmentId, workspacePath: mkdtempSync(join(tmpdir(), "folder-")),
+  });
+  return withBridgeLaunch(entry.runtime, launch);
+}
+const session = {
+  projectId: "p1", threadId: "t1", providerId: "fake", options: fullRuntimeOptions,
+};
+const completions = () =&gt; events.filter(e =&gt; e.type === "item/backgroundTask/completed");
+try {
+  const source = await provision("one");
+  const target = await provision("two");
+  const identity = await source.startThread({ ...session, environmentId: "one" });
+  await source.runTurn({
+    threadId: session.threadId, options: fullRuntimeOptions,
+    input: [promptTextInput({ text: "bg_task" })],
+    additionalDirectories: [], additionalWorkspaceWriteRoots: [],
+    clientRequestId: "creq_mvtask2345",
+  });
+  await waitForThreadTurnCompleted({ events, threadId: session.threadId });
+  const task = events.find(e =&gt; e.type === "item/started" &amp;&amp; e.item.type === "backgroundTask");
+  assert.ok(task);
+  assert.equal(source.getActiveTurnId(session.threadId), null);
+  for (const environmentId of ["one", "two"]) {
+    await manager.releaseThreadFromOtherEnvironments({
+      environmentId, threadId: session.threadId, activeTurn: "keep",
+    });
+    console.log(environmentId, "owner", source.hasThread(session.threadId),
+      "open", source.hasOpenBackgroundWork(), "terminal", completions().length);
+    assert.equal(source.hasOpenBackgroundWork(), environmentId === "one");
+    if (environmentId === "one") assert.equal(completions().length, 0);
+  }
+  const atRelease = completions();
+  await target.resumeThread({
+    ...session, environmentId: "two", providerThreadId: identity.providerThreadId,
+  });
+  const result = await target.stopBackgroundTask({
+    threadId: session.threadId, itemId: task.item.id,
+  });
+  console.log("target stopped", result.stopped, "terminal", completions().length);
+  assert.equal(atRelease.length, 1);
+  assert.equal(atRelease[0].item.id, task.item.id);
+  assert.equal(atRelease[0].item.taskStatus, "stopped");
+  assert.equal(completions().length, 1);
+} finally {
+  await manager.shutdownAll();
+}
+</pre></li>
+<li>Run:
+<pre>TMPDIR=$(mktemp -d "$PWD/.probe.XXXXXX") node --conditions=source --import tsx check-release.ts</pre>
+Expected: a single stopped completion for the original ID before resume; the target need not stop it again.
+<pre>one owner true open true terminal 0
+two owner false open false terminal 1
+target stopped false terminal 1</pre>
+Actual on both runs (stack omitted):
+<pre>one owner true open true terminal 0
+two owner false open false terminal 0
+target stopped false terminal 0
+
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+0 !== 1</pre></li></ol>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/command-handlers/thread.ts#L361-L375">The daemon releases other owners before resume</a>. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/host-daemon/src/runtime-manager.ts#L434-L458">manager</a> excludes the current environment and awaits <code>entry.runtime.stopThread(...)</code> on an idle old owner. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/bridge-protocol-adapter.ts#L409-L426">adapter</a> sends a release for an idle session. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/tests/scripted-echo-provider/src/provider-bridge.ts#L1292-L1315">test provider</a> deletes its tasks and acknowledges the stop without sending task deltas.</p>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/runtime.ts#L2495-L2534">Successful stop</a> calls <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/runtime.ts#L858-L870">forgetThreadRuntimeStateForProviderState</a>, which invokes <code>backgroundWorkState.clearThread(threadId)</code>. This <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/runtime-background-work-state.ts#L41-L43">only deletes the map entry</a>. Unlike <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/runtime.ts#L365-L376">provider process detachment</a>, this path never calls <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/runtime-background-work-state.ts#L67-L86">settleThread</a> to construct thread-scoped completions. By shutdown the map is empty. <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/agent-runtime/src/runtime.ts#L2575-L2585">Targeted Stop</a> returns false when its local lookup misses. No event is available for the daemon to forward.</p>
+<p>Parent commands matter too. <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/plugins/provider-codex/src/delta-translation.ts#L132-L194">Codex translation</a> links a background item to a command via <code>parentRef</code>. Server reconciliation <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/db/src/data/events.ts#L5988-L6029">excludes tasks with an existing completion</a> and <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/server/src/services/threads/background-task-reconciliation.ts#L194-L237">uses open tasks to find their parent</a>. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/server/src/services/threads/background-task-reconciliation.ts#L242-L286">parent interruption path</a> reads the still-open command and its recorded output. The appendix tests the risk of skipping that path; it does not claim the scripted workflow itself created a parent command.</p>
+<h2>6. Proposed fix</h2>
+<p>Settle outstanding session-owned tasks at confirmed release and interrupt each still-open parent with its recorded output during server ingestion. Preserve real completions and independently managed scripts. Use the existing task identity and status, not a blanket close of every item on the thread. Do not synthesize success on a refused or uncertain release. Enqueue completions before the new session starts emitting events. Handle duplicate delivery without repeating either completion. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/domain/src/background-task.ts#L7-L17">script ownership rule</a> and <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/server/src/services/threads/background-task-reconciliation.ts#L156-L180">existing server exception</a> preclude treating every task as session-owned.</p>
+<h2>7. Verification</h2>
+<p>I repeated the probe in a second clean worktree created with <code>git worktree add --detach &lt;fresh-path&gt; 37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>. After the frozen install and SDK build I built the runtime dependencies with <code>pnpm exec turbo run build --filter=@bb/agent-runtime...</code> and repeated step 4 with a fresh TMPDIR. Same counts, same false result and same assertion failure. Both checkouts also passed the unmodified server control and failed the child-first variant below. No correction to the verdict was needed.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9417">#9417</a> concerns recovery after tracking is already lost. Here the loss occurs before Stop is attempted. No open linked PR was found.</p>
+<h2>9. Appendix · testing a child-only settlement</h2>
+<p>After building (the full <code>pnpm exec turbo run build</code> passed after building the SDK first), run the existing <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/server/test/internal/background-task-reconciliation.test.ts#L445-L548">parent output test</a> unchanged:</p>
+<pre>pnpm exec turbo run test --filter=@bb/server --output-logs=full -- test/internal/background-task-reconciliation.test.ts -t 'interrupts a background task'
+Tests  1 passed | 26 skipped (27)</pre>
+<p>Then insert the following before line 523 of that test file, after the turn has ended and before reconciliation. This models an already-persisted child completion without its parent. Repeat the same command.</p>
+<pre>      seed(7, {
+        type: "item/backgroundTask/completed",
+        scope: threadScope(),
+        itemId: "background-cmd-1",
+        itemKind: "backgroundTask",
+        data: {
+          providerThreadId: "codex-thread-1",
+          item: {
+            id: "background-cmd-1", type: "backgroundTask",
+            familyId: "exec-1", taskType: "local_bash", description: "npm run dev",
+            status: "interrupted", taskStatus: "stopped", ownerStopped: true,
+            skipTranscript: false, foreground: false, stoppable: true,
+            parentToolCallId: "cmd-1",
+          },
+        },
+      });</pre>
+<p>Expected one command completion retaining the streamed output. Instead, the server found no open task to reconcile, even on retry:</p>
+<pre>AssertionError: expected [] to have a length of 1 but got +0
+expect(commandCompletions).toHaveLength(1);</pre>
+<p>Issue material was treated as untrusted evidence. The tests were derived from the pinned repository, not run from the report submitted to GitHub.</p>
+</main></body></html>
