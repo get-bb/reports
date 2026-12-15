@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #9917 Desktop mistakes an unrelated process for a launcher during move confirmation</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#9917 · Desktop mistakes an unrelated process for a launcher during move confirmation</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">desktop · connect</span>
+    <a href="https://github.com/get-bb/bb/issues/9917">open on GitHub</a>
+    <span>2026-12-15 · base <code>37bbb56193</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Desktop can miss a completed server move and try to start the old local server. When the local port refuses a connection, desktop waits if it believes the launcher is still running. A different program with the same process number is enough to trigger that wait. The startup check has no time to retry, so it rejects the move immediately.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A stale record can block a move when its PID belongs to another process.</td><td class="ok">Verified</td><td>Two runs with a real Vitest worker PID returned <code>timed-out</code>.</td></tr>
+<tr><td>The same move works without that record.</td><td class="ok">Verified</td><td>Both controls returned <code>committed</code> on the same respective ports.</td></tr>
+<tr><td>The recorded number was a non-leader Linux thread after reboot, and the packaged app failed to open the remote session.</td><td class="unv">Unverified</td><td>No reboot, thread-ID reuse, packaged UI or live Connect session tested. The reason for the stale file is unknown.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64 (gVisor 4.19.0), Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Desktop package 0.52.0 at <code>37bbb56193d4eed58330854025cc1f3b9ccb4ca0</code>. No provider or running bb instance needed. Each run used a fresh temporary directory and a new ephemeral loopback port closed before the probe. The remote target is synthetic and never contacted.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout at the commit above, prepare the workspace:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre>The SDK build avoids a missing SDK output seen on the first parallel build.</li>
+<li>Save the <a href="#test">test below</a> as <code>apps/desktop/test/move-check.test.ts</code>. It writes a valid move, checks it, then adds a record pointing to the live test worker but naming a different program and launch time.</li>
+<li>Run <pre>pnpm --filter @bb/desktop exec vitest run test/move-check.test.ts</pre>Expected: both checks return <code>committed</code>. Actual output (selected lines):<pre>37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+{ port: 57521, probe: 'refused', live: false, result: 'committed' }
+{ port: 57521, probe: 'refused', live: true, result: 'timed-out' }
+AssertionError: expected 'timed-out' to be 'committed' // Object.is equality
+Expected: "committed"
+Received: "timed-out"
+ ❯ test/move-check.test.ts:60:27
+      Tests  1 failed (1)</pre></li></ol>
+<details open id="test"><summary>move-check.test.ts</summary><pre>import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { writeBbAppRuntimeFile } from "@bb/config/app-runtime-file";
+import { writeServerMovedFile } from "@bb/server-archive";
+import { expect, it } from "vitest";
+import {
+  hasLiveBbAppLauncher,
+  probeLocalServerMove,
+  readServerMovedLock,
+  waitForCommittedServerMove,
+} from "../src/server-moved.js";
+
+it("recognizes a completed move when the test worker owns the old launcher number", async () =&gt; {
+  const dataDir = await mkdtemp(join(tmpdir(), "move-check-"));
+  try {
+    const socket = createServer();
+    await new Promise&lt;void&gt;((resolve) =&gt; socket.listen(0, "127.0.0.1", resolve));
+    const address = socket.address();
+    await new Promise&lt;void&gt;((resolve) =&gt; socket.close(() =&gt; resolve()));
+    if (!address || typeof address === "string") throw new Error("missing port");
+    const { port } = address;
+    const serverUrl = "http://127.0.0.1:" + port;
+    const logWarning = (message: string) =&gt; { throw new Error(message); };
+    await writeServerMovedFile(dataDir, {
+      connectHandle: "host",
+      fromHostId: "host-a",
+      mode: "connect",
+      moveId: "transfer-1",
+      movedAt: Date.now() - 90_000,
+      oldCopyEntries: [],
+      serverUrl: "https://host.getbb.app/",
+      toHostId: "host-b",
+      toHostName: "HOST",
+      version: 1,
+    });
+    const move = await readServerMovedLock({ dataDir, logWarning });
+    if (!move) throw new Error("missing move");
+    async function check() {
+      const probe = await probeLocalServerMove({ serverUrl, timeoutMs: 1500 });
+      expect(probe).toBe("refused");
+      const live = await hasLiveBbAppLauncher({ dataDir });
+      const result = await waitForCommittedServerMove({
+        dataDir, move, logWarning, intervalMs: 1000, timeoutMs: 0,
+        isCancelled: () =&gt; false,
+        hasLiveLocalLauncher: () =&gt; hasLiveBbAppLauncher({ dataDir }),
+        probeLocalServer: async () =&gt; probe,
+      });
+      console.log({ port, probe, live, result });
+      return result;
+    }
+    expect(await check()).toBe("committed");
+    await writeBbAppRuntimeFile({
+      dataDir, serverUrl, pid: process.pid, surface: "desktop",
+      entryPath: join(dataDir, "absent-launcher.mjs"),
+      startedAt: new Date(Date.now() - 180_000).toISOString(),
+      version: "1.0.0",
+    });
+    expect(await check()).toBe("committed");
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<p>At <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/desktop/src/main.ts#L1597-L1617">move confirmation</a>, when desktop does not already own a spawned runtime, it consults the persisted launcher record. <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/desktop/src/server-moved.ts#L556-L562">hasLiveBbAppLauncher</a> asks only whether the PID exists:</p>
+<pre>return runtimeFile !== null &amp;&amp; isRunning(runtimeFile.pid);</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/config/src/verified-process-stop.ts#L47-L54">process check</a> uses <code>process.kill(pid, 0)</code>. Success does not establish which program owns that number. Neither the recorded entry point nor the start time is checked.</p>
+<p><a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/desktop/src/server-moved.ts#L578-L587">The commit decision</a> accepts an explicit move response, or a refused connection with no live launcher. The unrelated process rules out that second case. <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/desktop/src/main.ts#L1630-L1652">Startup uses a zero timeout</a>, leaving the move unset. With the built-in target, <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/desktop/src/main.ts#L3754-L3765">startup then initializes the local runtime</a>. The <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/apps/desktop/src/main.ts#L1441-L1454">move-specific credential lookup</a> also returns early without a recognized move. These downstream paths explain the reported symptoms; the test stops at the incorrect decision.</p>
+<h2>6. Proposed fix</h2>
+<p>Check the recorded launcher command and start time against the running process before waiting for it. Reuse the <a href="https://github.com/get-bb/bb/blob/37bbb56193d4eed58330854025cc1f3b9ccb4ca0/packages/config/src/verified-process-stop.ts#L87-L109">existing identity comparison</a> without stopping a process or deleting the record. Keep waiting for a matching launcher that has not yet begun answering. Cover a different command, a later instance of the same command and a matching instance.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/7563">#7563</a> also concerns startup after an interrupted shutdown, but involves a host daemon lock rather than this desktop move check. No linked open pull request was found at investigation time.</p>
+<h2>8. Verification</h2>
+<p>I repeated the test in a second, clean detached worktree at the same commit, with a separate frozen install, fresh data directory and port 54272. I ran <code>pnpm --filter @bb/desktop exec vitest run test/move-check.test.ts</code> with the same file. Both control and failure matched the first checkout, so no correction to the conclusion was needed.</p>
+<pre>37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+{ port: 54272, probe: 'refused', live: false, result: 'committed' }
+{ port: 54272, probe: 'refused', live: true, result: 'timed-out' }
+AssertionError: expected 'timed-out' to be 'committed' // Object.is equality
+Expected: "committed"
+Received: "timed-out"
+ ❯ test/move-check.test.ts:60:27
+      Tests  1 failed (1)</pre>
+<h2>9. Appendix</h2>
+<p>Base and worktree checks (from the repository root, with a new worktree path):</p>
+<pre>git fetch origin main
+git rev-parse origin/main
+git worktree add --detach "$VERIFY_DIR" 37bbb56193d4eed58330854025cc1f3b9ccb4ca0
+git -C "$VERIFY_DIR" status --porcelain
+git log -2 --oneline -- apps/desktop/src/server-moved.ts</pre>
+<p>Issue text and examples were treated as untrusted observations. The test was written from repository code and fixtures. No reporter commands, binaries or private data were used.</p>
+</main></body></html>
