@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10159 Redundant import analysis and package discovery during host builds</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10159 · Redundant import analysis and package discovery during host builds</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10159">open on GitHub</a>
+    <span>2026-12-17 · base <code>feac1ee3f2</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Building one bundled host spent 216 ms in synchronous import analysis alone. The validator needs module paths but also builds a list of every token and derives imported names. Concurrent files repeat the same package lookups. The host built successfully; the regression test fails on wasted work, not output correctness.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Expensive per-file analysis</td><td>Verified</td><td>223 full analyses of 3,767,047 bytes on each run. The synchronous calls took 216 and 218 ms in aggregate.</td></tr>
+<tr><td>Redundant manifest probes</td><td>Verified</td><td>88 and 104 read attempts for 63 unique paths, excluding the fixture root manifest.</td></tr>
+<tr><td>Exact aggregate timings, speedup and output parity after optimization across multiple plugins</td><td>Unverified</td><td>Single-provider baseline only. Timing is elapsed time within the analyzer, not a CPU profile or total startup time.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code> · Linux x86_64 · Node 22.23.5 · pnpm 12.26.0 · esbuild 0.28.2 · bundled Claude Code plugin 0.1.0. This uses only a temporary build fixture, not a provider session. No app, ports or persistent data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout of the commit above, run:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/plugin-build</pre></li>
+<li>Save this Vitest probe as <code>packages/plugin-build/src/host-cost.test.ts</code>. It delegates to the real file reader and analyzer. The root manifest is excluded because plugin configuration also reads it.
+<pre id="test">import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
+import { buildPluginHost } from "./build-plugin-host.js";
+import * as imports from "./source-imports.js";
+import { resolvePluginBuildToolchain } from "./toolchain.js";
+
+vi.mock("node:fs/promises", { spy: true });
+
+it("does not repeat package discovery or compute unused import names", async () =&gt; {
+  const repo = resolve(import.meta.dirname, "../../..");
+  const plugin = join(repo, "plugins/provider-claude-code");
+  const dir = await mkdtemp(join(repo, ".builtin-host-test-"));
+  try {
+    for (const part of ["package.json", "server.ts", "src", "icons"]) {
+      await cp(join(plugin, part), join(dir, part), { recursive: true });
+    }
+    await symlink(join(plugin, "node_modules"), join(dir, "node_modules"), "dir");
+    const tools = await resolvePluginBuildToolchain(join(repo, ".unused-toolchain"));
+    const analyze = imports.sourceImports;
+    let ms = 0, bytes = 0;
+    const full = vi.spyOn(imports, "sourceImports").mockImplementation(source =&gt; {
+      bytes += Buffer.byteLength(source);
+      const start = performance.now();
+      const result = analyze(source);
+      ms += performance.now() - start;
+      return result;
+    });
+    const reads = vi.mocked(fs.readFile);
+    reads.mockClear();
+    const result = await buildPluginHost(dir, "0.9.0-test", tools);
+    const paths = reads.mock.calls.map(([file]) =&gt; String(file))
+      .filter(file =&gt; file.endsWith("/package.json") &amp;&amp; file !== join(dir, "package.json"));
+    const repeats = paths.length - new Set(paths).size;
+    console.log(JSON.stringify({ calls: full.mock.calls.length, bytes, ms: Math.round(ms),
+      reads: paths.length, repeats, digest: result.artifactDigest }));
+    expect.soft(repeats).toBe(0);
+    expect(full.mock.calls.length).toBe(0);
+  } finally {
+    vi.restoreAllMocks();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);
+</pre></li>
+<li>Run <pre>pnpm exec turbo run test --filter=@bb/plugin-build -- --run src/host-cost.test.ts</pre>Expected: one attempt per distinct non-root package path, and no full name analysis for this host, which does not need SDK fallback diagnostics. Both counters should be zero for redundant work. Actual:
+<pre>@bb/plugin-build:test: {"calls":223,"bytes":3767047,"ms":216,"reads":88,"repeats":25,"digest":"a55358485ae5a4fd01cb0fefb2e3f6fbf4b99ea67569f954d3f3e0bcbf36e0e6"}
+@bb/plugin-build:test: AssertionError: expected 25 to be +0 // Object.is equality
+@bb/plugin-build:test:  Test Files  1 failed (1)
+@bb/plugin-build:test: AssertionError: expected 223 to be +0 // Object.is equality
+</pre></li></ol>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/plugin-build/src/build-plugin-host.ts#L291-L314">host load callback</a> runs on JavaScript and TypeScript inputs including dependencies. It keeps only the specifiers:</p>
+<pre>const specifiers = sourceImports(source).map(
+  (entry) =&gt; entry.specifier,
+);</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/plugin-build/src/source-imports.ts#L6-L72">lexer</a> tests whitespace and identifier characters with regular expressions, accumulates strings one character at a time and materializes every token. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/plugin-build/src/source-imports.ts#L80-L102">caller</a> then computes <code>names: importedNames(tokens, index)</code> before the map discards it. All this runs synchronously even for a large file with few imports.</p>
+<p>Separately, <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/plugin-build/src/build-plugin-host.ts#L79-L111">directory traversal</a> checks the cache, then waits at <code>await readFile(join(directory, "package.json"), "utf8")</code> before writing any result. Siblings can miss concurrently, even when they converge only at an ancestor. Scheduling changes the number of extra reads; an initial exploratory run saw 38.</p>
+<h2>6. Proposed fix</h2>
+<p>Stream specifiers from the existing lexer and share pending directory lookups within each build. Keep full analysis for SDK name checks. Preserve skipped comments, templates, escaped quotes and whitespace rules, and preserve upward traversal on unreadable or malformed manifests. Compare the emitted digest before and after.</p>
+<h2>7. Verification</h2>
+<p>The same investigator used <code>git worktree add --detach &lt;new-directory&gt; feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, confirmed clean status, repeated the frozen install and build and copied only the identical test. Running <code>pnpm exec turbo run test --filter=@bb/plugin-build -- --run src/host-cost.test.ts</code> with a fresh fixture failed both assertions again:</p>
+<pre>@bb/plugin-build:test: {"calls":223,"bytes":3767047,"ms":218,"reads":104,"repeats":39,"digest":"a55358485ae5a4fd01cb0fefb2e3f6fbf4b99ea67569f954d3f3e0bcbf36e0e6"}
+@bb/plugin-build:test: AssertionError: expected 39 to be +0 // Object.is equality
+@bb/plugin-build:test: AssertionError: expected 223 to be +0 // Object.is equality
+@bb/plugin-build:test:  Test Files  1 failed (1)
+</pre>
+<p>The two baseline artifacts have the same digest. The repeated-read count is not fixed; no change to the diagnosis was needed.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/10132">#10132</a> concerns repeated module resolution, not this loader's source scan or manifest reads. No linked open PR was found during investigation.</p>
+<h2>9. Appendix</h2>
+<p>Counts include unsuccessful manifest probes. Durations include instrumentation overhead and are not pass/fail thresholds. The issue's proposed commands and implementation were treated as untrusted evidence. The probe above uses the repository's own built-in host fixture pattern.</p>
+<pre>git fetch origin
+git rev-parse origin/main
+git log -3 --oneline -- packages/plugin-build/src/{source-imports,build-plugin-host}.ts
+git status -sb</pre>
+</main></body></html>
