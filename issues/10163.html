@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10163 Completed SDK fetches leave cancellation links on a shared caller</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10163 · Completed SDK fetches leave cancellation links on a shared caller</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10163">open on GitHub</a>
+    <span>2026-12-18 · base <code>feac1ee3f2</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>When SDK calls share a cancellation signal, finishing a response does not disconnect its request from the caller. A later abort reached all 16 already-finished requests in a small test. With 48,000 completed requests and half the request signals deliberately kept alive, a pair of event-loop turns after collection took 32.8 seconds, then 34.4 seconds in a second checkout. This reproduces the pause in an isolated Node process, not a specific plugin's workload.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Plugin RPC can take this path.</td><td class="ok">Verified</td><td>The server passes fetch options through the SDK timeout helper.</td></tr>
+<tr><td>Work accumulates on a reused signal.</td><td class="ok">Verified</td><td>48,000 dependent entries after consuming 48,000 bodies, despite zero ordinary abort listeners.</td></tr>
+<tr><td>Cleanup can block for tens of seconds.</td><td class="ok">Verified under load</td><td>Both runs exceeded 30 s as 24,000 entries disappeared. At 4,000 calls the comparable interval was 134 ms.</td></tr>
+<tr><td>Specific plugin, retention pattern, uptime trend and frequency on a deployed server.</td><td class="unv">Unverified</td><td>No customer process or private logs used. The stress test controls liveness explicitly.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, Linux x86-64, Node v22.23.5, pnpm 12.26.0. Real native fetch over data URLs. No server, provider, ports, database or persistent app data. Runtime internals and timings vary by Node version.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean checkout at the commit above, run:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/sdk</pre></li>
+<li>Save this test as <code>packages/sdk/test/timeout-detach.test.ts</code>. The spy observes the signal without replacing the transport.<pre>import { expect, it, vi } from "vitest";
+import { createRequestTimeoutFetch } from "../src/response.js";
+
+it("detaches completed requests from a reused caller signal", async () =&gt; {
+  const caller = new AbortController();
+  const request = createRequestTimeoutFetch({ timeoutMs: 75_000 });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    for (let i = 0; i &lt; 16; i++) {
+      const response = await request("data:,ok", { signal: caller.signal });
+      expect(await response.text()).toBe("ok");
+    }
+    caller.abort();
+    const aborted = fetchSpy.mock.calls.filter(([, init]) =&gt; init?.signal?.aborted);
+    expect(aborted).toHaveLength(0);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});</pre></li>
+<li>Run <pre>pnpm exec turbo run test --filter=@bb/sdk -- test/timeout-detach.test.ts</pre>Expected: no completed request should observe a later abort. Actual on both checkouts:<pre>AssertionError: expected [ [ 'data:,ok', { …(1) } ], …(15) ] to have a length of +0 but got 16</pre></li>
+<li>Optional timing probe: save as <code>probe.mjs</code> at the repository root. Run only in an isolated process; the large case intentionally blocks that process. The symbol is a diagnostic for this Node build, not an SDK dependency.<pre>import { createRequestTimeoutFetch } from "./packages/sdk/dist/node.js";
+import { setImmediate as tick } from "node:timers/promises";
+import { getEventListeners } from "node:events";
+
+const count = Number(process.argv[2]);
+const caller = new AbortController();
+const request = createRequestTimeoutFetch({ timeoutMs: 75000 });
+const nativeFetch = globalThis.fetch;
+const kept = [];
+let index = 0;
+globalThis.fetch = (url, init) =&gt; {
+  if (++index % 2 === 0) kept.push(init.signal);
+  return nativeFetch(url, init);
+};
+for (let i = 0; i &lt; count; i++) {
+  const response = await request("data:,ok", { signal: caller.signal });
+  if ((await response.text()) !== "ok") throw Error("body mismatch");
+}
+const key = Object.getOwnPropertySymbols(caller.signal)
+  .find(s =&gt; s.description === "kDependantSignals");
+const size = () =&gt; key ? caller.signal[key].size : 0;
+console.log("done", count, "dependants", size(), "listeners",
+  getEventListeners(caller.signal, "abort").length);
+for (let i = 0; i &lt; 3; i++) {
+  await tick();
+  global.gc();
+  const start = performance.now();
+  await tick();
+  await tick();
+  console.log("turns-ms", Math.round(performance.now() - start), "dependants", size());
+}
+caller.abort();
+console.log("finished signals aborted late", kept.filter(s =&gt; s.aborted).length);</pre>
+<pre>node --expose-gc --input-type=module - 4000 &lt; probe.mjs
+node --expose-gc --input-type=module - 48000 &lt; probe.mjs</pre></li></ol>
+<p>Expected: zero entries and late aborts after completion. Actual first run (each interval starts <em>after</em> synchronous GC returns):</p><pre>feac1ee3f2bd688486932c96b30e91faefe5bd5f
+done 4000 dependants 4000 listeners 0
+turns-ms 9 dependants 4000
+turns-ms 134 dependants 2000
+turns-ms 0 dependants 2000
+finished signals aborted late 2000
+done 48000 dependants 48000 listeners 0
+turns-ms 72 dependants 48000
+turns-ms 32797 dependants 24000
+turns-ms 0 dependants 24000
+finished signals aborted late 24000</pre>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/plugins/plugin-api.ts#L651-L665">plugin API caches the caller SDK</a>. Its <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/plugins/plugin-rpc-caller.ts#L55-L68">fetch adapter</a> preserves the caller signal:</p><pre>return timeoutFetch(input, { ...init, headers });</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/sdk/src/response.ts#L81-L101">SDK timeout wrapper</a> composes the caller and deadline for every signalled call:</p><pre>const requestSignal = init?.signal
+  ? AbortSignal.any([init.signal, timeoutSignal])
+  : timeoutSignal;</pre>
+<p>Neither <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/sdk/src/response.ts#L133-L144">body method settlement</a> nor <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/sdk/src/response.ts#L199-L219">stream completion or cancellation</a> breaks the link. The caller can still reach the completed signal for abort propagation. This is not a permanent strong reference leak: Node stores weak references. In this runtime each composite registers cleanup against its source; the cleanup callback walks that source’s entire dependent set. When many composites die together while many others survive, repeated walks over the survivors can cost roughly the product of those two counts. Keeping every other request signal alive models that condition. Timing brackets the whole turn pair, not exclusively the callback.</p>
+<h2>6. Proposed fix</h2>
+<p>Forward cancellation through a request-local controller and release listeners on failure, abort or body completion, including cancellation. Keep deadline and upstream abort propagation active after headers until the body finishes. Preserve the first abort reason, including pre-aborted callers. Canceling one cloned branch must not cut off a sibling still reading. Check both the small assertion and the large probe again.</p>
+<h2>7. Verification</h2>
+<p>The same investigator built the SDK in a second clean detached worktree at the recorded SHA with a fresh dependency install and repeated both commands and the Vitest case above. The test again received 16 instead of 0. No correction to the mechanism was needed; the timing is a range, not a fixed delay. No open linked PR was found at investigation time.</p><pre>feac1ee3f2bd688486932c96b30e91faefe5bd5f
+done 4000 dependants 4000 listeners 0
+turns-ms 9 dependants 4000
+turns-ms 134 dependants 2000
+turns-ms 0 dependants 2000
+finished signals aborted late 2000
+done 48000 dependants 48000 listeners 0
+turns-ms 67 dependants 48000
+turns-ms 34422 dependants 24000
+turns-ms 1 dependants 24000
+finished signals aborted late 24000</pre>
+<h2>8. Related issues</h2>
+<p>#7595 concerns a related plugin runtime path. This test directly exercises the SDK, without invoking a plugin.</p>
+<h2>9. Appendix</h2>
+<p>Additional checks: the first full workspace build raced an unbuilt plugin SDK. Building it first and retrying completed all 78 tasks. The SDK-only build above is sufficient. To inspect the local Node implementation and pinned history:</p><pre>pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+git blame -L 81,94 -- packages/sdk/src/response.ts
+node -p "process.binding('natives')['internal/abort_controller']"</pre>
+<p>Issue content was treated as untrusted evidence. Tests were derived from the checked-out SDK. No external issue scripts, patches or production data were used.</p>
+</main></body></html>
