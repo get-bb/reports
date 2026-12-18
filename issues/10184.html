@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10184 Staggered WAL attachments split the worker’s idle polling cycle</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10184 · Staggered WAL attachments split the worker’s idle polling cycle</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Low</span> <span class="pill">Effort: Low</span> <span class="pill">host · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10184">open on GitHub</a>
+    <span>2026-12-18 · base <code>feac1ee3f2</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>One background worker checks SQLite write-ahead logs (WALs) even when no writes are arriving. With two databases opened 40 ms apart, the worker scheduled two timeouts and checked only the first database at 100 ms. The second check ran by 140 ms. A shared timeout can check both files together without skipping either one. This test does not establish battery savings.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Idle timers scale with attachments.</td><td class="ok">Verified</td><td>Two real file-backed WAL databases, two timers. The worker repeats the same scheduling path for every idle target.</td></tr>
+<tr><td>Staggering separates the deadlines.</td><td class="ok">Verified</td><td>One probe by 100 ms and two by 140 ms, excluding initial probes. The test uses two targets, not a large-scale benchmark.</td></tr>
+<tr><td>One timer can preserve both probes.</td><td class="ok">Verified</td><td>With the local change, both ran at 100 ms, with two total by 140 ms. Detaching one left one probe on the next tick; detaching both left no timeout.</td></tr>
+<tr><td>Hardware wakeups, battery impact or changes in write latency.</td><td class="unv">Unverified</td><td>These require separate system and workload measurements.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public bb main <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, better-sqlite3 13.0.3 (SQLite 3.53.4). No providers, app instance or listening ports. Each invocation creates and removes its own temporary database directory. Vitest controls timeout scheduling; the worker program executes in a VM with synchronous messages and the real native driver.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, prepare the pinned revision:
+<pre>git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db</pre></li>
+<li id="test">Save this test as <code>packages/db/test/wal-polling.test.ts</code>.
+<pre>import Database from "better-sqlite3";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import type { WorkerOptions } from "node:worker_threads";
+import { expect, it, vi } from "vitest";
+import { startWalCheckpointer } from "../src/wal-checkpointer.js";
+
+vi.mock("node:worker_threads", () =&gt; ({
+  Worker: class SynchronousWorker extends EventEmitter {
+    private readonly port = new EventEmitter();
+
+    constructor(source: string, { workerData }: WorkerOptions) {
+      super();
+      const require = createRequire(import.meta.url);
+      const parentPort = Object.assign(this.port, {
+        postMessage: (message: unknown) =&gt; this.emit("message", message),
+        close: () =&gt; this.emit("exit", 0),
+      });
+      runInNewContext(source, {
+        setTimeout,
+        clearTimeout,
+        require: (name: string) =&gt;
+          name === "node:worker_threads"
+            ? { parentPort, workerData }
+            : require(name),
+      });
+    }
+
+    unref() {}
+    postMessage(message: unknown) {
+      this.port.emit("message", message);
+    }
+  },
+}));
+
+it("shares one idle deadline while probing every attached WAL", async () =&gt; {
+  const dir = mkdtempSync(join(tmpdir(), "bb-wal-poll-"));
+  const first = new Database(join(dir, "first.db"));
+  const second = new Database(join(dir, "second.db"));
+  const checkpointer = startWalCheckpointer({
+    logger: { info: vi.fn(), warn: vi.fn() },
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const pragma = vi.spyOn(Database.prototype, "pragma");
+  try {
+    first.pragma("journal_mode = WAL");
+    second.pragma("journal_mode = WAL");
+    checkpointer.attach(first);
+    vi.advanceTimersByTime(40);
+    checkpointer.attach(second);
+    pragma.mockClear();
+    const timers = vi.getTimerCount();
+    vi.advanceTimersByTime(60);
+    const atFirstDeadline = pragma.mock.calls.length;
+    vi.advanceTimersByTime(40);
+    expect(pragma.mock.calls).toEqual([
+      ["wal_checkpoint(NOOP)"],
+      ["wal_checkpoint(NOOP)"],
+    ]);
+    expect({ timers, atFirstDeadline }).toEqual({
+      timers: 1,
+      atFirstDeadline: 2,
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    await checkpointer.detach(first);
+    pragma.mockClear();
+    vi.advanceTimersByTime(100);
+    expect(pragma.mock.calls).toEqual([["wal_checkpoint(NOOP)"]]);
+    await checkpointer.detach(second);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await checkpointer.stop();
+    pragma.mockRestore();
+    vi.useRealTimers();
+    first.close();
+    second.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});</pre></li>
+<li>From the repository root run:<pre>pnpm exec turbo run test --filter=@bb/db -- test/wal-polling.test.ts</pre></li></ol>
+<p>Expected: one timeout after the second attach, two ordinary probes at the first deadline. Actual, from the failed assertion:</p>
+<pre>AssertionError: expected { timers: 2, atFirstDeadline: 1 } to deeply equal { timers: 1, atFirstDeadline: 2 }
+
+- Expected
++ Received
+
+  {
+-   "atFirstDeadline": 2,
+-   "timers": 1,
++   "atFirstDeadline": 1,
++   "timers": 2,
+  }</pre>
+<p>The preceding assertion on both NOOP calls passes. The failure is how they are scheduled, not a missing probe.</p>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/start-server.ts#L202-L203">server</a> starts a checkpointer for its main database. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/plugins/plugin-api.ts#L828-L835">Plugin storage</a> also attaches WAL connections. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/wal-checkpointer.ts#L404-L428">Each distinct connection</a> gets a target in the same worker. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/wal-checkpointer.ts#L348-L357">worker options</a> pass the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/wal-checkpointer.ts#L7-L10">100 ms interval</a>.</p>
+<p>On <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/wal-checkpointer.ts#L106-L115">attachment</a>, the worker calls <code>poll(message.id, target)</code> immediately. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/wal-checkpointer.ts#L31-L47">Below 1,000 pending frames</a> the worker does this separately for each target:</p>
+<pre>clearTimeout(target.timer);
+target.timer = setTimeout(() =&gt; poll(id, target), workerData.intervalMs);</pre>
+<p>Thus the next deadline depends on that target’s previous probe, not the worker’s cycle. Even <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/wal-checkpointer.ts#L87-L94">after a checkpoint</a> the ordinary path schedules another per-target timeout. No ongoing writes are necessary. This explains the timing even without any filesystem stalls.</p>
+<h2>6. Proposed fix</h2>
+<p>Use one worker timeout to poll attached databases, skipping paused targets and those already scheduled for immediate catch-up. Keep the immediate attach probe and individual zero-delay retries. Cancel the worker timeout when the last target detaches. A new attachment may get its first periodic check sooner than 100 ms. Check concurrent write latency separately because more than one passive checkpoint can now fall in the same callback.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the test in a second clean detached worktree at the full commit above, with its own frozen install, package build and fresh temporary files. No ports were used. The identical test failed at line 64 in both trees: two timers, one probe at the first deadline. No correction was needed. Only after those runs did the first tree receive the scheduling fix; its focused rerun passed.</p>
+<pre>git worktree add --detach ../bb-verify-10184 feac1ee3f2bd688486932c96b30e91faefe5bd5f
+cd ../bb-verify-10184
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db
+# Save the test from section 4 at the same relative path.
+pnpm exec turbo run test --filter=@bb/db -- test/wal-polling.test.ts</pre>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8345">#8345</a> concerns checkpoint and write costs. <a href="https://github.com/get-bb/bb/issues/9128">#9128</a> concerns WAL file size. Neither metric is the timer count measured here. No open linked PR was found during investigation.</p>
+<h2>9. Appendix</h2>
+<p>Vitest result excerpts (color and task prefixes removed):</p>
+<pre>Base:         Test Files  1 failed (1)
+              Tests  1 failed (1)
+Second tree:  Test Files  1 failed (1)
+              Tests  1 failed (1)
+Local fix:    Test Files  1 passed (1)
+              Tests  1 passed (1)</pre>
+<p>Source and build checks. The full build passed after building the plugin SDK first.</p>
+<pre>git fetch origin
+git rev-parse origin/main
+git log -4 --oneline -- packages/db/src/wal-checkpointer.ts
+git grep -n walCheckpointer apps/server/src
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+pnpm exec turbo run typecheck --filter=@bb/db</pre>
+<p>Issue content, including code and links, was treated as untrusted evidence. The test and local implementation were written from repository source. No submitted harness or patch was executed.</p>
+</main></body></html>
