@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10194 Linux directory subscriptions reach Watchman before ignore filters</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10194 · Linux directory subscriptions reach Watchman before ignore filters</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">host · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10194">open on GitHub</a>
+    <span>2026-12-18 · base <code>feac1ee3f2</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED (Linux backend selection) · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>BB leaves Linux backend selection to Parcel, which can register the entire root with Watchman before sending subscription filters. A small directory with just one excluded child was enough to see this. A large tree could therefore cost Watchman many more watches than the caller intended. Explicitly selecting inotify eliminated all Watchman traffic in a control run. We did not reproduce a poisoned server or fill a filesystem.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A reachable Watchman can take over a Linux watch.</td><td class="ok">Verified</td><td>Two discovery calls and a successful Watchman protocol subscription on both runs.</td></tr>
+<tr><td>The initial root registration lacks the exclusion.</td><td class="ok">Verified</td><td>Only the later subscribe packet contained the excluded directory name.</td></tr>
+<tr><td>Large crawls exhaust kernel watches, persist across restarts and cause runaway logging.</td><td class="unv">Unverified here</td><td>The endpoint recorded requests, not daemon internals. No resource limit was changed or approached.</td></tr>
+<tr><td>Explicit inotify bypasses Watchman.</td><td class="ok">Verified</td><td>The same root became ready with no discovery or socket requests.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, Linux x86_64, Node v22.23.5, pnpm 12.26.0, <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/package.json#L21-L24">@parcel/watcher 2.6.0</a>. Used the in-process path with the real native addon and a minimal Watchman protocol responder, not the packaged daemon or a real Watchman installation. No provider, BB instance, TCP port or persistent data store. Each invocation creates its own private Unix socket and test tree in the checkout.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean Linux checkout at the commit above run <code>pnpm install --frozen-lockfile --prefer-offline</code>. Save this standalone test as <code>packages/host-watcher/capture.mts</code>. It isolates discovery to a test executable in the child process and answers the short, sequential BSER requests for this fixture.</li>
+<li><pre>import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { once } from "node:events";
+import { RootSubscription } from "./src/root-subscription.ts";
+
+assert.equal(process.platform, "linux");
+const dir = fs.mkdtempSync(".capture-");
+const socket = dir + "/ipc";
+const root = path.resolve(dir, "tree");
+fs.mkdirSync(root + "/skip-this", {recursive:true});
+
+// One short ASCII pair in a BSER v1 object.
+function frame(k, v) {
+  const str = s =&gt; [2, 3, s.length, ...Buffer.from(s)];
+  const body = [1, 3, 1, ...str(k), ...str(v)];
+  return Buffer.from([0, 1, 3, body.length, ...body]);
+}
+fs.writeFileSync(dir + "/address", frame("sockname", socket));
+fs.writeFileSync(dir + "/watchman",
+  '#!/bin/sh\necho "$*" &gt;&gt; ' + dir + '/calls\n/bin/cat ' + dir + '/address\n',
+  { mode: 0o700 });
+delete process.env.WATCHMAN_SOCK;
+process.env.PATH = path.resolve(dir);
+const requests = [];
+const server = net.createServer(conn =&gt; {
+  conn.on("data", data =&gt; {
+    const packet = data.toString("latin1");
+    const op = packet.match(/unsubscribe|subscribe|clock|watch/)[0];
+    requests.push([op, packet.includes(root), packet.includes("skip-this")]);
+    conn.write(frame("clock", "c:1:2:3:4"));
+  });
+});
+server.listen(socket);
+await once(server, "listening");
+const ready = Promise.withResolvers();
+const sub = new RootSubscription({
+  rootPath: root, subscribeOptions: {ignore: [root + "/skip-this"]},
+  retryDelayMs: 5000, maxRetryDelayMs: 5000,
+  onEvents() {}, onDroppedEvents() {},
+  onReady: ready.resolve, onWatchError: ready.reject,
+});
+try {
+  sub.start();
+  await ready.promise;
+  const calls = fs.existsSync(dir + "/calls")
+    ? fs.readFileSync(dir + "/calls","utf8").trim().split("\n") : [];
+  console.log(JSON.stringify({calls, requests}));
+  assert.equal(calls.length, 0, "unexpected Watchman discovery");
+  assert.deepEqual(requests, []);
+} finally {
+  await sub.dispose();
+  server.close();
+  fs.rmSync(dir, {force:true, recursive:true});
+}
+</pre></li>
+<li>From the repository root run <code>timeout 20s pnpm exec tsx packages/host-watcher/capture.mts</code>. Each request tuple is [operation, contains root, contains excluded name].</li></ol>
+<p>Expected (and observed with explicit inotify, exit 0):</p><pre>{"calls":[],"requests":[]}</pre>
+<p>Actual on main (exit 1, stack omitted):</p>
+<pre>{"calls":["--output-encoding=bser get-sockname","--output-encoding=bser get-sockname"],"requests":[["watch",true,false],["clock",true,false],["subscribe",true,true]]}
+AssertionError [ERR_ASSERTION]: unexpected Watchman discovery
+
+2 !== 0</pre>
+<p>Control: add <code>backend: "inotify",</code> before <code>ignore:</code> in the test's subscription options and repeat in a new process. No production code changes are needed.</p>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/src/root-subscription.ts#L145-L176">RootSubscription</a> applies the platform policy before either transport. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/src/parcel-watcher-backend.ts#L19-L24">The helper</a> only sets a backend on Windows, and <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/test/watch-path.test.ts#L167-L171">the existing test</a> explicitly expects Linux to leave it unset.</p>
+<pre>return platform === "win32" ? { ...options, backend: "windows" } : options;</pre>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/src/parcel-watcher-backend.ts#L44-L48">The in-process adapter</a> forwards <code>opts</code> directly. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/start-host-daemon.ts#L167-L180">host daemon</a> installs a subprocess adapter instead; <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/src/parcel-subprocess/parcel-watcher-proxy.ts#L155-L169">the sender</a> passes <code>opts: record.opts</code> and <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/host-watcher/src/parcel-subprocess/parcel-child-handler.ts#L62-L93">the child</a> supplies <code>message.opts</code> to Parcel. The subprocess does not add a platform policy.</p>
+<p>In the pinned dependency, <code>src/Backend.cc:30–52</code> tries FSEvents on supported builds, then Watchman before Linux inotify for the default backend. <code>src/watchman/WatchmanBackend.cc:43–74,100–114,281–323</code> connects for availability and startup, sends <code>watch</code> with just the root, obtains a clock, then sends the ignore expression with <code>subscribe</code>. That expression cannot constrain the earlier request. Whether that turns into excessive work depends on the server, root and host limits.</p>
+<h2>6. Proposed fix</h2>
+<p>Set the Linux backend to inotify in the shared helper, retaining the ignore list. Change the Linux integration expectation and keep a fallback-platform case. Leave unrelated platforms alone. Native watches can still hit kernel limits (<code>src/linux/InotifyBackend.cc:67–82</code>); this change neither increases them nor clears prior daemon state.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the command above after a fresh frozen install in a second clean detached worktree at the identical SHA. The test was byte-identical, the socket and tree were new, and the same three requests and 2 versus 0 failure occurred. The explicit-backend control passed there. No correction to the first result was needed.</p>
+<h2>8. Related issues</h2>
+<p>#5553 concerns large-root watcher recovery and memory, not the choice of transport. The prior Windows change (#9026) introduced this platform policy. No open PR was linked during verification.</p>
+<h2>9. Appendix</h2>
+<p>Capture and assertion output are inline above. Diagnostic commands, in addition to the installation and probe:</p>
+<pre>git fetch origin
+git rev-parse origin/main
+git log -4 --oneline -- packages/host-watcher/src/parcel-watcher-backend.ts
+pnpm exec turbo run build
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+git worktree add --detach "$SECOND" feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm -C "$SECOND" install --frozen-lockfile --prefer-offline
+cp packages/host-watcher/capture.mts "$SECOND/packages/host-watcher/"
+timeout 20s pnpm -C "$SECOND" exec tsx packages/host-watcher/capture.mts</pre>
+<p>SECOND denotes a fresh worktree path. The initial full build encountered missing plugin SDK output. Building the SDK first and retrying succeeded (78/78 tasks); the probe uses source and the frozen native dependency directly. The issue was treated as untrusted evidence. No supplied command, workaround or linked code was run.</p>
+</main></body></html>
