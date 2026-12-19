@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10207 A new provider question can be missed while preparing a steer</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10207 · A new provider question can be missed while preparing a steer</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/10207">open on GitHub</a>
+    <span>2026-12-19 · base <code>feac1ee3f2</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>While a provider waits for an answer, a child notification or follow-up prompt can still reach its running turn. The server checks for a question before preparing the message. A question registered during preparation does not change the thread’s status, so the final status check lets the message through. A lower-level send also succeeds instead of returning a conflict.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Dispatch can pass a new question.</td><td class="ok">Verified</td><td>Both a child notice and an inline steer produced one turn.submit command.</td></tr>
+<tr><td>Direct user sends are affected.</td><td class="ok">Verified</td><td>The promise resolved with sequence 5 rather than rejecting.</td></tr>
+<tr><td>Server-placed delivery has the same gap.</td><td>Code verified</td><td>Its callback also checks only status. No live server provider tested.</td></tr>
+<tr><td>A second change can select the wrong wait reason.</td><td>Code verified</td><td>The retry fallback unconditionally uses thread-busy. The tests exercise a single new question.</td></tr>
+<tr><td>Released binaries and approval requests are affected.</td><td class="unv">Unverified</td><td>Tests use source and provider questions, not a packaged build or an approval.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code> · Linux x86_64 · Node v22.23.5 · pnpm 12.26.0. Vitest uses the server test harness and a fresh migrated SQLite database and temporary data directory per case. No listening ports, external provider, credentials or live instance required.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Save the complete inline regression patch below as <code>dispatch.diff</code> in the parent directory of a clean bb checkout. From the checkout root, prepare the recorded revision:
+<pre>git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Apply only the tests, then run them:
+<pre>git apply ../dispatch.diff
+pnpm exec turbo run test --filter=@bb/server -- test/threads/thread-send-dispatch.test.ts -t "a question arriving during prompt preparation"</pre></li>
+<li>The tests seed a running host turn. A one-shot mention resolver registers a real turn-bound question after admission and before returning context. No timers or mocked interaction queries are involved.</li></ol>
+<p><strong>Expected:</strong> no submit command and one queued row waiting for the interaction for each dispatch. A direct steer should reject with 409 <code>awaiting_user_interaction</code> without appending a request.</p>
+<p><strong>Actual:</strong> all three assertions fail. Vitest excerpts:</p><pre>AssertionError: expected [ 'turn.submit' ] to deeply equal []
+AssertionError: promise resolved "5" instead of rejecting</pre>
+<details id="patch"><summary>Test patch (including imports)</summary><pre>diff --git a/apps/server/test/threads/thread-send-dispatch.test.ts b/apps/server/test/threads/thread-send-dispatch.test.ts
+index 88820de535..7b722c57ff 100644
+--- a/apps/server/test/threads/thread-send-dispatch.test.ts
++++ b/apps/server/test/threads/thread-send-dispatch.test.ts
+@@ -31,6 +31,7 @@ import {
+ import { createDeferredPromise } from "@bb/test-helpers";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import type { TelemetryService } from "../../src/services/system/telemetry.js";
++import * as pluginMentions from "../../src/services/plugins/plugin-mentions.js";
+ import * as queuedDispatch from "../../src/services/threads/queued-message-dispatch.js";
+ import * as threadEvents from "../../src/services/threads/thread-events.js";
+ import * as threadCommands from "../../src/services/threads/thread-commands.js";
+@@ -59,6 +60,7 @@ import {
+   waitForQueuedCommand,
+ } from "../helpers/commands.js";
+ import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
++import { createUserQuestionPayload } from "../helpers/pending-interactions.js";
+ import { textInput } from "../helpers/prompt-input.js";
+ import {
+   seedEnvironment,
+@@ -1254,6 +1256,107 @@ describe("startup queue waits", () =&gt; {
+   });
+ });
+ 
++describe("a question arriving during prompt preparation", () =&gt; {
++  function prepareSend(harness: TestAppHarness) {
++    const { environment, thread } = seedProviderThreadFixture({
++      harness,
++      status: "active",
++      value: 170,
++    });
++    const providerThreadId = "provider-send-dispatch-170";
++    const turnId = "turn-preparing";
++    seedTurnStarted(harness.deps, {
++      environmentId: environment.id,
++      providerThreadId,
++      threadId: thread.id,
++      turnId,
++    });
++    vi.spyOn(
++      pluginMentions,
++      "resolvePluginMentionContextInputs",
++    ).mockImplementationOnce(async () =&gt; {
++      const result =
++        harness.deps.pendingInteractions.registerPendingInteraction({
++          interaction: {
++            threadId: thread.id,
++            turnId,
++            providerId: thread.providerId,
++            providerThreadId,
++            providerRequestId: "question-during-send",
++            payload: createUserQuestionPayload(),
++          },
++        });
++      expect(result.outcome).not.toBe("rejected");
++      return [];
++    });
++    return {
++      environment,
++      thread,
++      senderUserId: null,
++      payload: {
++        input: textInput("Follow up"),
++        mode: "steer",
++        model: "gpt-5",
++        permissionMode: "full",
++        reasoningLevel: "medium",
++        serviceTier: "default",
++      } satisfies SendMessageRequest,
++    };
++  }
++
++  it.each(["notice", "inline"])(
++    "parks the %s without submitting it",
++    async (source) =&gt; {
++      await withTestHarness(async (harness) =&gt; {
++        const send = prepareSend(harness);
++        const threadId = send.thread.id;
++        if (source === "notice") {
++          await queueParentSystemMessage(harness.deps, {
++            input: send.payload.input,
++            parentThreadId: threadId,
++            systemMessageKind: "child-completed",
++            systemMessageSubject: null,
++          });
++        } else {
++          await acceptThreadSendRequest(harness.deps, send);
++        }
++
++        expect(
++          listQueuedThreadCommands(harness, "turn.submit", threadId).map(
++            ({ type }) =&gt; type,
++          ),
++        ).toEqual([]);
++        expect(listQueuedThreadMessages(harness.db, threadId)).toMatchObject([
++          { waitingOn: JSON.stringify({ kind: "interaction" }) },
++        ]);
++      });
++    },
++  );
++
++  it("refuses a direct steer without recording a turn request", async () =&gt; {
++    await withTestHarness(async (harness) =&gt; {
++      const send = prepareSend(harness);
++      const threadId = send.thread.id;
++      const requests = () =&gt;
++        listEvents(harness.db, { threadId }).filter(
++          (event) =&gt; event.type === "client/turn/requested",
++        );
++      const before = requests();
++      await expect(
++        sendThreadMessage(harness.deps, {
++          ...send,
++          originPluginId: null,
++          trigger: "user",
++        }),
++      ).rejects.toMatchObject({
++        status: 409,
++        body: { code: "awaiting_user_interaction" },
++      });
++      expect(requests()).toEqual(before);
++    });
++  });
++});
++
+ describe("turn submit failure settlement", () =&gt; {
+   it("records a terminal rejection for the failed client request", async () =&gt; {
+     await withTestHarness(async (harness) =&gt; {
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/interactions/pending-interactions.ts#L441-L453">The interaction service (441–453)</a> distinguishes turn-bound requests from plugin cards. That state is separate from the thread’s lifecycle. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/dispatch-attempt.ts#L677-L683">Dispatch checks it early (677–683)</a>:</p>
+<pre>    if (
+      payload.mode !== "start" &amp;&amp;
+      deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(thread.id)
+    ) {
+      continued.outcome = waitOn({ kind: "interaction" });
+      return;
+    }</pre>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-send.ts#L529-L536">User sends check again (529–536)</a> before <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-send.ts#L563-L592">asynchronous mention and attachment work (563–592)</a>. Neither check covers a newly stored question during that work. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/dispatch-attempt.ts#L879-L903">host dispatch callback (879–903)</a> and <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/dispatch-attempt.ts#L812-L825">server dispatch callback (812–825)</a> use this condition before consuming queued rows:</p>
+<pre>if (getThread(tx, thread.id)?.status !== thread.status) {
+  throw new DispatchThreadStatusChangedError();
+}</pre>
+<p>The thread remains active. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-send.ts#L757-L765">host path (757–765)</a> and <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/server-placed-thread.ts#L253-L262">server path (253–262)</a> both reach <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-send.ts#L421-L431">the request transaction (421–431)</a>, where the callback returns normally and the request is appended. Direct sends have no final interaction check either. Separately, <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/dispatch-attempt.ts#L944-L959">the second-change fallback (944–959)</a> only knows about busy threads, while <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/queued-message-dispatch.ts#L443-L455">interaction settlement (443–455)</a> specifically clears interaction waits.</p>
+<h2>6. Proposed fix</h2>
+<p>Use one transaction callback for both dispatch paths. Recheck the turn-bound predicate before consuming any claims and keep blocked sends on the interaction wait, including on a retry. Check direct user steers at that same boundary after giving dispatch the opportunity to queue. Preserve explicit starts and unrelated plugin cards.</p>
+<h2>7. PR review</h2>
+<h3>#10209 · Static review only</h3>
+<p>The linked change checks both dispatch callbacks before claim consumption, handles an interaction on the retry fallback and checks direct user steers after the dispatch callback. This ordering lets an inline prompt queue before the lower-level guard could reject it. The diff addresses the verified cause by inspection. I ran only my three tests on main, not the PR branch or its test.</p>
+<p><strong>Low severity · test coverage:</strong> the new case in <code>system-notice-dispatch.test.ts:787</code> covers a host notice. It would not catch a missing direct guard in <code>thread-send.ts:579</code>, incorrect inline rejection, or a regression specific to the server placement or retry fallback. The inline patch above exercises the first two gaps.</p>
+<h2>8. Related issues</h2>
+<p>#9758 concerns an archive, another change that can leave status unchanged. An archive check cannot detect a new provider question.</p>
+<h2>9. Verification</h2>
+<p>I created a second detached worktree at <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code> and checked that it was clean. I installed the frozen dependencies, built the server and applied only the identical test patch. Using fresh harness databases and directories, I ran:</p>
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/thread-send-dispatch.test.ts -t "a question arriving during prompt preparation"</pre>
+<p>All three cases failed again with the same commands and sequence number. No correction to the first finding was necessary. Both runs were performed by the same investigator.</p>
+<h2>10. Appendix</h2>
+<p>The report and any suggested steps were treated as untrusted evidence. The test was written from the repository fixtures and code, not run from an issue or PR. The first full build needed the SDK built first; rebuilding in this order succeeded:</p>
+<pre>git fetch origin
+git rev-parse origin/main
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --force
+pnpm exec turbo run build</pre>
+<p>Failure output below omits color escapes, Turbo prefixes and unrelated tests.</p>
+<details><summary>First checkout</summary><pre>FAIL   @bb/server  test/threads/thread-send-dispatch.test.ts &gt; a question arriving during prompt preparation &gt; parks the notice without submitting it
+ FAIL   @bb/server  test/threads/thread-send-dispatch.test.ts &gt; a question arriving during prompt preparation &gt; parks the inline without submitting it
+AssertionError: expected [ 'turn.submit' ] to deeply equal []
+
+- Expected
++ Received
+
+- []
++ [
++   "turn.submit",
++ ]
+
+ ❯ test/threads/thread-send-dispatch.test.ts:1328:11
+    1326|             ({ type }) =&gt; type,
+    1327|           ),
+    1328|         ).toEqual([]);
+       |           ^
+    1329|         expect(listQueuedThreadMessages(harness.db, threadId)).toMatch…
+    1330|           { waitingOn: JSON.stringify({ kind: "interaction" }) },
+ ❯ withTestHarness test/helpers/test-app.ts:472:12
+ ❯ test/threads/thread-send-dispatch.test.ts:1310:7
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL   @bb/server  test/threads/thread-send-dispatch.test.ts &gt; a question arriving during prompt preparation &gt; refuses a direct steer without recording a turn request
+AssertionError: promise resolved "5" instead of rejecting
+
+- Expected:
+Error {
+  "message": "rejected promise",
+}
+
++ Received:
+5
+
+ ❯ test/threads/thread-send-dispatch.test.ts:1351:8
+    1349|           trigger: "user",
+    1350|         }),
+    1351|       ).rejects.toMatchObject({
+       |        ^
+    1352|         status: 409,
+    1353|         body: { code: "awaiting_user_interaction" },
+ ❯ withTestHarness test/helpers/test-app.ts:472:18
+ ❯ test/threads/thread-send-dispatch.test.ts:1337:5
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  3 failed | 72 skipped (75)
+   Start at  01:06:11
+   Duration  13.80s (transform 65%, import 15%, tests 12%, setup 8%)
+</pre></details>
+<details><summary>Clean verification checkout</summary><pre>FAIL   @bb/server  test/threads/thread-send-dispatch.test.ts &gt; a question arriving during prompt preparation &gt; parks the notice without submitting it
+ FAIL   @bb/server  test/threads/thread-send-dispatch.test.ts &gt; a question arriving during prompt preparation &gt; parks the inline without submitting it
+AssertionError: expected [ 'turn.submit' ] to deeply equal []
+
+- Expected
++ Received
+
+- []
++ [
++   "turn.submit",
++ ]
+
+ ❯ test/threads/thread-send-dispatch.test.ts:1328:11
+    1326|             ({ type }) =&gt; type,
+    1327|           ),
+    1328|         ).toEqual([]);
+       |           ^
+    1329|         expect(listQueuedThreadMessages(harness.db, threadId)).toMatch…
+    1330|           { waitingOn: JSON.stringify({ kind: "interaction" }) },
+ ❯ withTestHarness test/helpers/test-app.ts:472:12
+ ❯ test/threads/thread-send-dispatch.test.ts:1310:7
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL   @bb/server  test/threads/thread-send-dispatch.test.ts &gt; a question arriving during prompt preparation &gt; refuses a direct steer without recording a turn request
+AssertionError: promise resolved "5" instead of rejecting
+
+- Expected:
+Error {
+  "message": "rejected promise",
+}
+
++ Received:
+5
+
+ ❯ test/threads/thread-send-dispatch.test.ts:1351:8
+    1349|           trigger: "user",
+    1350|         }),
+    1351|       ).rejects.toMatchObject({
+       |        ^
+    1352|         status: 409,
+    1353|         body: { code: "awaiting_user_interaction" },
+ ❯ withTestHarness test/helpers/test-app.ts:472:18
+ ❯ test/threads/thread-send-dispatch.test.ts:1337:5
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  3 failed | 72 skipped (75)
+   Start at  01:09:10
+   Duration  15.46s (transform 67%, import 15%, tests 10%, setup 8%)
+</pre></details>
+</main></body></html>
