@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10208 ACP accepts overlapping starts and leaves interactions open after errors</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10208 · ACP accepts overlapping starts and leaves interactions open after errors</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers · threads · provider-acp</span>
+    <a href="https://github.com/get-bb/bb/issues/10208">open on GitHub</a>
+    <span>2026-12-19 · base <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code></span>
+  </p>
+
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>The ACP bridge accepted two inputs meant to start separate turns on one thread while it was configuring the first. A second failure occurs when a live agent asks a question or requests approval and then reports a prompt error. The host gets the error but no withdrawal, leaving a request for a turn that has ended. Dynamic tool calls use a different cleanup path and were cancelled correctly.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence from both runs</th></tr>
+<tr><td>Setup admits a competing start</td><td>Verified</td><td>Neither response carried an error when only the first start changed a session option.</td></tr>
+<tr><td>Permission and form requests outlive prompt failure</td><td>Verified</td><td>Each interaction reached the runtime. After the failure, the list of withdrawals was empty. The agent reply assertions follow the failing checks; the missing reply is explained by the code below.</td></tr>
+<tr><td>Dynamic tools also leak</td><td>Refuted for the tested path</td><td>The pending tool returned a cancellation and the runtime got the matching ID.</td></tr>
+<tr><td>Packaged release behaves identically</td><td>Unverified</td><td>Only trusted main was tested.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Debian 12, Node 22.23.5, pnpm 12.26.0, @bb/provider-bridge-acp 0.0.1 and its repository fake ACP subprocess at the commit above. Vitest used a fresh temporary workspace per case and a kernel-assigned local TCP port for the tool control. No user data, running bb instance or external provider required.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean get-bb/bb clone prepare the pinned revision:
+<pre>git fetch origin
+git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline</pre></li>
+<li>Save the <a href="10208/repro/regression.diff">test-only patch</a> as regression.diff in the checkout root. Apply it and run:
+<pre>git apply regression.diff
+pnpm exec turbo run test --filter=@bb/provider-bridge-acp -- src/bridge/bridge.test.ts -t 'reserves the turn|withdraws .* when the prompt fails|after prompt-failure'</pre></li>
+<li>The first start changes the web option; a second start immediately submits ordinary text. The other cases send a client request immediately followed by a prompt error over the same ordered stream, or fail a prompt with a tool already waiting. No timing delay is needed.</li></ol>
+<p>Expected: one accepted input, the second rejected with code −32000, and one runtime withdrawal for each pending request. The permission should receive a cancelled outcome and the form a cancel action. Actual (output excerpts):</p>
+<pre>AssertionError: expected [] to deeply equal [ { requestId: 2 } ]
+AssertionError: expected [] to deeply equal [ { requestId: 3 } ]
+AssertionError: expected undefined to match object { code: -32000, …(1) }
+Tests  3 failed | 1 passed | 279 skipped (283)</pre>
+<details><summary>Regression test and fixture changes</summary><pre>diff --git a/packages/provider-bridge-acp/src/bridge/bridge.test.ts b/packages/provider-bridge-acp/src/bridge/bridge.test.ts
+index 2d91ded110..3902f0ab50 100644
+--- a/packages/provider-bridge-acp/src/bridge/bridge.test.ts
++++ b/packages/provider-bridge-acp/src/bridge/bridge.test.ts
+@@ -3236,7 +3236,7 @@ describe("acp bridge", () =&gt; {
+     });
+   });
+ 
+-  it.each(["socket-close", "provider-exit", "turn-end"])(
++  it.each(["socket-close", "provider-exit", "turn-end", "prompt-failure"])(
+     "cancels the runtime tool request after %s",
+     async (kind) =&gt; {
+       const { providerThreadId } = await startThread({
+@@ -3283,7 +3283,12 @@ describe("acp bridge", () =&gt; {
+           input: [
+             {
+               type: "text",
+-              text: kind === "provider-exit" ? "die" : "done",
++              text:
++                kind === "provider-exit"
++                  ? "die"
++                  : kind === "prompt-failure"
++                    ? "fail-prompt"
++                    : "done",
+               mentions: [],
+             },
+           ],
+@@ -3844,6 +3849,43 @@ describe("acp bridge", () =&gt; {
+     ).toEqual({ asked: true, reply: "permission:deny" });
+   });
+ 
++  it.each([
++    ["request-permission", { permissionResult: "cancelled" }],
++    ["ask-form", { elicitationResult: { action: "cancel" } }],
++  ] as const)("withdraws %s when the prompt fails", async (text, reply) =&gt; {
++    const requestLog = join(workspaceDir, "requests.log");
++    const { providerThreadId } = await startThread({
++      permissionMode: "accept-edits",
++      envVars: {
++        FAKE_ACP_REQUEST_LOG: requestLog,
++        FAKE_ACP_PROMPT_ERROR: "after-request",
++      },
++    });
++    const turn = sendTurnRequest("turn/start", providerThreadId, {
++      options: executionOptions({ permissionMode: "accept-edits" }),
++      input: [{ type: "text", text, mentions: [] }],
++    });
++    expect((await waitForResponse(turn)).error).toBeUndefined();
++    const forwarded = await waitFor(
++      () =&gt; notifications("interaction/request")[0],
++      "forwarded interaction",
++    );
++    const failure = await waitFor(
++      () =&gt; notifications("error")[0],
++      "prompt failure",
++    );
++    expect(failure.params).toMatchObject({ message: "Fake prompt failure" });
++    expect(
++      notifications("notifications/cancelled").map((event) =&gt; event.params),
++    ).toEqual([{ requestId: forwarded.id }]);
++    await waitFor(
++      () =&gt;
++        readFileSync(requestLog, "utf8").includes(JSON.stringify(reply)) ||
++        undefined,
++      "agent cancellation response",
++    );
++  });
++
+   it("tells the runtime it stopped waiting on a forwarded permission when the session stops", async () =&gt; {
+     const { providerThreadId } = await startThread({
+       permissionMode: "accept-edits",
+@@ -4176,6 +4218,28 @@ describe("acp bridge", () =&gt; {
+     30_000,
+   );
+ 
++  it("reserves the turn while applying session options", async () =&gt; {
++    const { providerThreadId } = await startThread({
++      envVars: { FAKE_ACP_SESSION_OPTIONS: "1" },
++    });
++    const first = sendTurnRequest("turn/start", providerThreadId, {
++      options: { ...executionOptions({}), sessionOptions: { web: true } },
++      input: [{ type: "text", text: "hello", mentions: [] }],
++    });
++    const second = sendTurnRequest("turn/start", providerThreadId, {
++      input: [{ type: "text", text: "second", mentions: [] }],
++    });
++
++    expect((await waitForResponse(first)).error).toBeUndefined();
++    expect((await waitForResponse(second)).error).toMatchObject({
++      code: -32000,
++      message: "A turn is already active",
++    });
++    await waitForTurnCompleted();
++    expect(threadEventsOfType("turn/input/accepted")).toHaveLength(1);
++    expect(agentMessageTexts()).toEqual(["echo:hello"]);
++  });
++
+   it("rejects simultaneous starts while reconciling unchanged permissions", async () =&gt; {
+     const { providerThreadId } = await startThread();
+     const first = sendTurnRequest("turn/start", providerThreadId, {
+diff --git a/packages/provider-bridge-acp/src/bridge/fake-acp-agent.mjs b/packages/provider-bridge-acp/src/bridge/fake-acp-agent.mjs
+index 498fe1c018..9ff84301a9 100755
+--- a/packages/provider-bridge-acp/src/bridge/fake-acp-agent.mjs
++++ b/packages/provider-bridge-acp/src/bridge/fake-acp-agent.mjs
+@@ -657,6 +657,12 @@ function requestClient(method, params) {
+   return new Promise((resolve, reject) =&gt; {
+     pendingClientRequests.set(id, { resolve, reject });
+     send({ jsonrpc: "2.0", id, method, params });
++    if (
++      process.env.FAKE_ACP_PROMPT_ERROR === "after-request" &amp;&amp;
++      activePromptId !== null
++    ) {
++      failPrompt();
++    }
+   });
+ }
+ 
+@@ -698,6 +704,16 @@ function captureMcpServers(message) {
+     : [];
+ }
+ 
++function failPrompt() {
++  const id = activePromptId;
++  activePromptId = null;
++  send({
++    jsonrpc: "2.0",
++    id,
++    error: { code: -32000, message: "Fake prompt failure" },
++  });
++}
++
+ async function handlePrompt(message) {
+   if (stuckAfterCancel) {
+     notifyUpdate(messageChunk("Queued for the next turn. (1 queued)"));
+@@ -738,13 +754,8 @@ async function handlePrompt(message) {
+     return;
+   }
+ 
+-  if (process.env.FAKE_ACP_PROMPT_ERROR === "1") {
+-    activePromptId = null;
+-    send({
+-      jsonrpc: "2.0",
+-      id: message.id,
+-      error: { code: -32000, message: "Fake prompt failure" },
+-    });
++  if (process.env.FAKE_ACP_PROMPT_ERROR === "1" || text === "fail-prompt") {
++    failPrompt();
+     return;
+   }
+ 
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L4712-L4762">The start handler</a> may first restore a thread, then checks <code>session.activePromptKind !== null</code>. It can yield again during settings reconciliation or <code>await applySessionOptionSelections(...)</code>. Only <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L3677-L3685">runTurn</a> or <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L4053-L4059">startCompaction</a> claims the active prompt. While the first handler waits, the second sees an idle session. Restoration happens <em>before</em> the current guard; the regression directly exercises the option wait after it.</p>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L2233-L2248">Form forwarding</a> and <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L2396-L2411">permission forwarding</a> retain responders and pass withdrawal signals to the host request. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L3764-L3789">terminal catch</a> clears the prompt flag, drops inputs and reports failure without calling <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L2189-L2202">cancelPendingPermissions</a>. That helper answers the agent and aborts each withdrawal; the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L381-L392">abort listener</a> removes the request with <code>pendingRuntimeRequests.delete(requestId)</code> before notifying the host. Without it the request remains until a later response or teardown. By contrast, <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L509-L524">emitSessionError</a> already calls <code>controller.abort()</code> for dynamic tools.</p>
+<h2>6. Proposed fix</h2><p>Reserve the thread ID before setup, release it in finally, and cancel pending interactions when the prompt fails. Keep the existing tool abort. Use the stable bb thread ID rather than a session object that can be replaced. Keep setup distinct from an active prompt so steering cannot target a prompt that does not exist yet.</p>
+<h2>7. Related issues</h2><p>#6912 concerns stopping during startup or replacement, not admission of two starts. No open linked PR was found at investigation time.</p>
+<h2>8. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at feac1ee3f2bd688486932c96b30e91faefe5bd5f. After a separate frozen install I applied the identical test-only diff and ran the same Turbo command above. Both runs executed the tests with new workspace directories and ephemeral tool listeners. The same three assertions failed and the tool control passed each time. No further correction was needed.</p>
+<h2>9. Appendix</h2>
+<p>Test output (ANSI and machine paths omitted): <a href="10208/repro/before.txt">first checkout</a> · <a href="10208/repro/verify.txt">second checkout</a>. The issue and examples were treated as untrusted claims, not executed. Tests were written from repository helpers.</p>
+<pre>pnpm exec turbo run build
+# After missing plugin SDK output on the first attempt:
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --force
+pnpm exec turbo run build
+# 78 successful tasks
+git worktree add --detach &lt;fresh-directory&gt; feac1ee3f2bd688486932c96b30e91faefe5bd5f
+# In that worktree repeat the frozen install, patch and test above.</pre>
+</main></body></html>
