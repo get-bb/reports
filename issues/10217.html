@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10217 Windows recovery stops before retrying workspace removal</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10217 · Windows recovery stops before retrying workspace removal</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium priority</span> <span class="pill">Effort: High</span> <span class="pill">workspaces · host</span>
+    <a href="https://github.com/get-bb/bb/issues/10217">open on GitHub</a>
+    <span>2026-12-19 · base <code>feac1ee3f2</code></span>
+  </p>
+<p class="verdict"><span class="v-partial">PARTIALLY REPRODUCED</span> · Root-cause confidence: high for blocked recovery; unknown for the original lock</p>
+<h2>1. TL;DR</h2>
+<p>Once five removal attempts fail, BB stops scheduling cleanup and recommends explicit recovery. For a provider-owned folder, recovery must first check whether processes are using it. The Windows branch cannot perform that check, so the server refuses both direct and storage-initiated recovery before calling the provider again. Storage recommends an update without checking whether the daemon is outdated. The test reproduced that sequence, not the filesystem event that started it.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Failures persist after the folder is free.</td><td class="ok">Verified in harness</td><td>Provider changed to success after five failures. A sweep one simulated day later still left five calls and no deadline.</td></tr>
+<tr><td>Windows cannot recover a failed managed folder.</td><td class="ok">Verified platform branch</td><td>Real inspector with win32 selected returned unsupported. No active hook, PID or unreadable PID was reported. Direct recovery returned HTTP 409.</td></tr>
+<tr><td>Storage keeps a clean folder and suggests an update.</td><td class="ok">Verified</td><td>Current code, one clean checkout, one kept, zero retries. The plugin forwarded recovery to the same endpoint.</td></tr>
+<tr><td>A native Windows directory lock caused the reported incidents.</td><td class="unv">Unverified</td><td>No native Windows filesystem, provider session, Git registry or reporter data was examined. Neither the holder nor the number of affected folders was established.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb at <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, Linux x86_64 Modal sandbox, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. No live BB instance, listening ports, desktop, external provider or persistent user data. Each run uses a new server test harness with isolated SQLite state, a test provider, a simulated host RPC and the storage plugin’s test host. Only the platform selection during inspection is changed; no Windows process or lock is created.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Start in a clean repository checkout. Build the SDK first to avoid plugin build ordering problems.<pre>git fetch origin
+git checkout --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Append the following test at the end of <code>apps/server/test/services/environments/provider-orchestration.test.ts</code>. It reuses that file’s setup and imports. It archives a fixture, injects five busy removal results, releases the simulated lock, advances time, then exercises the cleanup API directly and through storage.<pre id="test">
+it("issue 10217: recovery after the provider becomes removable", async () =&gt; {
+  const { inspectWorkspaceProcesses } = await import(
+    "../../../../host-daemon/src/workspace-processes.js"
+  );
+  const { default: storage } = await import(
+    "../../../../../plugins/storage-retention/src/server.js"
+  );
+  const { testFactory } = await import("@get-bb/plugin-sdk/next");
+  const { makeHostResponse } = await import("@get-bb/plugin-sdk/testing");
+  await withTestHarness(async (h) =&gt; {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let busy = true;
+    let calls = 0;
+    const f = setup(h, {
+      remove: async () =&gt; {
+        calls++;
+        return busy
+          ? { status: "failed", message: "EBUSY (injected)" }
+          : { status: "removed" };
+      },
+    });
+    f.ask();
+    await f.settled();
+    const id = f.attach();
+    const folder = f.row().path!;
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const inspection = await (async () =&gt; {
+      try {
+        Object.defineProperty(process, "platform", { value: "win32" });
+        return await inspectWorkspaceProcesses(folder);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
+    })();
+    console.log(JSON.stringify(inspection));
+    registerHostRpcResponder(h, {
+      hostId: f.host.id, sessionId: f.session.id,
+      handle: async ({ command }) =&gt; {
+        if (command.type === "environment.inspect_cleanup")
+          return { ok: true, result: { ...inspection, active: false } };
+        if (command.type === "environment.hook.run")
+          return { ok: true, result: {} };
+        throw new Error(command.type);
+      },
+    });
+    h.db.update(threads).set({ status: "idle", archivedAt: Date.now() })
+      .where(eq(threads.id, f.thread.id)).run();
+    h.db.update(environments).set({ retireAt: Date.now() })
+      .where(eq(environments.id, id)).run();
+    for (let n = 1; n &lt;= 5; n++) {
+      vi.setSystemTime(f.row().retireAt!);
+      await sweepProviderLifecycles(h.deps);
+      expect(calls).toBe(n);
+    }
+    busy = false;
+    vi.setSystemTime(Date.now() + 86400000);
+    await sweepProviderLifecycles(h.deps);
+    const env = toEnvironmentResponse(h.db, f.row());
+    console.log(JSON.stringify({ calls, retireAt: env.lifecycle.retireAt,
+      needsRecovery: env.lifecycle.teardown?.needsRecovery }));
+    const cleanup = async () =&gt; {
+      const r = await h.app.request("/api/v1/environments/" + id + "/cleanup?recover=true",
+        { method: "POST" });
+      if (!r.ok) {
+        const { message } = await r.json();
+        console.log(r.status, message);
+        throw new Error(message);
+      }
+      return null;
+    };
+    await cleanup().catch(() =&gt; null);
+    const fake = createFakePluginHost({
+      pluginId: "storage-retention", experimental_hostEntry: true,
+      experimental_callHostRpc: async ({ method }) =&gt; {
+        if (method !== "inspectCheckouts") throw new Error(method);
+        return { checkouts: [{ path: folder, state: "clean" }] };
+      },
+      sdk: {
+        hosts: { get: async () =&gt; makeHostResponse({ id: f.host.id, status: "connected" }) },
+        threads: { list: async () =&gt; [] },
+        environments: {
+          list: async () =&gt; [env],
+          experimental_cleanup: async ({ environmentId, recover }) =&gt; {
+            expect(environmentId).toBe(id);
+            expect(recover).toBe(true);
+            return cleanup();
+          },
+        },
+      },
+    });
+    try {
+      await testFactory(storage)(fake.bb);
+      const result = await fake.harness.callRpc("retryWorktreeCleanup", {
+        hostId: f.host.id, includeUncommitted: false,
+      });
+      console.log(JSON.stringify(result));
+      console.log("final", f.row().teardownStatus, "calls", calls);
+      expect.soft(JSON.stringify(result)).not.toContain("update BB");
+      expect(f.row().teardownStatus).toBe("removed");
+    } finally {
+      await fake.harness.dispose();
+    }
+  });
+});
+</pre></li>
+<li>Run from the repository root:<pre>cd apps/server &amp;&amp; pnpm exec vitest run test/services/environments/provider-orchestration.test.ts -t 'issue 10217'</pre></li></ol>
+<p><strong>Expected:</strong> Safe recovery after the folder is clear, with no unwarranted update instruction. If safety cannot be established, the message should explain the platform limitation rather than promise that an update will help.</p>
+<p><strong>Actual:</strong> Both assertions fail. Selected stdout and assertion lines from the first run (generated fixture ID normalized):</p><pre>{"supported":false,"pids":[],"unreadablePids":[]}
+{"calls":5,"retireAt":null,"needsRecovery":true}
+409 Recovery refused: process inspection is unavailable on this host (supported on Linux and macOS)
+409 Recovery refused: process inspection is unavailable on this host (supported on Linux and macOS)
+{"retriedCount":0,"kept":[{"environmentId":"env_TEST","message":"Kept because this machine’s BB can’t check for running programs yet; update BB on this machine"}],"failed":[]}
+final failed calls 5
+AssertionError: expected '{"retriedCount":0,"kept":[{"environme…' not to contain 'update BB'
+AssertionError: expected 'failed' to be 'removed' // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<ol><li><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/lib/persisted-retry.ts#L5-L10">Four delays</a> of 1, 2, 4 and 8 minutes follow the initial attempt. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1276-L1291">failure writer</a> records <code>retireAt: null</code> and recommends recovery when there are no delays left. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1400-L1410">sweep</a> returns on <code>persistedRetryExhausted(...)</code>. Even <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1538-L1541">ordinary cleanup</a> requires recovery at that point.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1579-L1606">recovery handler</a> inspects the provider-owned workspace and any setup folders. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/command-handlers/environment-hook.ts#L147-L163">daemon handler</a> combines hook activity with the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/workspace-processes.ts#L39-L52">process inspector</a>, which returns <code>supported: false</code> without getuid or outside Linux and macOS. The server checks <code>!inspection.supported || inspection.active || ...</code> before resetting anything. Empty PID lists here mean “not checked,” not “safe.”</li>
+<li><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/storage-retention/src/storage.ts#L1784-L1824">Storage retry</a> passes <code>recover: true</code> on an exhausted environment even when clean. Its <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/storage-retention/src/storage.ts#L237-L243">error classifier</a> uses <code>text.includes("process inspection")</code> to select <code>recoveryUnsupported</code>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/storage-retention/src/leftover-cleanup.ts#L15-L16">formatter</a> always advises updating. No version or available upgrade is consulted.</li></ol>
+<p>The two retry layers are distinct. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/environment-git-worktree/host/worktree.ts#L884-L918">Git worktree removal</a> calls the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/environment-provider-host/src/remove-tree.ts#L1-L28">shared tree remover</a> with <code>maxRetries: process.platform === "win32" ? 5 : 0</code> for an individual filesystem removal. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/environment-personal-workspace/host/remove-tree.ts#L21-L29">personal workspace helper</a> has a separate permission fallback. Neither changes the server’s exhausted state. The test injects failure above both helpers and does not attribute a lock to any specific process.</p>
+<h2>6. Proposed fix and next experiment</h2>
+<p>Distinguish unsupported platforms from old daemons and implement and validate safe Windows process inspection before allowing recovery. Do not interpret a missing inspector as a successful check. On a native Windows runner, hold a managed directory open across attempts, verify recovery refuses while busy, then release it and verify cleanup removes the directory and marks the environment destroyed. Cover interrupted hooks, uncommitted work and inaccessible processes separately. A message-only patch would leave recovery blocked.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached Git worktree at the full commit above, with a fresh install, build, Vitest process and test database. No ports were required. <code>cd apps/server &amp;&amp; pnpm exec vitest run test/services/environments/provider-orchestration.test.ts -t 'issue 10217'</code> exited 1 in each checkout. Both produced identical lines above after normalizing the generated ID: two 409s, five removal calls, zero storage retries, both assertions failed. No correction to the recovery finding was needed. This verifies the platform gate, not native lock behavior.</p>
+<h2>8. Related issues</h2>
+<p>GitHub search found <a href="https://github.com/get-bb/bb/issues/8672">#8672</a> (macOS inspection of exiting processes) and <a href="https://github.com/get-bb/bb/issues/8318">#8318</a> (permission errors during cleanup). Here the inspector is unavailable, not reporting a blocking process. No linked open PR was found.</p>
+<h2>9. Appendix</h2>
+<p>Both builds initially hit a missing SDK distribution when building all packages in parallel. Building the SDK first and retrying yielded 78/78 successful build tasks in each checkout. The test and captured failure are inline above. Inspection commands included:</p>
+<pre>git rev-parse origin/main
+git worktree add --detach "$VERIFY" feac1ee3f2bd688486932c96b30e91faefe5bd5f
+git log -1 -S 'maxRetries' -- packages/environment-provider-host/src/remove-tree.ts
+git log -1 -S 'return unsupported()' -- apps/host-daemon/src/workspace-processes.ts
+git grep -n 'recoveryUnsupported' -- plugins/storage-retention/src
+git grep -n 'environment.inspect_cleanup' -- apps/server/src apps/host-daemon/src</pre>
+<p>Issue text and examples were treated only as untrusted claims. No submitted commands, links or code were used to perform the reproduction.</p>
+</main></body></html>
