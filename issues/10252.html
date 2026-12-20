@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10252 ACP acknowledges pending input before delivery; recovery bypasses earlier messages</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10252 · ACP acknowledges pending input before delivery; recovery bypasses earlier messages</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: High</span> <span class="pill">threads · providers · provider-acp</span>
+    <a href="https://github.com/get-bb/bb/issues/10252">open on GitHub</a>
+    <span>2026-12-20 · base <code>feac1ee3f2</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Two non-interrupting messages got successful RPC responses while an ACP prompt was open. After the test agent exited, its replacement received only the new prompt. The server still had request history, but a retry sent only the last of the two messages. A separate, explicitly queued message survived and went out after the recovery turn succeeded, not before it.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Behavior</th><th>Finding</th><th>Evidence from each run</th></tr>
+<tr><td>Deferred input disappears on failure.</td><td>Verified</td><td>Both steer calls succeeded. The process log contained only hang and fresh; two acceptance events total and one error. No per-request rejection in the server test.</td></tr>
+<tr><td>Recovery depends on how the next turn starts.</td><td>Verified</td><td>Fresh auto and queue-mode dispatches submitted only fresh. Retry submitted only beta, the second steer.</td></tr>
+<tr><td>Older queued work waits behind new work.</td><td>Verified</td><td>One thread-busy row in error, absent from idle candidates. It remained queued after the new submission and dispatched on successful completion.</td></tr>
+<tr><td>Production incidence, delays and provider differences.</td><td>Unverified</td><td>Tests establish the failure path, not field rates. No live sender CLI or parent UI was exercised.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0. Repository ACP bridge 0.0.1, its fake ACP subprocess with session loading and no native steering, and the server’s SQLite harness. The probes run separately. The server test simulates successful daemon command receipts without provider acceptance, then posts a failed completion through the session event handler. Fresh temporary data and workspaces per test, no listening server or user instance.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Use a clean checkout. The first full build needed the SDK runtime built first; this is the working order:<pre>git fetch origin
+git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --force
+pnpm exec turbo run build</pre></li>
+<li>From the repository root, append these snippets once to the indicated test files. They use test-local fixtures. The first terminates only the test's own tracked fake agent. The second places older in the ordinary queue and acknowledges alpha and beta during an open turn. Each recovery method runs on a fresh fixture.
+<p><strong id="bridge">bridge.ts</strong> → <code>packages/provider-bridge-acp/src/bridge/bridge.test.ts</code></p><details><summary>Test source</summary><pre>
+it("recovery10252 carries unaccepted steers across a process exit", async () =&gt; {
+  const ready = join(workspaceDir, "ready");
+  const log = join(workspaceDir, "inputs.jsonl");
+  const { providerThreadId } = await startThread({
+    envVars: { FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_READY_FILE: ready, FAKE_ACP_PROMPT_LOG: log },
+  });
+  async function submit(text: string, clientRequestId: string, steer = false) {
+    const response = await waitForResponse(sendTurnRequest(
+      steer ? "turn/steer" : "turn/start", providerThreadId, {
+        clientRequestId, input: [{ type: "text", text, mentions: [] }],
+        ...(steer ? { expectedTurnId: "turn-1", interrupt: false } : {}),
+      }));
+    expect(response.error).toBeUndefined();
+  }
+  await submit("hang", CLIENT_REQUEST_ID);
+  await waitFor(() =&gt; loggedPrompts(log).includes("hang") || undefined, "open prompt");
+  await submit("alpha", "creq_bcdefghjkm", true);
+  await submit("beta", "creq_cdefghjkmn", true);
+  expect(loggedPrompts(log)).toEqual(["hang"]);
+  trackedAgent(ready).kill("SIGKILL");
+  expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+  await submit("fresh", "creq_defghjkmnp");
+  expect(await waitFor(() =&gt; threadEventsOfType("turn/completed")[1], "recovery"))
+    .toMatchObject({ status: "completed" });
+  const prompts = loggedPrompts(log);
+  const accepted = emittedDeltaKinds().filter(k =&gt; k === "input.accepted").length;
+  console.log("ACP10252", JSON.stringify({ prompts, accepted, errors: notifications("error").length }));
+  expect(prompts).toEqual(["hang", "alpha", "beta", "fresh"]);
+});
+</pre></details>
+<p><strong id="server">server.ts</strong> → <code>apps/server/test/threads/thread-send-dispatch.test.ts</code></p><details><summary>Test source</summary><pre>
+it.each(["auto", "queue-if-active", "retry"] as const)("recovery10252 preserves older work on %s", async next =&gt; {
+  await withTestHarness(async harness =&gt; {
+    const { thread, environment, sessionId } = seedProviderThreadFixture({
+      harness, status: "active", value: 105,
+    });
+    const threadId = thread.id;
+    const providerThreadId = "provider-send-dispatch-105";
+    seedTurnStarted(harness.deps, { environmentId: environment.id, providerThreadId,
+      sequence: 3, threadId, turnId: "turn-active" });
+    const current = () =&gt; getThread(harness.db, threadId)!;
+    const send = (text: string, mode: SendMessageRequest["mode"]) =&gt;
+      acceptThreadSendRequest(harness.deps, {
+        senderUserId: null, thread: current(), payload: {
+          input: textInput(text), mode, model: "gpt-5", permissionMode: "full",
+          reasoningLevel: "medium", serviceTier: "default",
+        },
+      });
+    expect(await send("older", "queue-if-active")).toMatchObject({ delivery: "queued" });
+    for (const text of ["alpha", "beta"]) {
+      expect(await send(text, "steer-if-supported")).toMatchObject({ delivery: "sent" });
+      const queued = await waitForQueuedCommand(harness, ({command}) =&gt;
+        command.type === "turn.submit" &amp;&amp; command.threadId === threadId &amp;&amp;
+        JSON.stringify(command.input).includes(text));
+      expect(queued.command).toMatchObject({ target: { expectedTurnId: "turn-active", interrupt: false } });
+      await reportQueuedCommandSuccess(harness, queued, { trace: { spans: [] } });
+    }
+    await postProviderEvents(harness, sessionId, [{
+      type: "turn/completed", threadId, providerThreadId, scope: turnScope("turn-active"), status: "failed",
+    }]);
+    expect(current().status).toBe("error");
+    const waits = () =&gt; listQueuedThreadMessages(harness.db, threadId).map(row =&gt; JSON.parse(row.waitingOn!).kind);
+    const before = waits();
+    const { listIdleThreadsWithQueuedMessages } = await import("@bb/db");
+    const eligible = listIdleThreadsWithQueuedMessages(harness.db).some(r =&gt; r.threadId === threadId);
+    const outcome = next === "retry"
+      ? await retryFailedTurn(harness.deps, { thread: current(), request: retryTurnRequestSchema.parse({}) })
+      : await send("fresh", next);
+    const submitted = listQueuedThreadCommands(harness, "turn.submit", threadId).map(c =&gt; c.input);
+    const rejected = listEvents(harness.db, { threadId }).filter(e =&gt; e.type === "client/turn/rejected").length;
+    console.log("SERVER10252", JSON.stringify({ next, before, eligible, delivery: outcome.delivery,
+      submitted, after: waits(), rejected }));
+    const cmd = await waitForQueuedCommand(harness, ({command}) =&gt;
+      command.type === "turn.submit" &amp;&amp; command.threadId === threadId);
+    if (cmd.command.type !== "turn.submit") throw new Error("expected submit");
+    const scope = turnScope("turn-recovered");
+    await postProviderEvents(harness, sessionId, [
+      { type: "turn/started", threadId, providerThreadId, scope },
+      { type: "turn/input/accepted", threadId, providerThreadId, scope, clientRequestId: cmd.command.requestId },
+    ]);
+    await reportQueuedCommandSuccess(harness, cmd, { trace: { spans: [] } });
+    await postProviderEvents(harness, sessionId, [
+      { type: "turn/completed", threadId, providerThreadId, scope, status: "completed" },
+    ]);
+    await vi.waitFor(() =&gt; expect(waits()).toEqual([]));
+    const later = listQueuedThreadCommands(harness, "turn.submit", threadId).map(c =&gt; c.input);
+    console.log("LATER10252", JSON.stringify({ next, later }));
+    if (next !== "retry") expect.soft(JSON.stringify(submitted)).toContain("older");
+    expect.soft(JSON.stringify(submitted)).toContain("alpha");
+    expect.soft(JSON.stringify(submitted)).toContain("beta");
+  });
+});
+</pre></details></li>
+<li>Run separately. Both exit 1 on this commit.<pre>pnpm -C packages/provider-bridge-acp exec vitest run src/bridge/bridge.test.ts -t recovery10252 --no-color
+pnpm -C apps/server exec vitest run test/threads/thread-send-dispatch.test.ts -t recovery10252 --no-color</pre></li></ol>
+<p><strong>Expected:</strong> A successful handoff should not silently lose either pending input. The probes test ordered replay; explicit non-delivery would be a different valid contract. Older ordinary work should not be silently bypassed on a fresh send. The retry probe does not assert precedence over the ordinary queue.</p>
+<p><strong>Actual:</strong> Selected verbatim output (ANSI formatting removed). The later rows are host commands observed after successful completion.</p>
+<pre id="results">ACP10252 {"prompts":["hang","fresh"],"accepted":2,"errors":1}
+AssertionError: expected [ 'hang', 'fresh' ] to deeply equal [ 'hang', 'alpha', 'beta', 'fresh' ]
+      Tests  1 failed | 279 skipped (280)
+[Exit code: 1.]
+SERVER10252 {"next":"auto","before":["thread-busy"],"eligible":false,"delivery":"sent","submitted":[[{"type":"text","text":"fresh","mentions":[]}]],"after":["thread-busy"],"rejected":0}
+LATER10252 {"next":"auto","later":[[{"type":"text","text":"older","mentions":[]}]]}
+SERVER10252 {"next":"queue-if-active","before":["thread-busy"],"eligible":false,"delivery":"sent","submitted":[[{"type":"text","text":"fresh","mentions":[]}]],"after":["thread-busy"],"rejected":0}
+LATER10252 {"next":"queue-if-active","later":[[{"type":"text","text":"older","mentions":[]}]]}
+SERVER10252 {"next":"retry","before":["thread-busy"],"eligible":false,"delivery":"sent","submitted":[[{"type":"text","text":"beta","mentions":[],"visibility":"agent-only"}]],"after":["thread-busy"],"rejected":0}
+LATER10252 {"next":"retry","later":[[{"type":"text","text":"older","mentions":[]}]]}
+AssertionError: expected '[[{"type":"text","text":"fresh","ment…' to contain 'older'
+AssertionError: expected '[[{"type":"text","text":"fresh","ment…' to contain 'alpha'
+AssertionError: expected '[[{"type":"text","text":"fresh","ment…' to contain 'beta'
+AssertionError: expected '[[{"type":"text","text":"beta","menti…' to contain 'alpha'
+      Tests  3 failed | 72 skipped (75)
+[Exit code: 1.]</pre>
+<h2>5. Root cause</h2>
+<ol><li><strong>RPC success precedes provider acceptance.</strong> The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L4796-L4807">steer handler</a> (<code>requestId: null,</code>) sends a result immediately, even when the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L3446-L3467">delivery path</a> (<code>session.queuedInputs.push(pending);</code>) only buffers the input. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/agent-runtime/src/runtime.ts#L2426-L2491">The runtime</a> (<code>return { status: "steered" };</code>) treats the successful response as steered. A <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-send-request.ts#L74-L84">sent response</a> (<code>delivery: "sent",</code>) indicates dispatch, not delivery to the model.</li>
+<li><strong>The pending list belongs to the session.</strong> The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L3764-L3797">prompt error handler</a> (<code>dropQueuedTurnInputs(</code>) removes buffered items instead of following the normal next-prompt loop. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/provider-bridge-acp/src/bridge/bridge.ts#L3556-L3592">accept and drop helpers</a> (<code>{ kind: "input.accepted", clientRequestId: pending.clientRequestId },</code>) can send a drop error only for an outstanding RPC ID. The buffered steers have none. The turn-level error does not settle those messages individually.</li>
+<li><strong>Retry does not reconstruct the pending list.</strong> The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/turn-failed.ts#L61-L76">failed-turn lookup</a> (<code>const row = getLastStoredTurnRequestEvent(db, threadId);</code>) selects one record. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/turn-retry.ts#L378-L397">Retry dispatch</a> (<code>...retryInput(deps, { continuation, threadId: thread.id, failed }),</code>) operates on that request. Here it resubmits beta, not alpha. This is loss of delivery, not deletion of the original request history.</li>
+<li><strong>The durable queue has different eligibility rules.</strong> The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/turn-end-follow-ups.ts#L281-L299">turn-end wake</a> (<code>if (args.status !== "completed") return null;</code>) requires success. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/queued-message-dispatch.ts#L640-L660">periodic sweep</a> (<code>...listIdleThreadsWithQueuedMessages(deps.db).map(</code>) uses an <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/queued-thread-messages.ts#L1543-L1572">idle candidate query</a> (<code>inArray(threads.status, ["idle", "pending"]),</code>) that excludes error. Meanwhile <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/cli/src/commands/thread/actions.ts#L728-L740">CLI queue mode</a> (<code>? "queue-if-active"</code>) waits at the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/dispatch-attempt.ts#L625-L634">active-turn check</a> (<code>thread.status === "active"</code>) but <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-send.ts#L251-L265">can start when not active</a> (<code>return "start";</code>). A new send therefore bypasses the existing row even though the old wait reason remains unchanged.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Reconcile unaccepted request IDs on failure and settle each once. Define recovery ordering across queued rows, retries and fresh sends, without automatically restarting failed threads. Distinguish an explicit stop from provider failure, and test late acceptance and duplicate retry races before enabling replay. Merely allowing the sweep to start errored threads could restart work without user intent. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/domain/src/queued-message.ts#L89-L108">public wait-reason schema</a> (<code>z.object({ kind: z.literal("thread-busy") }),</code>) and its consumers also need coordinated changes if a distinct failure wait is exposed. This spans the provider and server.</p>
+<h2>7. Related issues</h2>
+<p>Repository search also surfaced #8314 (queued retry ordering) and #9218 (policy for notices during live turns). Neither is evidence for these results. No linked open PR was found in the issue metadata or open PR search.</p>
+<h2>8. Verification</h2>
+<p>I created a second clean detached worktree with <code>git worktree add --detach &lt;second&gt; feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. After a frozen install and <code>pnpm exec turbo run build --filter=@bb/server</code>, I appended the identical test snippets and reran both Vitest commands in section 4. All four checks failed on the same assertions. The selected outputs matched byte for byte after stripping ANSI. No report correction was needed.</p>
+<h2>9. Appendix</h2>
+<p><a href="#results">Test output shared by both runs</a>. I checked the code links against the pinned source. A final fetch showed the same main commit. Issue material was treated only as untrusted evidence; the tests are based on repository fixtures.</p>
+</main></body></html>
