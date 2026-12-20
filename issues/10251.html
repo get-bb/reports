@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10251 Lifecycle checks and serial plugin reads delay the server event loop</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10251 · Lifecycle checks and serial plugin reads delay the server event loop</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: High</span> <span class="pill">host · plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10251">open on GitHub</a>
+    <span>2026-12-20 · base <code>feac1ee3f2</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Unrelated callbacks can wait behind hundreds of maintenance checks even when there is nothing to remove. On two clean checkouts, a repeat pass checked all 768 eligible environments between heartbeat samples, delaying the heartbeat by 137–140 ms. A separate workload completed 4,096 awaited plugin reads in one stretch of 123–125 ms. These operations used about as much thread CPU as elapsed time. The tests reproduce both blocking paths, not a particular installation’s CPU share, heap profile, or stall logs.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Maintenance can exceed its yield interval.</td><td class="ok">Verified</td><td>Both repeat passes ran far longer than 8 ms without intervening heartbeat progress. The first pass sometimes split into batches.</td></tr>
+<tr><td>Thread and link lookups repeatedly compile SQL.</td><td class="ok">Verified</td><td>Each pass prepared 768 direct thread queries and 768 link queries, excluding the candidate list.</td></tr>
+<tr><td>The environment lookup itself always prepares again.</td><td class="no">Refuted on main</td><td><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/environment-lifecycle.ts#L22-L31">getEnvironment</a> uses <code>prepareCachedQuery</code> with a stable builder.</td></tr>
+<tr><td>Serial KV reads repeatedly prepare statements and starve other callbacks.</td><td class="ok">Verified</td><td>4,096 matching prepares for 4,096 successful reads in each run. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/plugin-sdk/src/backend-contract.ts#L183-L188">SDK interface</a> exposes only single-key reads and key listing for KV.</td></tr>
+<tr><td>Specific CPU fraction, allocation and GC breakdown, diagnostic attribution and downstream timeouts.</td><td class="unv">Unverified</td><td>No production data, private traces, external load, or stall logger capture. This is not a benchmark of the released build.</td></tr></table>
+<h2>3. Environment</h2>
+<p>2026-12-20 · Linux x86-64 Modal sandbox · Node v22.23.5 · pnpm 12.26.0 · Vitest 5.1.2. Public get-bb/bb main at <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. The server test harness creates fresh migrated SQLite connections from a template and disposable data directories. No listening ports, live account, network provider or running app required. The environment declaration and built-in plugin are local test fixtures; the built-in does not initiate this read workload.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Start in a clean bb checkout with the repository toolchain:
+<pre>git fetch origin
+git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save the <a href="#test">test below</a> as <code>apps/server/test/fairness-10251.test.ts</code>. It registers one provider with automatic retirement disabled, seeds ready, unlinked environments, and invokes the periodic job’s background path twice. A separate harness seeds plugin keys before measurement and reads them in reverse order.</li>
+<li>Run from the root:
+<pre>pnpm exec turbo run test --filter=@bb/server --force -- test/fairness-10251.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> All rows and values checked, with unrelated callbacks making progress. The test allows almost half a workload between heartbeats, a deliberately loose regression threshold, not an API guarantee. <strong>Actual:</strong> Counts and values were correct but both fairness assertions failed. The heartbeat reschedules itself with <code>setImmediate</code>. The first and last samples include the boundaries of the measured work; <code>maxBatch</code> counts completed reads or provider lookups between samples. <code>maxGapMs</code> measures the longest interval, not an individual SQL call. Only the prepare method is wrapped, forwarding every call to SQLite. Timings include instrumentation; CPU accounting has coarse resolution.</p>
+<pre>{"name":"first","cpuMs":190,"count":768,"maxBatch":577,"maxGapMs":116,"elapsedMs":192,"prepares":{"thread":768,"link":768,"kv":0}}
+{"name":"repeat","cpuMs":140,"count":768,"maxBatch":768,"maxGapMs":137,"elapsedMs":137,"prepares":{"thread":768,"link":768,"kv":0}}
+{"name":"reads","cpuMs":120,"count":4096,"maxBatch":4096,"maxGapMs":123,"elapsedMs":123,"prepares":{"thread":0,"link":0,"kv":4096}}
+</pre>
+<details id="test"><summary>Complete test · fairness-10251.test.ts</summary><pre>import { expect, it } from "vitest";
+import { validatePluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import { providerLifecycleSweep } from "../src/services/environments/environment-engine.js";
+import { setPluginEnvironmentProviderBridge } from "../src/services/plugins/plugin-environment-provider-registry.js";
+import {
+  seedEnvironment,
+  seedHostSession,
+  seedProjectWithSource,
+} from "./helpers/seed.js";
+import {
+  installTestBuiltinPlugin,
+  withTestHarness,
+  type TestAppHarness,
+} from "./helpers/test-app.js";
+
+async function observe(
+  h: TestAppHarness,
+  name: string,
+  work: (step: () =&gt; void) =&gt; Promise&lt;void&gt;,
+) {
+  const client = h.db.$client;
+  const original = client.prepare;
+  const prepares = { thread: 0, link: 0, kv: 0 };
+  client.prepare = function (sql: string) {
+    if (sql.includes('from "threads"') &amp;&amp; !sql.includes('from "environments"'))
+      prepares.thread++;
+    if (
+      sql.includes('from "thread_environment_links"') &amp;&amp;
+      !sql.includes('from "environments"')
+    )
+      prepares.link++;
+    if (sql.includes('from "plugin_kv"')) prepares.kv++;
+    return original.call(client, sql);
+  } as typeof original;
+  let count = 0,
+    last = 0,
+    maxBatch = 0,
+    maxGap = 0;
+  const cpu = process.threadCpuUsage();
+  const start = performance.now();
+  let before = start;
+  function sample() {
+    const now = performance.now();
+    maxGap = Math.max(maxGap, now - before);
+    maxBatch = Math.max(maxBatch, count - last);
+    last = count;
+    before = now;
+  }
+  function beat() {
+    sample();
+    timer = setImmediate(beat);
+  }
+  let timer = setImmediate(beat);
+  try {
+    await work(() =&gt; {
+      count++;
+    });
+    sample();
+    const used = process.threadCpuUsage(cpu);
+    console.log(
+      JSON.stringify({
+        name,
+        cpuMs: Math.round((used.user + used.system) / 1000),
+        count,
+        maxBatch,
+        maxGapMs: Math.round(maxGap),
+        elapsedMs: Math.round(before - start),
+        prepares,
+      }),
+    );
+    return { count, maxBatch };
+  } finally {
+    clearImmediate(timer);
+    client.prepare = original;
+  }
+}
+
+it("allows unrelated immediates to run during repeated maintenance", async () =&gt; {
+  await withTestHarness(async (h) =&gt; {
+    const { host } = seedHostSession(h.deps, { id: "host_test" });
+    const { project } = seedProjectWithSource(h.deps, {
+      hostId: host.id,
+      path: "/fixture",
+    });
+    const record = {
+      pluginId: "fixture",
+      provider: validatePluginEnvironmentProviderDeclaration({
+        id: "test-provider",
+        displayName: "Test",
+        description: "Fixture",
+        icon: "Folder",
+        create: async () =&gt; ({
+          status: "created",
+          path: "/fixture",
+          ownsPath: true,
+        }),
+        remove: async () =&gt; ({ status: "removed" }),
+        policy: { retireGraceMs: null },
+      }),
+    };
+    const size = 768;
+    for (let i = 0; i &lt; size; i++)
+      seedEnvironment(h.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/fixture/" + i,
+        environmentProviderId: record.provider.id,
+        environmentProviderPluginId: record.pluginId,
+        environmentProviderInstanceKey: String(i),
+      });
+    for (const name of ["first", "repeat"]) {
+      const result = await observe(h, name, async (step) =&gt; {
+        setPluginEnvironmentProviderBridge({
+          listEnvironmentProviders: () =&gt; [record],
+          getEnvironmentProvider: () =&gt; {
+            step();
+            return record;
+          },
+          invokeProvider: async (_id, _label, run) =&gt; ({
+            ok: true,
+            value: await run(),
+          }),
+          decisionTimeoutMs: 10000,
+        });
+        try {
+          await providerLifecycleSweep(h.deps, { background: true }).run(
+            h.deps,
+            Date.now(),
+          );
+          await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
+        } finally {
+          setPluginEnvironmentProviderBridge(undefined);
+        }
+      });
+      expect(result.count).toBe(size);
+      expect.soft(result.maxBatch).toBeLessThan(size / 2);
+    }
+  });
+});
+
+it("lets another immediate run partway through a serial read workload", async () =&gt; {
+  await withTestHarness(async (h) =&gt; {
+    await installTestBuiltinPlugin(h, "keep-awake");
+    const kv = h.pluginService.getApi("keep-awake")!.storage.kv;
+    const keys = Array.from({ length: 4096 }, (_, i) =&gt; "probe:" + i);
+    for (const key of keys) await kv.set(key, 1);
+    let sum = 0;
+    const result = await observe(h, "reads", async (step) =&gt; {
+      for (let i = keys.length - 1; i &gt;= 0; i--) {
+        sum += Number(await kv.get(keys[i]!));
+        step();
+      }
+    });
+    expect(sum).toBe(keys.length);
+    expect(result.maxBatch).toBeLessThan(keys.length / 2);
+  });
+});
+</pre></details>
+<h2>5. Root cause</h2>
+<h3>Dispatch outpaces the yield check</h3>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/start-server.ts#L607-L628">ten-second timer</a> starts <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/system/periodic-sweeps.ts#L647-L654">periodic maintenance</a>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/environments.ts#L313-L315">candidate query</a> filters live holds but can return unlinked rows even when provider policy means no retirement. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1661-L1685">lifecycle definition</a> sets <code>concurrency: Number.POSITIVE_INFINITY</code> and in background mode launches work without returning its completion promise.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/system/item-sweep.ts#L146-L186">runner</a> starts <code>Math.min(definition.concurrency, due.length)</code> workers. Each checks the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/system/item-sweep.ts#L14-L16">8 ms threshold</a> before <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/system/item-sweep.ts#L215-L220">scheduling process in a promise continuation</a>. A wave can thus be dispatched before its expensive work starts. Workers that hit the threshold together can also queue immediates for the same phase. Not every worker necessarily yields. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/cleanup-concurrency.ts#L14-L39">cleanup queue</a> limits simultaneous operations and serializes this fixture by host, but drains via promise continuations, not an event-loop break.</p>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1316-L1379">Inside the slot</a>, the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/environments.ts#L340-L351">direct thread and hold checks</a> and <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/thread-environment-links.ts#L178-L199">link join</a> build fresh queries before the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/environments/environment-engine.ts#L1411-L1426">policy early return</a>. Unchanged candidates recur on the next pass. This is not evidence that every stored environment is scanned individually.</p>
+<h3>Promises do not move SQLite work off the thread</h3>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/plugins/plugin-api.ts#L785-L815">plugin API</a> calls <code>const raw = getPluginKvValue(db, pluginId, key)</code> and parses JSON without any intervening await. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/plugin-storage.ts#L21-L47">data helper</a> constructs a new select and calls <code>.get()</code> synchronously. The next serial await continues in a microtask. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/db/src/data/plugin-storage.ts#L69-L87">key-list helper</a> and upsert also build queries per call, but were not timed here. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/system/event-loop-stall-monitor.ts#L26-L39">stall monitor</a> considers the longest individual tracked span plus sampling resolution, so many short operations need not produce a matching cause candidate.</p>
+<h2>6. Proposed fix</h2>
+<p>Use a shared dispatch budget with a bounded batch per turn, including work handed to the cleanup queue. Filter no-op candidates by policy and batch eligibility reads, retaining a current-state check in the slot before destructive actions. Test concurrent reattachment and retries. Separately, reuse bound statements per connection and periodically yield during long sequences of plugin calls. Verify plugin isolation and ordering. Caching alone shortens a pass but does not guarantee callback progress.</p>
+<p>No open linked PR was found. A complete fix crosses maintenance scheduling and plugin storage; a single-subsystem patch would leave a demonstrated stall path.</p>
+<h2>7. Verification</h2>
+<p>The same investigator created a second clean detached worktree at the full commit above, repeated the frozen install and server build, and ran the identical test command with fresh harness data and no ports. Both tests again exited with failures (status 1). The first sweep’s largest batch changed from 577 to 768; both repeats reached 768 and both read loops reached 4,096. The conclusion is about large uninterrupted batches, not an invariant number of yields or a particular CPU percentage. No verdict correction was needed.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/10184">#10184</a> concerns idle polling and <a href="https://github.com/get-bb/bb/issues/10163">#10163</a> concerns plugin RPC cleanup. Neither path is needed to trigger these failures.</p>
+<h2 id="results">9. Appendix · test output</h2>
+<p>Selected test output with terminal formatting and runner prefixes removed. Issue material was treated as untrusted evidence only. The test was written against the pinned checkout; no submitted code or profiles were used.</p>
+<h3>Base</h3><pre>{"name":"first","cpuMs":190,"count":768,"maxBatch":577,"maxGapMs":116,"elapsedMs":192,"prepares":{"thread":768,"link":768,"kv":0}}
+{"name":"repeat","cpuMs":140,"count":768,"maxBatch":768,"maxGapMs":137,"elapsedMs":137,"prepares":{"thread":768,"link":768,"kv":0}}
+{"name":"reads","cpuMs":120,"count":4096,"maxBatch":4096,"maxGapMs":123,"elapsedMs":123,"prepares":{"thread":0,"link":0,"kv":4096}}
+ FAIL   @bb/server  test/fairness-10251.test.ts &gt; allows unrelated immediates to run during repeated maintenance
+AssertionError: expected 577 to be less than 384
+ FAIL   @bb/server  test/fairness-10251.test.ts &gt; allows unrelated immediates to run during repeated maintenance
+AssertionError: expected 768 to be less than 384
+ FAIL   @bb/server  test/fairness-10251.test.ts &gt; lets another immediate run partway through a serial read workload
+AssertionError: expected 4096 to be less than 2048
+ Test Files  1 failed (1)
+      Tests  2 failed (2)
+</pre>
+<h3>Second checkout</h3><pre>git worktree add --detach "$VERIFY" feac1ee3f2bd688486932c96b30e91faefe5bd5f
+cd "$VERIFY"
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server
+# Save the identical test at the path in section 4.
+pnpm exec turbo run test --filter=@bb/server --force -- test/fairness-10251.test.ts</pre>
+<pre>{"name":"first","cpuMs":180,"count":768,"maxBatch":768,"maxGapMs":186,"elapsedMs":186,"prepares":{"thread":768,"link":768,"kv":0}}
+{"name":"repeat","cpuMs":140,"count":768,"maxBatch":768,"maxGapMs":140,"elapsedMs":140,"prepares":{"thread":768,"link":768,"kv":0}}
+{"name":"reads","cpuMs":120,"count":4096,"maxBatch":4096,"maxGapMs":125,"elapsedMs":125,"prepares":{"thread":0,"link":0,"kv":4096}}
+ FAIL   @bb/server  test/fairness-10251.test.ts &gt; allows unrelated immediates to run during repeated maintenance (2 times)
+AssertionError: expected 768 to be less than 384
+ FAIL   @bb/server  test/fairness-10251.test.ts &gt; lets another immediate run partway through a serial read workload
+AssertionError: expected 4096 to be less than 2048
+ Test Files  1 failed (1)
+      Tests  2 failed (2)
+</pre>
+</main></body></html>
