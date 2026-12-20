@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10239 Child placement discards a usable checkout when the worktree provider is absent</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10239 · Child placement discards a usable checkout when the worktree provider is absent</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads · workspaces</span>
+    <a href="https://github.com/get-bb/bb/issues/10239">open on GitHub</a>
+    <span>2026-12-20 · base <code>feac1ee3f2</code></span>
+  </p>
+
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A project folder outside Git can run a thread directly in its checkout. The same request with a live parent that has no environment fails with HTTP 409. The server finds the checkout but then requires a separate worktree provider that is not registered. Both clean runs produced the same result.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>The checkout is usable without the worktree plugin.</td><td>Verified</td><td>The root control returned 201 and attached to the expected host and source path.</td></tr>
+<tr><td>Parenting can turn that request into a conflict.</td><td>Verified</td><td>Adding the parent ID returned 409 with code <code>environment_provider_rejected</code>.</td></tr>
+<tr><td>A server-placed parent has no environment.</td><td>Verified in code</td><td><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-create.ts#L459-L459">Server placement</a> writes a null environment ID. The test seeds this state.</td></tr>
+<tr><td>The external plugin workflow on the reported release hits this exact path.</td><td>Unverified</td><td>Tested the current server endpoint, not the caller or an installed release. The child must use host placement; server-placed children bypass this policy.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Debian 12 x86-64, Node 22.23.5, pnpm 12.26.0, bb <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. The server test harness uses a migrated SQLite database and a new temporary data directory per case. In-process HTTP, no listening port or real provider sessions. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/test/helpers/environment-provider.ts#L72-L114">checkout-only test registry</a> models a disabled worktree plugin. Host RPC replies report a non-Git directory with no default base.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, prepare the pinned revision:
+<pre>git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>Save the following as <code>apps/server/test/public/checkout-only.test.ts</code>. The two requests differ only in whether they specify a parent.
+<pre>import { getEnvironment, getThread } from "@bb/db";
+import { threadSchema } from "@bb/domain";
+import { expect, it, vi } from "vitest";
+import { registerTestHostRpcCapture } from "../helpers/commands.js";
+import {
+  seedHostSession,
+  seedPrimaryHost,
+  seedProjectWithSource,
+  seedThread,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it.each([false, true])("checkout-only project, child=%s", async (child) =&gt; {
+  await withTestHarness(async (harness) =&gt; {
+    const { host, session } = seedHostSession(harness.deps);
+    seedPrimaryHost(harness.deps, host.id);
+    const path = "/tmp/checkout-only";
+    const { project } = seedProjectWithSource(harness.deps, {
+      hostId: host.id,
+      path,
+    });
+    const parent = seedThread(harness.deps, {
+      projectId: project.id,
+      providerId: "bb-harness",
+      environmentId: null,
+    });
+    const checkout = { kind: "unknown" as const, reason: "Not a Git repository" };
+    registerTestHostRpcCapture(harness, {
+      hostId: host.id,
+      sessionId: session.id,
+      gitCheckoutInspectionResult: { checkout },
+      gitSourceInspectionResult: {
+        checkout,
+        defaultBranch: null,
+        defaultBranchRelation: null,
+        isWorktree: false,
+        hasUncommittedChanges: false,
+        operation: { kind: "none" },
+        originDefaultBranch: null,
+        defaultWorktreeBaseBranch: null,
+      },
+    });
+    const response = await harness.app.request("/api/v1/threads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        projectId: project.id,
+        ...(child ? { parentThreadId: parent.id } : {}),
+        providerId: "codex",
+        origin: "sdk",
+        input: [{ type: "text", text: "Check placement" }],
+        environment: { type: "project-default" },
+      }),
+    });
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(201);
+    const thread = threadSchema.parse(body);
+    expect(thread.parentThreadId).toBe(child ? parent.id : null);
+    await vi.waitFor(() =&gt; {
+      const id = getThread(harness.db, thread.id)?.environmentId;
+      expect(id &amp;&amp; getEnvironment(harness.db, id)).toMatchObject({
+        environmentProviderId: "project-checkout",
+        hostId: host.id,
+        path,
+      });
+    });
+  });
+});
+</pre></li>
+<li>From the repository root run <pre>pnpm exec turbo run test --filter=@bb/server -- test/public/checkout-only.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> HTTP 201 in both cases, with the project checkout on the source host and the supplied parent relationship preserved. <strong>Actual:</strong> only the control passed.</p>
+<pre>@bb/server:test:    ✓ checkout-only project, child=false 302ms
+@bb/server:test:    × checkout-only project, child=true 67ms
+@bb/server:test: AssertionError: {"code":"environment_provider_rejected","message":"The default environment provider \"git-worktree\" is unavailable. Enable its plugin or explicitly choose another environment."}: expected 409 to be 201 // Object.is equality
+@bb/server:test:       Tests  1 failed | 1 passed (2)</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-create.ts#L800-L825">Thread creation</a> resolves the environment for a host-placed child. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-parent.ts#L64-L70">live-parent check</a> tests archive and deletion state, not whether the parent has an environment. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-default-policy.ts#L415-L444">parent-machine branch</a> requires <code>parentThread.environmentId !== null</code>, so the child instead goes through normal project selection.</p>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-default-policy.ts#L290-L358">Project selection</a> returns the registered checkout, its machine, and <code>checkoutProviderInputs(source.path, undefined)</code> when inspection finds no worktree base. A branch-backed project instead requires a worktree here, even for a root thread. Enabling a checkout plugin alone does not change that distinction.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-default-policy.ts#L476-L493">last child override</a> replaces that successful selection with a worktree request. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-default-policy.ts#L267-L275">required-provider lookup</a> throws 409 on <code>getEnvironmentProvider(id) === undefined</code>. The checkout never reaches provisioning for the child. This is a provider selection failure, not a Git command failure.</p>
+<h2>6. Proposed fix</h2>
+<p>Keep the resolved project checkout when the optional child worktree override has no registered provider. Preserve required worktree checks elsewhere. Do not catch arbitrary provisioning errors or silently substitute a shared checkout for a required Git worktree. The narrow change preserves the source path and machine for the already-selected checkout.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code> after a separate frozen install and server build, using fresh harness data and no network ports. Command: <code>pnpm exec turbo run test --filter=@bb/server -- test/public/checkout-only.test.ts</code>. The same control succeeded and the child failed at the status assertion. No verdict correction was needed.</p><pre>@bb/server:test:    ✓ checkout-only project, child=false 254ms
+@bb/server:test:    × checkout-only project, child=true 74ms
+@bb/server:test: AssertionError: {"code":"environment_provider_rejected","message":"The default environment provider \"git-worktree\" is unavailable. Enable its plugin or explicitly choose another environment."}: expected 409 to be 201 // Object.is equality
+@bb/server:test:       Tests  1 failed | 1 passed (2)</pre>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8040">#8040</a> also involved a parent with no environment. Here, the server gets past the parent check and rejects the subsequent provider choice. No open PR linked to #10239 was found during investigation.</p>
+<h2>9. Appendix</h2>
+<p>Repetition setup: <code>git worktree add --detach &lt;clean-directory&gt; feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, then the commands in section 4. Traced the selection rules with <code>git blame -L 476,491 apps/server/src/services/threads/thread-default-policy.ts</code> and checked the server call site at the same commit. The issue was treated as untrusted evidence. The test uses repository fixtures and does not execute any material from the report.</p>
+</main></body></html>
