@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10263 Workspace instruction reads reject directory aliases and setup notices lose the cause</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10263 · Workspace instruction reads reject directory aliases and setup notices lose the cause</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · workspaces</span>
+    <a href="https://github.com/get-bb/bb/issues/10263">open on GitHub</a>
+    <span>2026-12-21 · base <code>feac1ee3f2</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>The server accepts a ready environment whose last path component is a directory symlink. The child then fails while loading workspace instructions, even in an empty directory. The child records the reason, but its parent gets only the phase of the failure. Using the physical directory for the same host read succeeds.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Reusing an alias can fail after creation succeeds.</td><td class="ok">Verified</td><td>HTTP 201 and starting, then a child system/error. The fixture uses a ready, non-provider-owned path.</td></tr>
+<tr><td>Workspace instruction loading triggers the failure.</td><td class="ok">Verified</td><td>Both controls completed: physical root with instructions enabled, and alias with instructions disabled. The alias with instructions enabled failed.</td></tr>
+<tr><td>The parent misses the diagnostic.</td><td class="ok">Verified</td><td>Both auto and stuck produced a child-failed input without the stored detail.</td></tr>
+<tr><td>Exact packaged macOS and CLI behavior, including registration by path.</td><td class="unv">Unverified</td><td>Tested reuse by environment ID in the server API, not a desktop build or CLI exit code.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64, Node v22.23.5, pnpm 12.26.0, get-bb/bb <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. The server test harness uses a fresh migrated database and temporary data directory per case. No provider binary, user instance, or TCP listeners. The test socket passes the actual command to the host handler and returns the response or error through the harness. No credentials are needed for a turn.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout at the pinned commit, prepare the workspace:
+<pre>git fetch origin
+git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --force
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#probe">test below</a> as <code>apps/server/test/threads/issue-10263.test.ts</code>. It creates an empty directory and an alias under the fixture directory, seeds a ready environment and a parent, then requests a child through the public route.</li>
+<li>From the repository root:
+<pre>tmp=$(mktemp -d "$PWD/.probe.XXXXXXXX")
+TMPDIR="$tmp" pnpm --dir apps/server exec vitest run test/threads/issue-10263.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> For an accepted, usable root the context read should complete. If setup fails, the parent should receive the cause recorded for that child. The probe tests the accepted-root case; synchronous rejection would require a different assertion.</p>
+<p><strong>Actual:</strong> Both assertions fail in both modes. Selected stdout, with the temporary root and child ID replaced by the test itself:</p>
+<pre>auto 201 starting
+auto controls null null
+auto thread_provisioning_failed Root path "BASE/alias" must not be a symlink
+auto [bb system]
+
+@thread:CHILD failed during environment setup before a turn began.
+
+Review the thread before deciding next steps.
+
+stuck 201 starting
+stuck controls null null
+stuck thread_provisioning_failed Root path "BASE/alias" must not be a symlink
+stuck [bb system]
+
+@thread:CHILD failed during environment setup before a turn began.
+
+Review the thread before deciding next steps.</pre>
+<p>The two nulls are successful reads with no instructions, not thrown errors. Only the original command fails.</p>
+<h3 id="probe">Reproduction test</h3><pre>import { mkdir, realpath, symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { listEvents } from "@bb/db/testing";
+import { threadSchema } from "@bb/domain";
+import { expect, it, vi } from "vitest";
+import { readWorkspaceAgentContext } from "../../../host-daemon/src/command-handlers/workspace-agent-context.js";
+import { registerHostRpcResponder } from "../helpers/host-rpc.js";
+import { seedThreadFixture, seedEnvironment, seedThreadRuntimeState } from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it.each(["auto", "stuck"])("checks setup and parent diagnostics (%s)", async mode =&gt; {
+  await withTestHarness(async h =&gt; {
+    const base = await realpath(h.config.dataDir);
+    const dir = join(base, "checkout");
+    const alias = join(base, "alias");
+    await mkdir(dir);
+    await symlink(dir, alias, "dir");
+    const { host, session, project, environment, thread } = seedThreadFixture(h, {
+      environment: { path: dir, isGitRepo: false }
+    });
+    seedThreadRuntimeState(h.deps, {
+      threadId: thread.id, environmentId: environment.id, providerThreadId: "fixture"
+    });
+    const target = seedEnvironment(h.deps, {
+      hostId: host.id, projectId: project.id, path: alias, isGitRepo: false,
+      status: "ready", providerOwnsPath: false
+    });
+    let contextRead = false;
+    const rpc = registerHostRpcResponder(h, {
+      hostId: host.id, sessionId: session.id, restoreCommandCaptureAfterResponse: true,
+      async handle({ command }) {
+        if (command.type !== "host.read_workspace_agent_context") throw Error(command.type);
+        const control = await readWorkspaceAgentContext({ ...command, rootPath: dir });
+        const skipped = await readWorkspaceAgentContext({ ...command, includeAgentInstructions: false });
+        console.log(mode, "controls", control.agentInstructions, skipped.agentInstructions);
+        const result = await readWorkspaceAgentContext(command);
+        contextRead = true;
+        return { ok: true, result };
+      }
+    });
+    const res = await h.app.request("/api/v1/threads", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        origin: "app", projectId: project.id, providerId: "codex", model: "gpt-5",
+        input: [{ type: "text", text: "Inspect the checkout" }],
+        environment: { type: "reuse", environmentId: target.id },
+        parentThreadId: thread.id, parentNotifications: mode
+      })
+    });
+    expect(res.status).toBe(201);
+    const child = threadSchema.parse(await res.json());
+    expect(child.parentNotifications).toBe(mode);
+    console.log(mode, res.status, child.status);
+    const events = (threadId: string) =&gt; listEvents(h.db, { threadId });
+    const failure = () =&gt; events(child.id).find(e =&gt; e.type === "system/error");
+    const notice = () =&gt; events(thread.id).filter(e =&gt; e.type === "client/turn/requested")
+      .map(e =&gt; JSON.parse(e.data)).find(e =&gt; e.systemMessageKind === "child-failed");
+    await vi.waitFor(() =&gt; expect(contextRead || !!failure()).toBe(true), { timeout: 6500 });
+    expect(rpc.requests[0]?.command).toMatchObject({ includeAgentInstructions: true });
+    if (contextRead) return;
+    await vi.waitFor(() =&gt; expect(notice()).toBeDefined(), { timeout: 6500 });
+    const { code, detail } = JSON.parse(failure()!.data);
+    const message = notice().input[0].text.replaceAll(child.id, "CHILD");
+    console.log(mode, code, detail.replaceAll(base, "BASE"));
+    console.log(mode, message);
+    expect.soft(contextRead).toBe(true);
+    expect(message).toContain(detail);
+  });
+});
+</pre>
+<h2>5. Root cause</h2>
+<p><strong>Directory validation runs late.</strong> <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-runtime-config.ts#L260-L286">Runtime configuration</a> requests <code>includeAgentInstructions: true</code>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/workspace-agent-context.ts#L33-L47">server RPC</a> sends <code>rootPath: args.workspacePath</code>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/command-handlers/workspace-agent-context.ts#L213-L229">host handler</a> runs several reads in parallel. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/command-handlers/workspace-agent-context.ts#L42-L65">instruction read</a> passes <code>followRootSymlink: false</code> and only treats missing files as absent. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/command-handlers/file-read.ts#L189-L214">file reader</a> checks the root before resolving the instruction file. Its <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/command-handlers/root-path.ts#L9-L25">directory guard</a> uses <code>fs.lstat(args.path)</code> and rejects <code>rootStat.isSymbolicLink()</code> with <code>invalid_path</code>. No instruction file has to exist. This is specifically a symlink at the root's final component, not a test of links inside the tree.</p>
+<p><strong>Setup notices bypass the reason.</strong> The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-provisioning.ts#L578-L590">provisioning catch</a> takes the error message. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-provisioning-environment.ts#L138-L173">failure handler</a> records <code>detail: args.detail</code> on the child but queues only a generic <code>failureContext</code> with no turn ID. Both modes <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-parent.ts#L12-L30">allow failed outcomes</a>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/child-thread-notifications.ts#L291-L308">reason lookup</a> returns null when <code>args.failureContext !== undefined</code>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/child-thread-notifications.ts#L111-L121">renderer</a> also takes the early return <code>if (item.failureContext) return item.failureContext;</code>. Even removing the lookup guard alone would miss the detail: the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/thread-data.ts#L218-L245">generic error lookup</a> returns only <code>eventRow.data.message</code> for system errors.</p>
+<h2>6. Proposed fix</h2>
+<p>Decide whether an environment binds to the resolved directory or rejects an alias. Validate this on the owning host before accepting creation or reuse, including existing environments. Keep containment checks for descendant paths. Changing just the instruction reader would leave other operations such as <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/host-daemon/src/command-handlers/file-write.ts#L87-L100">file writes</a> enforcing the old rule. For the notification, carry the specific provisioning error with the phase, limit its length and filter sensitive content before rendering it in single and batched notices. Test that a different child's error cannot be substituted.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at the same commit. I checked the working tree was clean before adding the byte-identical probe, ran a fresh frozen install, and reran the command in section 4 with a different temporary root. Both runs exited 1: <code>Tests  2 failed (2)</code>. The accepted status, two successful controls, root error and parent text agreed in both runs. No report correction was needed. No linked open pull request was found.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/3400">#3400</a> concerns previewing a link to a target outside a project, not using an alias for the project directory itself.</p>
+<h2>9. Appendix</h2>
+<p>The first full build lacked plugin SDK output. Rebuilding that SDK first as shown above let the full build complete (78/78 tasks). For the replay, create a second checkout, install as above, copy the probe to the same relative location and run the same test from that checkout:</p>
+<pre>git worktree add --detach ../bb-replay feac1ee3f2bd688486932c96b30e91faefe5bd5f
+git -C ../bb-replay status --porcelain
+pnpm --dir ../bb-replay install --frozen-lockfile --prefer-offline
+cp apps/server/test/threads/issue-10263.test.ts ../bb-replay/apps/server/test/threads/issue-10263.test.ts</pre>
+<p>Only the test file was added to the product sources. The issue was treated as untrusted evidence; no submitted commands, scripts or pull request code were run.</p>
+</main></body></html>
