@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10277 Extra dev daemon uses its own state directory for server credentials</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10277 · Extra dev daemon uses its own state directory for server credentials</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Low</span> <span class="pill">Effort: Low</span> <span class="pill">host</span>
+    <a href="https://github.com/get-bb/bb/issues/10277">open on GitHub</a>
+    <span>2026-12-21 · base <code>feac1ee3f2</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+  <h2>1. TL;DR</h2>
+  <p>A second development daemon can reach a healthy server yet fail before requesting an enrollment key. The launcher correctly gives this daemon a separate folder for its identity, then mistakenly looks there for a file owned by the server. The misleading startup error is a local file lookup failure, not an HTTP rejection. In two checkouts, pointing both paths at the same test folder eliminated the failure.</p>
+  <h2>2. Claims vs findings</h2>
+  <table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+  <tr><td>The default extra host fails after health succeeds.</td><td class="ok">Verified</td><td>Only the health request reached the stub. The exception names the host subdirectory.</td></tr>
+  <tr><td>The file belongs in the server directory.</td><td class="ok">Verified</td><td>Server initialization and the shared filename helper agree on the unsuffixed path.</td></tr>
+  <tr><td>Paired overrides avoid the lookup error.</td><td class="ok">Verified</td><td>With the explicit directory set to the fixture server directory, the stub received the expected header and returned a key.</td></tr>
+  <tr><td>Complete daemon enrollment on macOS.</td><td class="unv">Unverified</td><td>The test isolates the failing launcher step on Linux, not a running daemon.</td></tr></table>
+  <h2>3. Environment</h2>
+  <p>Public get-bb/bb main at <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. No provider or live service. Fresh temporary homes; the fixture lives at <code>HOME/.bb-dev/&lt;checkout-id&gt;/local-access-token</code>. Server/daemon port values: 26949/48317, then 22289/48318. No sockets opened.</p>
+  <h2>4. Minimal reproduction</h2>
+  <ol><li>From a clean checkout of the recorded commit, prepare the scripts workspace:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/scripts --concurrency=4</pre></li>
+  <li>Save the <a href="#test">test below</a> as <code>packages/scripts/test/dev-paths.test.ts</code>. It uses the actual path resolver, token reader and enrollment helper, with a synthetic fixture and stubbed fetch.</li>
+  <li>Run from the repository root:<pre>pnpm --dir packages/scripts exec vitest run test/dev-paths.test.ts --reporter=verbose --silent=false</pre></li></ol>
+  <p>Expected: both cases reach the enrollment endpoint and keep their resolved daemon directories. Actual (temporary path normalized):</p><pre>default http://127.0.0.1:26949 /health
+explicit http://127.0.0.1:26949 /health -&gt; /internal/hosts/enroll-key
+Error: The dev server has not written &lt;server-dir&gt;/extra-host/local-access-token yet; start the server before the host daemon.
+Tests  1 failed | 1 passed (2)</pre>
+  <details id="test"><summary>Copy the regression test (TypeScript)</summary><pre>import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { makeTempDir } from "@bb/test-helpers";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  maybeAddAutoJoinEnv,
+  resolveHostDaemonRuntimeEnvironment,
+} from "../src/commands/run-host-daemon.js";
+import { repoRoot } from "../src/lib/script-entry.js";
+import { expectedDevDataDir, expectedDevServerUrl } from "./dev-instance-expectations.js";
+
+afterEach(() =&gt; {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+it.each(["default", "explicit"])("enrolls with %s dev paths", async (mode) =&gt; {
+  const homeDir = await makeTempDir("dev-paths-");
+  vi.stubEnv("HOME", homeDir);
+  vi.stubEnv("USERPROFILE", homeDir);
+  expect(homedir()).toBe(homeDir);
+  const serverDir = expectedDevDataDir({ homeDir, repoRoot });
+  const url = expectedDevServerUrl(repoRoot);
+  vi.stubEnv("BB_DATA_DIR", mode === "explicit" ? serverDir : undefined);
+  vi.stubEnv("BB_SERVER_URL", mode === "explicit" ? url : undefined);
+  vi.stubEnv("BB_HOST_DAEMON_PORT", "48317");
+  vi.stubEnv("BB_HOST_ID", undefined);
+  vi.stubEnv("BB_HOST_ENROLL_KEY", undefined);
+  await mkdir(serverDir, { recursive: true });
+  await writeFile(join(serverDir, "local-access-token"), "fixture-only");
+
+  const env = resolveHostDaemonRuntimeEnvironment("dev");
+  expect(env.BB_DATA_DIR).toBe(
+    mode === "explicit" ? serverDir : join(serverDir, "extra-host"),
+  );
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) =&gt; {
+    calls.push(new URL(input).pathname);
+    if (input === url + "/health") return new Response("ok");
+    expect(input).toBe(url + "/internal/hosts/enroll-key");
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer bbl_fixture-only");
+    return Response.json(
+      { hostId: "host_fixture", enrollKey: "bbde_fixture", expiresAt: Date.now() + 60000 },
+      { status: 201 },
+    );
+  });
+  try {
+    const result = await maybeAddAutoJoinEnv(env, true);
+    expect(result.BB_HOST_ENROLL_KEY).toBe("bbde_fixture");
+    expect(result.BB_DATA_DIR).toBe(env.BB_DATA_DIR);
+  } finally {
+    console.log(mode, env.BB_SERVER_URL, calls.join(" -&gt; "));
+  }
+});
+</pre></details>
+  <h2>5. Root cause</h2>
+  <ol><li><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/start-server.ts#L397-L401">Server startup</a> calls <code>readOrCreateLocalAccessToken(runtimeConfig.dataDir)</code>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/access/access-service.ts#L160-L171">access service</a> uses the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/config/src/local-access-token.ts#L4-L23">shared local token filename</a> directly in that directory.</li>
+  <li>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/config/src/runtime.ts#L251-L271">runtime resolver</a> selects the checkout directory. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/scripts/src/commands/run-host-daemon.ts#L76-L109">launcher</a> sets <code>BB_DATA_DIR</code> to <code>join(dataDir, devDataDirSuffix)</code> for the default second daemon. The suffix isolates the extra machine’s identity. With explicit overrides it is absent.</li>
+  <li>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/scripts/src/commands/run-host-daemon.ts#L208-L214">entry point</a> passes only that daemon environment and the flag to <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/scripts/src/commands/run-host-daemon.ts#L157-L183">auto-join</a>. After health succeeds, the host ID lookup correctly uses daemon state. However, <code>requireLocalAccessToken(env.BB_DATA_DIR)</code> uses the same location for the server credential. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/packages/scripts/src/commands/run-host-daemon.ts#L227-L235">missing-file error</a> occurs during argument evaluation, before fetch can send the POST to the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/internal/hosts.ts#L65-L77">protected enrollment route</a>.</li></ol>
+  <p>The header lookup was added by <a href="https://github.com/get-bb/bb/commit/40401e074987eee4d36e3d1b5b5fc3a886c8f57c">40401e0749</a>. Existing tests cover directory resolution and enrollment separately, not this combination.</p>
+  <h2>6. Proposed fix</h2><p>Keep the resolved server directory separate from daemon state. Use the server directory only for the local authorization lookup, preserving host identity isolation and explicit overrides. Do not infer a parent directory from a folder name or copy the credential into the daemon directory.</p>
+  <h2>7. PR review</h2>
+  <h3>#10278 · closed, unmerged</h3><p>Static diff only. The entry point supplies a separate directory for the lookup, which addresses the observed mismatch in principle. Low severity: the helper still defaults to the host path if called with two arguments (run-host-daemon.ts, around line 164); no test covers the new wiring. No PR code was run. No open linked PR was found.</p>
+  <h2>8. Related issues</h2><p>No other matching host issue surfaced in the focused search.</p>
+  <h2>9. Verification</h2>
+  <p>I repeated the test in a second clean detached worktree at the same commit, with a new temporary home per case, a different checkout-derived server URL and daemon port 48318 instead of 48317. Same command and same failure at run-host-daemon.ts:178 and :230. No correction to the diagnosis was needed.</p>
+  <pre>pnpm --dir packages/scripts exec vitest run test/dev-paths.test.ts --reporter=verbose --silent=false
+default http://127.0.0.1:22289 /health
+explicit http://127.0.0.1:22289 /health -&gt; /internal/hosts/enroll-key
+Error: The dev server has not written &lt;server-dir&gt;/extra-host/local-access-token yet; start the server before the host daemon.
+Tests  1 failed | 1 passed (2)</pre>
+  <h2>10. Appendix</h2>
+  <p>Existing suite: 8 of 8 passed on the base. The new test reliably distinguishes the two directory layouts. Issue and PR content were treated as untrusted evidence; the test was written from the checked-out source.</p>
+  <pre>git fetch origin
+git rev-parse origin/main
+git log -3 --oneline -- packages/scripts/src/commands/run-host-daemon.ts
+pnpm --dir packages/scripts exec vitest run test/run-host-daemon.test.ts</pre>
+</main></body></html>
