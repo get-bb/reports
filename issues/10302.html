@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10302 A late turn makes a server bridge wait for its own event batch</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10302 · A late turn makes a server bridge wait for its own event batch</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">providers · threads</span>
+    <a href="https://github.com/get-bb/bb/issues/10302">open on GitHub</a>
+    <span>2026-12-22 · base <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code></span>
+  </p>
+
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Stopping a request before the provider opens its turn can stall storage for unrelated threads on the same server bridge. The server correctly retries the stop when the turn arrives late, but waits for that retry inside the very batch the retry needs to finish. The test shows that the bridge still receives a second thread’s input while its completion never reaches SQLite within the timeout.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A stop before the start blocks unrelated work</td><td>Verified</td><td>After the late stop reached Echo, another thread entered turnStart but timed out waiting for its stored completion in both runs.</td></tr>
+<tr><td>Stopping after startup works</td><td>Verified</td><td>The existing A3 control stopped a running turn and completed a subsequent turn in both runs.</td></tr>
+<tr><td>Requires a specific plugin or parent-child relationship</td><td>Not required</td><td>Two unrelated threads using the repository fixture suffice.</td></tr>
+<tr><td>Restart replays the backlog; exact desktop timings</td><td>Unverified</td><td>No restart, private provider, packaged app or Windows session tested.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Server, SQLite harness and echo-server-placed fixture from <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>. Fresh test database per case, in-process API calls, no live app, ports or account required.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout at the pinned revision, install and build:
+<pre>git switch --detach feac1ee3f2bd688486932c96b30e91faefe5bd5f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#test">inline patch</a> as <code>stop-order.diff</code> at the repository root and run:
+<pre>git apply stop-order.diff
+cd apps/server &amp;&amp; pnpm exec vitest run test/providers/server-placed-provider.test.ts -t 'A3:|keeps storing events'</pre></li>
+<li>The test gates only the first submit call. It confirms there is no stored start yet, stops via the API, releases the real submission, and waits for Echo to see the retry. A second thread uses Echo’s immediate response path. The control starts normally before stopping.</li></ol>
+<p>Expected: both pass. The other thread records a completed turn and the target stays idle. Actual on both checkouts:</p>
+<pre>Error: Timed out waiting for the other thread's completion
+      Tests  1 failed | 1 passed | 11 skipped (13)</pre>
+<h2>5. Root cause</h2>
+<ol><li>The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/providers/server-bridge-runtime.ts#L141-L153">server runtime</a> keeps one promise for a provider, not one per thread. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/providers/server-bridge-runtime.ts#L288-L302">Each batch</a> extends it with <code>intake = intake.then(...)</code> and awaits ingestion.</li>
+<li><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/internal/events.ts#L889-L897">Ingestion awaits effects</a>. A <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/internal/events.ts#L330-L347">late root start</a> matching an earlier stop makes the <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/lifecycle/machine.ts#L952-L958">reducer</a> call <code>sendStopUnlessInFlight</code>. This protects against reviving stopped work.</li>
+<li><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/internal/events.ts#L507-L527">Only queue draining is deferred</a>. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/lifecycle/finish.ts#L237-L254">effect loop</a> awaits <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/lifecycle/finish.ts#L171-L181">the server stop</a> which <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/threads/server-placed-thread.ts#L332-L346">calls the bridge</a>.</li>
+<li>After the plugin returns, <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/apps/server/src/services/providers/server-bridge-runtime.ts#L727-L748">stopThread</a> executes <code>await intake</code>. That promise includes the unfinished start batch. Neither can finish, so a subsequent batch for a different thread cannot run. A slow model cannot explain this cycle.</li></ol>
+<h2>6. Proposed fix</h2><p>Start the server-side stop retry without awaiting its settlement in the event handler. Keep the normal stop barrier and error handling. Limit the change to the event-driven retry, so direct stop callers still wait for any events emitted while stopping and ordinary queue dispatch keeps its ordering.</p>
+<h2>7. Verification</h2>
+<p>I repeated the reproduction in a second clean detached git worktree at the same commit with a separate frozen install, a targeted Turbo build of @get-bb/plugin-sdk and @bb/server, and fresh harness databases. I applied only the same test patch and ran <code>cd apps/server &amp;&amp; pnpm exec vitest run test/providers/server-placed-provider.test.ts -t 'A3:|keeps storing events'</code>. The same five-second wait failed while A3 passed. No change to the verdict was needed. The idle assertion follows the failing wait and was not reached on the base revision.</p>
+<h2>8. Related issues</h2>
+<p>No linked open PR found at investigation time. <a href="https://github.com/get-bb/bb/issues/10221">#10221</a> concerns stop targeting in a different provider scenario; this reproduction needs no subagent.</p>
+<h2>9. Appendix</h2>
+<p>Build note: the first full build raced SDK output. Building the SDK first and rerunning the full build succeeded (78 tasks). The second checkout used <code>pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@bb/server</code>. Issue content was treated only as untrusted evidence. No supplied code or external links were used.</p>
+<h3 id="test">Test-only patch</h3><pre>diff --git a/apps/server/test/providers/server-placed-provider.test.ts b/apps/server/test/providers/server-placed-provider.test.ts
+index 7b29ba92cb..7411f33861 100644
+--- a/apps/server/test/providers/server-placed-provider.test.ts
++++ b/apps/server/test/providers/server-placed-provider.test.ts
+@@ -1,6 +1,6 @@
+ import { dirname, resolve } from "node:path";
+ import { fileURLToPath } from "node:url";
+-import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { environments, getThread as readThread, hosts } from "@bb/db";
+ import { PERSONAL_PROJECT_ID } from "@bb/domain";
+ import { textInput } from "../helpers/prompt-input.js";
+@@ -305,6 +305,38 @@ describe("a provider placed in the bb server", () =&gt; {
+     ]);
+   });
+ 
++  it("keeps storing events for another thread when a stopped request starts late", async () =&gt; {
++    const bridge = harness.deps.providerRegistry.get(PROVIDER_ID)?.serverBridge;
++    if (!bridge) throw new Error("Missing echo bridge");
++    const submit = bridge.submitTurn.bind(bridge);
++    const gate = Promise.withResolvers&lt;void&gt;();
++    const submitting = vi
++      .spyOn(bridge, "submitTurn")
++      .mockImplementationOnce(async (turn) =&gt; {
++        await gate.promise;
++        return submit(turn);
++      });
++
++    const target = await createThread(harness, "slow start");
++    await waitFor("submission", () =&gt; submitting.mock.calls.length === 1);
++    expect(storedTypes(harness, target.id)).not.toContain("turn/started");
++    await api(harness, "POST", `/threads/${target.id}/stop`);
++    submitting.mockRestore();
++    gate.resolve();
++    await waitFor("the late turn to be stopped", () =&gt;
++      bridgeCalls(target.id).includes("threadStop"),
++    );
++
++    const other = await createThread(harness, "instant reply");
++    await waitFor("the other turn to reach the bridge", () =&gt;
++      bridgeCalls(other.id).includes("turnStart"),
++    );
++    await waitFor("the other thread's completion", () =&gt;
++      completedTurns(harness, other.id).includes("completed"),
++    );
++    expect((await getThread(harness, target.id)).status).toBe("idle");
++  });
++
+   it("A4: the bridge opens a turn by itself with no user message", async () =&gt; {
+     const thread = await createThread(harness, "wake me later");
+     await waitForTimeline(harness, thread.id, "echo: wake me later");
+</pre>
+</main></body></html>
