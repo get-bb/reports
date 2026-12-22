@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10294 Pi checks model changes against an old session snapshot</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10294 · Pi checks model changes against an old session snapshot</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers · provider-pi</span>
+    <a href="https://github.com/get-bb/bb/issues/10294">open on GitHub</a>
+    <span>2026-12-22 · base <code>feac1ee3f2</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Pi can list a newly configured model but reject it on a running thread. The picker refreshes a separate Pi process. Turn reconciliation checks the running session’s stale model list before it can rebuild. The rejected turn never reaches the model endpoint. Reopening the saved session picks up the new model with conversation history intact.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence on both runs</th></tr>
+<tr><td>The catalog includes the new model.</td><td>Verified</td><td>Two model/list responses contained lab/family/two.</td></tr>
+<tr><td>The live switch fails even on retry.</td><td>Verified</td><td>Both attempts returned -32000, with zero acceptances and zero HTTP requests.</td></tr>
+<tr><td>Resuming restores the ability to switch.</td><td>Verified</td><td>Same provider thread ID; the next request included the first input and assistant reply.</td></tr>
+<tr><td>An unknown model stays rejected.</td><td>Verified</td><td>No submission; the next valid selection succeeded once.</td></tr>
+<tr><td>Desktop and other Pi versions</td><td>Unverified</td><td>Tested the bridge API, not the UI or a separately installed CLI.</td></tr></table>
+<h2>3. Environment</h2>
+<p>bb <code>feac1ee3f2bd688486932c96b30e91faefe5bd5f</code>, Debian 12 x86-64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, repository-pinned Pi 1.10.0. The harness starts with a fake CLI for initialization, then launches the actual Pi CLI for the session and catalog. Each run has a new temporary home, agent directory and session store. Only the local streaming stub listens on 127.0.0.1 (48431, then 48432); no live bb server, credentials or paid models.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout at the commit above, build the provider dependencies:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=bb-plugin-provider-pi...</pre></li>
+<li>Save the inline test below as <code>plugins/provider-pi/src/bridge/local-registry.test.ts</code>. From the root with the specified loopback port free, run:
+<pre>CHECK_PORT=48431 pnpm exec turbo run test --filter=bb-plugin-provider-pi --env-mode=loose --force -- src/bridge/local-registry.test.ts --silent=false</pre></li>
+<li>The test finishes one turn, atomically adds a second model, asserts that the picker API lists it and tries the switch. On rejection it lists and retries, then releases and resumes the saved session as a control. It also tries an invalid selection and checks recovery.</li></ol>
+<p>Expected first switch: <code>4 family/two ok 1 1</code> and a passing test. Actual output (request ID, model, response, accepted inputs, HTTP requests; runner prefixes removed):</p>
+<pre>2 one ok 1 1
+4 family/two Failed to resolve Pi model "lab/family/two" 0 0
+6 family/two Failed to resolve Pi model "lab/family/two" 0 0
+9 family/two ok 1 1
+10 absent Failed to resolve Pi model "lab/absent" 0 0
+11 family/two ok 1 1
+AssertionError: expected { code: -32000, …(1) } to be undefined</pre>
+<p>The final assertion checks the first switch, after all controls. The observed failure is not a network error.</p>
+<details id="test"><summary>Complete reproduction test</summary><pre>import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, it, vi } from "vitest";
+import { PI_BRIDGE_ARGS_ENV } from "./rpc-child.js";
+import { FULL_PERMISSION_OPTIONS, startFakePiBridge } from "./test-support.js";
+
+it("can select a locally published model on the next turn", async () =&gt; {
+  const h = await startFakePiBridge({ prefix: "pi-local-check-", initialize: true });
+  const requests: {model: string, messages: unknown[]}[] = [];
+  const server = createServer(async (req, res) =&gt; {
+    let body = "";
+    for await (const data of req) body += data;
+    const input = JSON.parse(body);
+    requests.push(input);
+    res.writeHead(200, {"Content-Type": "text/event-stream"});
+    for (const choice of [
+      {delta: {role:"assistant",content:"lime"}, finish_reason:null},
+      {delta:{}, finish_reason:"stop"}
+    ]) {
+      const chunk = {id:"chatcmpl-test", object:"chat.completion.chunk",
+        created:123, model:input.model, choices:[{index:0,...choice}]};
+      res.write("data: " + JSON.stringify(chunk) + "\n\n");
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  try {
+    const port = Number(process.env.CHECK_PORT);
+    await new Promise&lt;void&gt;((ok, fail) =&gt;
+      server.once("error", fail).listen(port, "127.0.0.1", ok));
+    const cli = fileURLToPath(new URL("cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
+    vi.stubEnv(PI_BRIDGE_ARGS_ENV, JSON.stringify([cli]));
+    const cwd = h.workspaceDir;
+    const agent = join(cwd,"agent");
+    mkdirSync(agent);
+    vi.stubEnv("HOME", cwd);
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    vi.stubEnv("PI_OFFLINE","1");
+    const publish = (...ids: string[]) =&gt; {
+      const models = ids.map(id =&gt; ({id, name:id, contextWindow:65536, maxTokens:8192}));
+      writeFileSync(join(agent,"next"), JSON.stringify({providers:{lab:{
+        baseUrl:"http://127.0.0.1:" + port + "/v1", api:"openai-completions",
+        apiKey:"local-test-only", models
+      }}}));
+      renameSync(join(agent,"next"), join(agent,"models.json"));
+    };
+    const threadId = "thr_registry";
+    const options = (id: string) =&gt; ({...FULL_PERMISSION_OPTIONS, model:"lab/"+id});
+    publish("one");
+    const start = await h.startThread(threadId,{options:options("one")});
+    expect(start.error).toBeUndefined();
+    const providerThreadId = (start.result as {providerThreadId:string}).providerThreadId;
+    const identity = {threadId, providerThreadId};
+    const turn = async (n: number, id: string) =&gt; {
+      const before = h.deltasOf(threadId).length;
+      const count = requests.length;
+      const response = await h.request(n,"turn/start",{...identity,
+        clientRequestId:"creq_abcdefghi"+"abcdefghijkm"[n],
+        input:[{type:"text",text:"color "+n,mentions:[]}], options:options(id)});
+      if (!response.error) await h.waitForTurnBoundary(threadId,before);
+      const accepted = h.deltasOf(threadId).slice(before).filter(d=&gt;d.kind==="input.accepted").length;
+      console.log(n,id, response.error?.message ?? "ok", accepted, requests.length-count);
+      expect(accepted).toBe(response.error ? 0 : 1);
+      expect(requests.length-count).toBe(response.error ? 0 : 1);
+      return response.error;
+    };
+    expect(await turn(2,"one")).toBeUndefined();
+    expect(requests.map(r=&gt;r.model)).toEqual(["one"]);
+    publish("one","family/two");
+    const list = async (n:number) =&gt; {
+      const listed = await h.request(n,"model/list",{cwd,envVars:{}});
+      expect(listed.result).toMatchObject({models:expect.arrayContaining([
+        expect.objectContaining({id:"lab/family/two"})])});
+    };
+    await list(3);
+    const error = await turn(4,"family/two");
+    if (error) {
+      await list(5);
+      expect(await turn(6,"family/two")).toEqual(error);
+      expect((await h.request(7,"thread/stop",{...identity,intent:"release",activeTurnId:null})).error).toBeUndefined();
+      const resume = await h.request(8,"thread/resume",{...identity,cwd,
+        instructionMode:"append",options:options("family/two")});
+      expect(resume.result).toMatchObject({providerThreadId});
+      expect(await turn(9,"family/two")).toBeUndefined();
+    }
+    expect(requests.map(r=&gt;r.model)).toEqual(["one","family/two"]);
+    expect(JSON.stringify(requests[1].messages)).toContain("color 2");
+    expect(JSON.stringify(requests[1].messages)).toContain("lime");
+    expect(await turn(10,"absent")).toBeDefined();
+    expect(requests).toHaveLength(2);
+    expect(await turn(11,"family/two")).toBeUndefined();
+    expect(error).toBeUndefined();
+  } finally {
+    server.close();
+    await h.teardown();
+  }
+}, 90000);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/bridge.ts#L658-L664">model/list</a> uses a separate catalog. Its <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/catalog.ts#L292-L310">fetch path</a> calls <code>await ensureFreshModels(active)</code> before reading a reused child. Refreshing that process does not change another Pi process’s registry.</p>
+<p>On a changed selection, <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/bridge.ts#L1029-L1037">reconciliation</a> calls <code>await threadSession.session.resolveModel(changedModelRequest)</code> before deciding whether to replace the session. <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/rpc-session.ts#L268-L288">resolveModel</a> issues <code>get_available_models</code> without refreshing. Pi 1.10.0 answers with <code>session.modelRuntime.getAvailableSnapshot()</code>. A miss <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/bridge.ts#L1101-L1115">returns an error</a> before <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/bridge.ts#L1128-L1131">prompt and acceptance</a>. Retrying queries the same snapshot. The identical slash-containing identifier works after a clean start, ruling out parsing for this case.</p>
+<h2>6. Proposed fix</h2><p>Refresh the live child’s local registry via the existing extension before resolving a changed model, without retrying the prompt. The <a href="https://github.com/get-bb/bb/blob/feac1ee3f2bd688486932c96b30e91faefe5bd5f/plugins/provider-pi/src/bridge/bb-pi-extension.ts#L291-L298">extension</a> already calls <code>registry.refresh({ allowNetwork: false })</code> when supported. Keep normal validation for missing or ambiguous selections and avoid refreshing unchanged turns.</p>
+<h2>7. Verification</h2>
+<p>I repeated the same test in a second clean detached worktree of the same commit, with a new temporary data directory and another port. The test files were byte-identical. Command:</p>
+<pre>CHECK_PORT=48432 pnpm exec turbo run test --filter=bb-plugin-provider-pi --env-mode=loose --force -- src/bridge/local-registry.test.ts --silent=false</pre>
+<p>All six counts and responses matched, including the same failing final assertion. No report correction was needed. No open linked PR appeared in GitHub metadata.</p>
+<h2>8. Related issues</h2><p>#2289 concerns the catalog itself. Here listing succeeded. #4704 concerns model identifier parsing; the fresh-process control used exactly the same identifier.</p>
+<h2>9. Appendix</h2><p>The report treats issue content as untrusted evidence. The test was written from the repository’s bridge harness and CLI setup. No issue-supplied code or external material was run.</p>
+<pre>git fetch origin
+git rev-parse origin/main
+pnpm exec turbo run build
+git worktree add --detach &lt;second-checkout&gt; feac1ee3f2bd688486932c96b30e91faefe5bd5f</pre>
+<p>The full build succeeded (78 tasks) after building SDK dependencies and rerunning. Both reproduction commands and all test source are above. The harness closes Pi processes and removes its workspace after each run.</p>
+</main></body></html>
