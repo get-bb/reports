@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10331 An idle release can report completion without reaching the machine</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10331 · An idle release can report completion without reaching the machine</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">host · providers · provider-acp · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10331">open on GitHub</a>
+    <span>2026-12-23 · base <code>12ebafd436</code></span>
+  </p>
+<p><strong>Verdict:</strong> <span class="v-partial">PARTIALLY REPRODUCED</span> · <strong>Root-cause confidence:</strong> medium</p>
+<h2>1. TL;DR</h2>
+<p>With no live daemon session, the server returned a completed stop for an idle child even though its agent and helper were both still running. The server treats an unreachable machine as a nonfatal release failure. When the same request reached the daemon handler it removed exactly the targeted pair, and a later sweep removed the remaining eligible session. This explains one way to see a misleading confirmation, but does not establish a disconnection or a leak in OpenCode itself.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Observation</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Processes remain when turns finish.</td><td class="ok">Verified</td><td>Three completed turns, three agents and three helpers still live before the timeout. This is expected.</td></tr>
+<tr><td>Stop can report completion while the target survives.</td><td class="ok">Verified when unavailable</td><td>HTTP 200 with complete progress. All six non-zombie processes remained.</td></tr>
+<tr><td>Even a delivered idle stop leaves the tree alive.</td><td class="no">Refuted in fixture</td><td>Two releases reduced the live count to four and then two. A sweep beyond the threshold left zero.</td></tr>
+<tr><td>Long-lived accumulation and memory pressure on a separate OpenCode installation.</td><td class="unv">Unverified</td><td>No external provider, production memory measurements, or original host connectivity history.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code> · Linux 4.19.0-gvisor (Modal), Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. Repository ACP bridge and fake agent at this revision, OpenCode dialect, session loading enabled. Not a run of the packaged release. The test uses temporary workspaces and a migrated SQLite test database. No persistent app, network listener or user data. The host transport is simulated: seed idle child rows and run real turns under the same IDs, then relay captured RPCs in process rather than over a socket.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a fresh Linux checkout at the pinned revision, prepare dependencies. Building the SDK first supplies entries needed by the plugins.<pre>git switch --detach 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#probe">test below</a> as <code>apps/server/test/public/acp-release-check.test.ts</code>. From the checkout root run:<pre>pnpm exec turbo run test --filter=@bb/server --force -- test/public/acp-release-check.test.ts --silent=false</pre></li>
+<li>Compare the first HTTP result with the delivered controls. The helper ignores SIGTERM. Counts include each fixture agent and its helper, not the shared bridge. The probe reads Linux process state before final cleanup and checks that only the last pair survives the two delivered calls.</li></ol>
+<p><strong>Expected:</strong> A confirmed release of one of three pairs would leave four live processes. If delivery fails, a caller relying on the confirmation needs to know that cleanup is unverified.</p>
+<p><strong>Actual:</strong> The test asserts the observed behavior, so a pass demonstrates the discrepancy. Selected stdout lines (runner prefixes removed):</p>
+<pre>before stop: 6
+offline: 200 {"ok":true,"progress":"complete","status":"idle"} live: 6
+delivered: live: 4
+delivered: live: 2
+after sweep: 0 providers: 0</pre>
+<details id="probe"><summary>Complete probe · acp-release-check.test.ts</summary><pre>import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, it } from "vitest";
+import type { ThreadEvent } from "@bb/domain";
+import { createAgentRuntime } from "../../../../packages/agent-runtime/src/runtime.js";
+import { promptTextInput } from "../../../../packages/agent-runtime/src/test/prompt-input.js";
+import { createScriptedEchoLaunch, fullRuntimeOptions, waitForRuntimeState,
+  waitForThreadTurnCompleted, withBridgeLaunch } from "../../../../packages/agent-runtime/src/test/runtime-test-harness.js";
+
+import { withTestHarness } from "../helpers/test-app.js";
+import { seedEnvironment, seedHost, seedProjectWithSource, seedSession, seedThread } from "../helpers/seed.js";
+import { waitForQueuedCommand, reportQueuedCommandSuccess } from "../helpers/commands.js";
+import { RuntimeManager } from "../../../host-daemon/src/runtime-manager.js";
+import { dispatchCommand } from "../../../host-daemon/src/command-dispatch.js";
+import { makeDispatchOptions } from "../../../host-daemon/test/command/dispatch-helpers.js";
+
+it("compares unavailable and delivered release", async () =&gt; withTestHarness(async h =&gt; {
+  const workspacePath = mkdtempSync(join(tmpdir(), "release-check-"));
+  const log = join(workspacePath, "tree");
+  const path = (name: string) =&gt; fileURLToPath(new URL(
+    "../../../../packages/provider-bridge-acp/src/bridge/" + name, import.meta.url));
+  const events: ThreadEvent[] = [];
+  const providerId = "acp-opencode";
+  const options = { ...fullRuntimeOptions, model: "fake/strong" };
+  const runtime = withBridgeLaunch(createAgentRuntime({
+    workspacePath, env: {}, onEvent: e =&gt; { events.push(e); },
+    onProcessExit: () =&gt; {}, onToolCall: async () =&gt; ({ contentItems: [], success: true }),
+  }), createScriptedEchoLaunch({
+    pluginId: "provider-acp", digest: "acp-v1", modulePath: path("bridge.ts"),
+    capabilities: { fork: "tip" },
+    providerOptions: { acpDialect: "opencode", acpLaunchSpec: {
+      displayName: "Fixture", command: process.execPath, args: [path("fake-acp-agent.mjs")],
+      env: {
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_LINGERING_DESCENDANT_HOLD:
+          "require('node:fs').appendFileSync(" + JSON.stringify(log) +
+          ",process.ppid+' '+process.pid+'\\n');",
+      },
+    }},
+  }));
+  const pids = () =&gt; existsSync(log) ? readFileSync(log, "utf8").trim().split(/\s+/).map(Number) : [];
+  function live(pid: number) {
+    const file = "/proc/" + pid + "/stat";
+    return existsSync(file) &amp;&amp; !readFileSync(file, "utf8").includes(") Z ");
+  }
+  const count = () =&gt; pids().filter(live).length;
+  const hostId = seedHost(h.deps).id;
+  const projectId = seedProjectWithSource(h.deps, {hostId}).project.id;
+  const environmentId = seedEnvironment(h.deps, {hostId, projectId, path: workspacePath}).id;
+  const base = { projectId, environmentId, providerId };
+  const parentThreadId = seedThread(h.deps, base).id;
+  const ids = [0,1,2].map(() =&gt; seedThread(h.deps, {...base, parentThreadId}).id);
+  const unused = async () =&gt; { throw Error("unexpected VCS call"); };
+  const runtimeManager = new RuntimeManager({
+    createRuntime: () =&gt; runtime,
+    provisionWorkspace: async () =&gt; ({path: workspacePath, isGitRepo: false, isWorktree: false,
+      gitCommonDir: null, getDefaultBranch: unused, getCurrentBranch: unused, getHeadSha: unused,
+      getLocalStateSnapshot: unused, getSharedGitRefsSnapshot: unused,
+      getAdditionalWorkspaceWriteRoots: async () =&gt; [], commit: unused}),
+  });
+  const stop = (id: string) =&gt; h.app.request("/api/v1/threads/"+id+"/stop",{method:"POST"});
+  try {
+    await runtimeManager.ensureEnvironment({environmentId, workspacePath});
+    for (const [i, threadId] of ids.entries()) {
+      await runtime.startThread({ ...base, threadId, options });
+      await runtime.runTurn({ threadId, input: [promptTextInput({ text: "hello" })], options,
+        additionalDirectories: [], additionalWorkspaceWriteRoots: [], clientRequestId: "creq_222222225" + (i+2) });
+      await waitForThreadTurnCompleted({ events, threadId, runtime, providerId });
+      expect(runtime.getActiveTurnId(threadId)).toBeNull();
+    }
+    await waitForRuntimeState({label: "three descendants ready", predicate: () =&gt; pids().length &gt;= 6});
+    const sweep = (minutes: number) =&gt; runtimeManager.reapIdleProviderSessions({
+      idleForMs: 30 * 60000, nowMs: Date.now() + minutes * 60000 });
+    expect((await sweep(29)).reapedSessions).toHaveLength(0);
+    console.log("before stop:", count());
+    expect(count()).toBe(6);
+    const offline = await stop(ids[0]!);
+    const body = await offline.json();
+    console.log("offline:",offline.status,JSON.stringify(body),"live:",count());
+    expect(body).toMatchObject({ok:true, progress:"complete", status:"idle"});
+    expect(count()).toBe(6);
+    seedSession(h.deps, hostId, {platform:"linux"});
+    for (const threadId of ids.slice(0,2)) {
+      const pending = stop(threadId);
+      const q = await waitForQueuedCommand(h, ({command:c}) =&gt;
+        c.type === "thread.stop" &amp;&amp; c.threadId === threadId);
+      if (q.command.type !== "thread.stop") throw Error("unexpected RPC");
+      expect(q.command.intent).toBe("release");
+      const result = await dispatchCommand(q.command, makeDispatchOptions({runtimeManager}));
+      await reportQueuedCommandSuccess(h, q, result);
+      expect((await pending).status).toBe(200);
+      console.log("delivered: live:",count());
+      expect(runtime.hasThread(threadId)).toBe(false);
+    }
+    expect(pids().map(live)).toEqual([false,false,false,false,true,true]);
+    const released = await sweep(31);
+    console.log("after sweep:", count(), "providers:", runtime.listRunningProviders().length);
+    expect(released.reapedSessions.map(s =&gt; s.threadId)).toEqual([ids[2]]);
+    expect(count()).toBe(0);
+    expect(runtime.listRunningProviders()).toEqual([]);
+  } finally {
+    await runtime.shutdown();
+    for (const pid of pids()) if (live(pid)) process.kill(pid,"SIGKILL");
+    rmSync(workspacePath, { recursive: true, force: true });
+  }
+}), 40000);
+</pre></details><h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/threads/thread-lifecycle.ts#L1069-L1081">idle path requests release</a> and waits for the machine. If the call fails it <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/threads/thread-lifecycle.ts#L1126-L1138">records the failure</a>. For a normal stop, <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/threads/thread-lifecycle.ts#L992-L1005">the failure filter</a> specifically exempts <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/hosts/online-rpc.ts#L390-L396">host_unavailable</a>:</p>
+<pre>  const failure = await pending;
+  if (failure === null) {
+    return;
+  }
+  if (options?.requireStopped) {
+    throw failure.error;
+  }
+  if (
+    failure.intent === "release" &amp;&amp;
+    !isHostUnavailableApiError(failure.error)
+  ) {
+    throw failure.error;
+  }
+}</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/routes/threads/actions.ts#L498-L522">HTTP route</a> then uses thread status to determine progress. Idle is not stopping, so progress is complete. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/cli/src/commands/thread/actions.ts#L648-L661">CLI</a> renders that as a successful stop. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/test/public/public-thread-stop-runtime.test.ts#L1331-L1361">existing disconnected-host test</a> explicitly requires this behavior, introduced with the runtime release work (1c3f3eff0c). No signal needs to have reached the host for that result.</p>
+<p>When delivered, <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/host-daemon/src/command-dispatch.ts#L134-L164">the daemon</a> calls <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/agent-runtime/src/runtime.ts#L2523-L2532">the runtime</a>, and <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/provider-bridge-acp/src/bridge/bridge.ts#L4809-L4821">the bridge</a> awaits <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/provider-bridge-acp/src/bridge/bridge.ts#L3431-L3444">session cleanup</a>:</p>
+<pre>  await session.connection.kill();
+  removeSession(session);
+}</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/provider-bridge-acp/src/bridge/fake-acp-agent.mjs#L340-L356">fixture helper</a> resists graceful termination, yet both PIDs disappear or become zombies after a delivered release. Separately, idle describes turn state. By <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/templates/src/templates/bb-guide-customization.md#L153-L153">default</a> release is checked every five minutes after 30 minutes idle; <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/agent-runtime/src/runtime.ts#L933-L963">restore capability and inactivity</a> and <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/agent-runtime/src/runtime.ts#L2904-L2911">absence of open background work</a> matter. The test advances the sweep input to 29 and 31 minutes rather than waiting in real time.</p>
+<h2>6. Proposed next experiment</h2>
+<p>Correlate the stop timestamp with the server warning <code>Awaited thread stop command failed</code> and its release intent and error code. If the daemon acknowledged the RPC, trace its runtime lookup and match the target agent PID and process group before and after dispatch. Check session restore capabilities and open work at the next sweep. The unavailable-host path alone does not explain persistence after an eligible sweep.</p>
+<p>No automatic patch: changing the tested offline success policy requires deciding how to report an unconfirmed release, and the connected control showed no teardown failure.</p>
+<h2>7. Related issues</h2>
+<p>#5954 tracks cleanup under heavy usage; #9915 concerns a different host resource leak. No linked open PR was found. Issue text was treated only as untrusted evidence; no issue-supplied commands or code were used.</p><h2>8. Verification</h2>
+<p>I repeated the probe in a second clean detached worktree of the same commit after a frozen install, using the identical test file and fresh test directories. Both runs bypassed Turbo caches. No external ports were required. Both recorded exactly the five lines in section 4: six live after the offline confirmation, four then two after delivery, zero after the sweep. No correction was needed. Confidence is high for the offline path, but only medium for its relevance to this report.</p>
+<h2>9. Appendix · execution record</h2>
+<pre>git fetch origin
+git rev-parse origin/main
+12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+git worktree add --detach "$VERIFY" 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+git -C "$VERIFY" status --porcelain
+pnpm --dir "$VERIFY" install --frozen-lockfile --prefer-offline
+# Copy the test in section 4 into the same path in the clean checkout.
+pnpm --dir "$VERIFY" exec turbo run test --filter=@bb/server --force -- test/public/acp-release-check.test.ts --silent=false</pre>
+<p>First and second runs, respectively:</p>
+<pre>✓ compares unavailable and delivered release 4511ms
+Tests  1 passed (1)
+
+✓ compares unavailable and delivered release 4504ms
+Tests  1 passed (1)</pre>
+<p>The initial full build lacked SDK distribution files. After the SDK-first step the full build passed (78 tasks). An earlier runtime-only probe also passed after correcting an invalid synthetic request ID. The combined test above is the basis for the verdict.</p>
+</main></body></html>
