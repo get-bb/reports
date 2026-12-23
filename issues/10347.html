@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10347 Timeline refresh serializes both versions of overlapping rows</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10347 · Timeline refresh serializes both versions of overlapping rows</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Low</span> <span class="pill">Effort: Low</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10347">open on GitHub</a>
+    <span>2026-12-23 · base <code>12ebafd436</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>When a conversation refresh moves the page boundary, some of the same messages can come back as new objects. The client correctly keeps an unchanged turn and displays a command’s new output. But to make those two decisions it writes four complete JSON strings, including the commands inside the turn. This test counts those calls; it does not measure perceived lag.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>A shifted copy incurs work on first comparison.</td><td class="ok">Verified</td><td>Inputs 0 and 1 were serialized. The original turn was retained.</td></tr>
+<tr><td>An output-only change takes the same path.</td><td class="ok">Verified</td><td>Inputs 2 and 3 were serialized. The new command won.</td></tr>
+<tr><td>The cache only avoids repeat work for known pairs.</td><td class="ok">Verified</td><td>Object identity and cached pairs return before the metadata and JSON comparisons.</td></tr>
+<tr><td>Frequency or noticeable delay on reconnect</td><td class="unv">Unverified</td><td>No live transport, browser timing or heap profiling.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0. Vitest in a Modal sandbox; in-memory fixtures, no server, providers, listening ports or persistent user data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a fresh bb checkout at the recorded commit, save <a href="10347/repro/regression.patch">regression.patch</a> at the root. Review the test below.</li>
+<li>Install and run the one test:<pre>pnpm install --frozen-lockfile --prefer-offline
+git apply regression.patch
+pnpm exec turbo run test --filter=@bb/client-core -- test/timeline-merge.test.ts -t 'reconciles copied and edited rows'</pre></li>
+<li>The window moves from sequence 7 to 8. The first assertion checks reference reuse, the second checks the edit. The last compares the indices of the inputs passed to JSON.stringify.
+<pre>Expected: []
+Actual:   [0, 1, 2, 3]
+AssertionError: expected [ +0, 1, 2, 3 ] to deeply equal []</pre></li></ol>
+<details><summary>Full test patch</summary><pre>diff --git a/packages/client-core/test/timeline-merge.test.ts b/packages/client-core/test/timeline-merge.test.ts
+index c42ff0d733..0155f52fbb 100644
+--- a/packages/client-core/test/timeline-merge.test.ts
++++ b/packages/client-core/test/timeline-merge.test.ts
+@@ -1,4 +1,4 @@
+-import { describe, expect, it } from "vitest";
++import { describe, expect, it, vi } from "vitest";
+ import { applyThreadTimelineDelta } from "@bb/server-contract";
+ import { OPTIMISTIC_TIMELINE_ROW_ID_PREFIX } from "../src/timeline/optimistic-timeline-row.js";
+ import type {
+@@ -1035,6 +1035,34 @@ describe("snapshot content pagination", () =&gt; {
+     expect(rows[2]).toBe(user);
+   });
+ 
++  it("reconciles copied and edited rows without serializing either version", () =&gt; {
++    const turn = turnSummaryRow({
++      id: "build",
++      sequence: 8,
++      children: [commandRow({ id: "compile", sequence: 8 })],
++    });
++    const copy = structuredClone(turn);
++    const check = commandRow({ id: "check", sequence: 9 });
++    const edit = { ...check, output: "passed" };
++    const inputs = [turn, copy, check, edit];
++    const encode = vi.spyOn(JSON, "stringify");
++    try {
++      const { rows } = mergeIntoScrolledBackView({
++        loadedRows: [userRow({ id: "start", sequence: 7 }), turn, check],
++        latestRows: [copy, edit],
++        windowStart: 8,
++      });
++      const serialized = encode.mock.calls.map(([value]) =&gt;
++        inputs.indexOf(value),
++      );
++      expect(rows[1]).toBe(turn);
++      expect(rows[2]).toBe(edit);
++      expect(serialized.filter((index) =&gt; index !== -1)).toEqual([]);
++    } finally {
++      encode.mockRestore();
++    }
++  });
++
+   it("replaces changed content even when row identity and sequence are unchanged", () =&gt; {
+     const old = commandRow({ id: "command", sequence: 2 });
+     const updated = { ...old, output: "updated output" };
+</pre></details>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/app/src/components/thread/timeline/useThreadTimelineController.ts#L131-L147">thread controller</a> passes the latest response to the <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/client-core/src/timeline/timeline-merge.ts#L485-L509">merge</a>. It joins children, <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/client-core/src/timeline/timeline-merge.ts#L423-L430">matches overlapping IDs</a> and <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/client-core/src/timeline/timeline-merge.ts#L301-L311">tries to reuse each loaded object</a>. Matching by ID is important because the array positions have moved.</p>
+<p>In the <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/client-core/src/timeline/timeline-merge.ts#L137-L176">identity check</a>, a previously unseen copy misses both reference shortcuts. Two joined metadata strings match in both examples because the command output is not part of that signature. The next expression evaluates both full encodings before it can compare them:</p>
+<pre>if (copies?.has(row)) return previous;
+if (
+  timelineRowIdentitySignature(previous) !==
+    timelineRowIdentitySignature(row) ||
+  JSON.stringify(previous) !== JSON.stringify(row)
+) {
+  return row;
+}</pre>
+<p>The cache records equal pairs only after this step. A newly decoded object cannot hit that entry. The cost therefore depends on the size of both row trees, even when a difference could be detected early. Different signatures already bypass the JSON work.</p>
+<h2>6. Proposed fix</h2><p>Compare plain timeline data directly, skipping shared references and returning on the first difference. Keep the immutable pair cache. Avoid constructing joined signatures. Distinguish omitted object properties from explicit null, compare array entries in order, and test nested edits so reuse cannot hide new data.</p>
+<h2>7. Verification</h2>
+<p>The same investigator applied only the test patch in a second clean detached worktree at <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>. After a frozen install the following forced a fresh test run:</p><pre>pnpm exec turbo run test --force --filter=@bb/client-core -- test/timeline-merge.test.ts -t 'reconciles copied and edited rows'</pre>
+<p>The same four references were serialized and both identity checks passed. No report correction was needed. No ports or data directories were shared.</p>
+<h2>8. Related issues</h2><p><a href="https://github.com/get-bb/bb/issues/9157">#9157</a> concerns downstream view-row rebuilding, not this comparison. No linked open PR was found during investigation.</p>
+<h2>9. Appendix</h2>
+<p><a href="10347/repro/results.txt">Test output excerpts</a> (terminal colors removed):</p><pre>Run 1 · 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm exec turbo run test --filter=@bb/client-core -- test/timeline-merge.test.ts -t 'reconciles copied and edited rows'
+@bb/client-core:test:  FAIL   @bb/client-core  test/timeline-merge.test.ts &gt; snapshot content pagination &gt; reconciles copied and edited rows without serializing either version
+@bb/client-core:test: AssertionError: expected [ +0, 1, 2, 3 ] to deeply equal []
+@bb/client-core:test:       Tests  1 failed | 42 skipped (43)
+@bb/client-core:test:    Start at  13:04:33
+@bb/client-core:test:    Duration  2.13s (transform 74%, import 25%, tests 1%)
+
+Run 2 · 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm exec turbo run test --force --filter=@bb/client-core -- test/timeline-merge.test.ts -t 'reconciles copied and edited rows'
+@bb/client-core:test:  FAIL   @bb/client-core  test/timeline-merge.test.ts &gt; snapshot content pagination &gt; reconciles copied and edited rows without serializing either version
+@bb/client-core:test: AssertionError: expected [ +0, 1, 2, 3 ] to deeply equal []
+@bb/client-core:test:       Tests  1 failed | 42 skipped (43)
+@bb/client-core:test:    Start at  13:04:54
+@bb/client-core:test:    Duration  2.08s (transform 74%, import 24%, tests 1%)
+</pre>
+<p>Additional setup and source checks:</p><pre>git fetch origin
+git rev-parse origin/main
+pnpm exec turbo run build
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+git log -3 --oneline -- packages/client-core/src/timeline/timeline-merge.ts
+git worktree add --detach verify 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</pre>
+<p>The first full build encountered a missing plugin SDK output while bundling docs; building the SDK first and rerunning the full build succeeded (78/78 tasks). The issue and its supplied sample were treated as untrusted evidence. The test was written against the repository’s existing scrolled-view fixtures.</p>
+</main></body></html>
