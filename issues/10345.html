@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10345 Eager pruning picks can exhaust a sweep before any work runs</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10345 · Eager pruning picks can exhaust a sweep before any work runs</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10345">open on GitHub</a>
+    <span>2026-12-23 · base <code>12ebafd436</code></span>
+  </p>
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: high for the scheduler failure below, not an attribution of the reported machine’s timings.</p>
+<h2>1. TL;DR</h2>
+<p>Pruning can repeatedly touch a queued thread without removing a single eligible event. The scheduler writes every eligible policy cursor before the first advance. If that listing consumes 50 ms, every worker skips its loop and the next sweep repeats the same work. In five sweeps with simulated cursor latency, SQLite recorded 25 global cursor updates but no advances. A separate control shows that when one advance does fit, the skipped policies actually move ahead of the one that ran.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Progress timestamps can change while eligible deltas stay queued.</td><td class="ok">Verified</td><td>Five policies picked on every pass. All six resolved-item jobs and 12 deltas remained.</td></tr>
+<tr><td>Picking a policy that cannot run necessarily sends it behind the policy that advanced.</td><td class="no">Refuted</td><td>The later advance writes a newer timestamp. With one advance per pass all five policies ran once.</td></tr>
+<tr><td>Measured fleet of archived threads, storage growth, specific rate of completion and underlying I/O costs.</td><td class="unv">Unverified</td><td>No access to that store or its timing profile. This is not a throughput benchmark. The stalled case affects all policies on those passes.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main, <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>. Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. The server test harness uses fresh migrated in-memory SQLite databases and temporary test data. No live instance, ports, external providers or production data. Issue content was treated as untrusted evidence only.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone run:<pre>git fetch origin
+git switch --detach 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save this test as <code>apps/server/test/system/pruning-budget.test.ts</code>. It creates six settled threads, each with two deltas and a matching completion. The temporary trigger charges a simulated elapsed cost only on global cursor updates. Queries, transactions and deletes are real.
+<pre id="test">import { performance } from "node:perf_hooks";
+import { events, threadPruningCursors, threadPruningWork } from "@bb/db";
+import { eq, sql } from "drizzle-orm";
+import { afterEach, expect, it, vi } from "vitest";
+import { THREAD_PRUNING_SWEEP_LIMITS, threadPruningSweep } from "../../src/services/system/thread-pruning-sweep.js";
+import { seedHost, seedProjectWithSource, seedThread } from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+afterEach(() =&gt; { vi.restoreAllMocks(); });
+
+it.each([0, 11])("makes progress with %i ms per global cursor update", async (cost) =&gt; {
+  await withTestHarness(async ({ db, deps }) =&gt; {
+    const host = seedHost(deps);
+    const { project } = seedProjectWithSource(deps, { hostId: host.id });
+    for (let i = 0; i &lt; 6; i++) {
+      const { id: threadId } = seedThread(deps, { projectId: project.id });
+      for (const sequence of [1, 2, 3]) {
+        const done = sequence === 3;
+        db.insert(events).values({
+          id: threadId + "-" + sequence, threadId, sequence, createdAt: 1,
+          scopeKind: "turn", turnId: "t", itemId: "m", itemKind: "agentMessage",
+          type: done ? "item/completed" : "item/agentMessage/delta",
+          data: done ? '{"item":{"id":"m","type":"agentMessage","text":"ab"}}' : '{"delta":"a"}',
+        }).run();
+      }
+    }
+    let clock = 0;
+    let writes = 0;
+    vi.spyOn(performance, "now").mockImplementation(() =&gt; clock);
+    db.$client.function("charge_write", () =&gt; { clock += cost; return ++writes; });
+    db.run(sql`CREATE TEMP TRIGGER charge AFTER UPDATE ON thread_pruning_cursors
+      WHEN NEW.scope = '' BEGIN SELECT charge_write(); END`);
+    const debug = vi.spyOn(deps.logger, "debug");
+    const limits = cost === 0 ? { ...THREAD_PRUNING_SWEEP_LIMITS, maxAdvances: 1 } : THREAD_PRUNING_SWEEP_LIMITS;
+    for (let pass = 0; pass &lt; 5; pass++) {
+      await threadPruningSweep(deps, limits).run(deps, Date.now());
+    }
+    const advances = debug.mock.calls.filter(([, msg]) =&gt; msg === "Thread pruning policy advanced").map(([fields]) =&gt;
+      typeof fields === "object" &amp;&amp; fields !== null &amp;&amp; "policy" in fields ? fields.policy : "?");
+    const cursors = db.select().from(threadPruningCursors).where(eq(threadPruningCursors.scope, "")).all();
+    const pending = db.select().from(threadPruningWork).where(eq(threadPruningWork.policy, "resolved-items")).all().length;
+    const deltas = db.select().from(events).where(eq(events.type, "item/agentMessage/delta")).all().length;
+    console.log(JSON.stringify({ cost, writes, advances, cursors: cursors.length, pending, deltas }));
+    expect(deltas).toBeLessThan(12);
+  });
+});
+</pre></li>
+<li>Run from the repo root:<pre>pnpm exec turbo run test --filter=@bb/server -- test/system/pruning-budget.test.ts --silent=false</pre></li></ol>
+<p><strong>Expected:</strong> after five passes at least one redundant delta is gone (fewer than 12). Each selection by itself fits in the 50 ms limit. The zero-cost control allows one advance per pass; the 11 ms case uses the production limits.</p>
+<p><strong>Actual:</strong> control passes; the slow case fails. The control removes a delta even though the policy still has further stages to finish on that thread.</p>
+<pre>{"cost":0,"writes":30,"advances":["rate-limits","usage","turn-diffs","resolved-items","provider-env-values"],"cursors":5,"pending":6,"deltas":11}
+{"cost":11,"writes":25,"advances":[],"cursors":5,"pending":6,"deltas":12}
+AssertionError: expected 12 to be less than 12
+      Tests  1 failed | 1 passed (2)</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/system/thread-pruning-sweep.ts#L16-L19">Default sweep limits</a> apply to both listing and processing. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/system/thread-pruning-sweep.ts#L34-L72">The list callback</a> calls the database picker for every eligible policy. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/system/item-sweep.ts#L153-L187">The scan runner</a> collects the full result before running workers:</p>
+<pre>if (threadId === null) finishedPolicies.add(policy);
+else items.push({ policy, threadId });
+...
+while (withinBudget()) {
+  const advanceStartedAt = performance.now();
+  const result = advanceThreadPruning(deps.db, item.policy);</pre>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/thread-pruning.ts#L333-L359">Picking</a> writes <code>.set({ ...cursor, updatedAt: now })</code> even for a previously picked thread. Five updates at 11 simulated milliseconds each spend 55 ms before the first worker checks the budget. No worker can enter the loop. The queue and relative order are unchanged, so this can repeat indefinitely. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/thread-pruning.ts#L369-L380">per-advance deadline</a> never even starts. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/thread-pruning.ts#L449-L465">resolved-item scan</a> never sees the eligible rows.</p>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/thread-pruning.ts#L171-L176">Ordering</a> uses oldest timestamp first. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/thread-pruning.ts#L196-L199">New timestamps</a> exceed every policy timestamp in the same scope. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/thread-pruning.ts#L604-L614">An actual advance</a> also writes <code>cursor.updatedAt = now</code> after the picks. Thus a busy first worker alone does not establish permanent starvation. The demonstrated failure happens before any worker advances.</p>
+<h2>6. Proposed fix</h2>
+<p>Pick one runnable policy at a time, let it make a bounded advance, and use the scan runner to relist while budget remains. Check the time and advance limits before starting another unit of work. Keep thread-specific failure backoff and the existing deletion guards. Avoid increasing the global budget without an I/O profile. To diagnose the original workload, measure time spent listing, advances per pass and per-thread delta cursor movement separately.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree of the same full commit, using a frozen install, the server build and a fresh test harness. I ran <code>pnpm exec turbo run test --filter=@bb/server -- test/system/pruning-budget.test.ts --silent=false</code>. The JSON records and failure matched exactly. No correction between runs; the one-advance control narrows the explanation to elapsed time spent listing, not an ordering failure after successful work.</p>
+<h2>8. Related issues</h2>
+<p>Issue #5005 concerns waiting on busy threads. All test threads here are idle. Event eligibility and WAL size are separate questions; the control proves the fixture contains removable events.</p>
+<h2>9. Appendix</h2>
+<p>Verification output (selected lines):</p><pre>{"cost":0,"writes":30,"advances":["rate-limits","usage","turn-diffs","resolved-items","provider-env-values"],"cursors":5,"pending":6,"deltas":11}
+{"cost":11,"writes":25,"advances":[],"cursors":5,"pending":6,"deltas":12}
+AssertionError: expected 12 to be less than 12
+      Tests  1 failed | 1 passed (2)</pre>
+<p>Additional checks and setup, using a new directory for the second checkout:</p>
+<pre>git rev-parse HEAD
+git status --short
+node -v
+pnpm -v
+uname -sm
+git log -4 --oneline -- apps/server/src/services/system/thread-pruning-sweep.ts
+git worktree add --detach "$VERIFY" 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+cd "$VERIFY"
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server
+# Save the same test as above.
+pnpm exec turbo run test --filter=@bb/server -- test/system/pruning-budget.test.ts --silent=false</pre>
+<p>The first full build raced plugin SDK output. Building the SDK first and repeating the full build succeeded (78 tasks). The test above is inline so no external test downloads are needed.</p>
+</main></body></html>
