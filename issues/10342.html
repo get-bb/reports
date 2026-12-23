@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10342 Changing the message window repeats the same SQLite payload read</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10342 · Changing the message window repeats the same SQLite payload read</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10342">open on GitHub</a>
+    <span>2026-12-23 · base <code>12ebafd436</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Looking up a different reply in an unchanged thread returned the correct text but loaded all nine stored events a second time. The message service projects all eligible events before selecting a window and discards those rows between calls. This work runs synchronously, so a small response can still cost a full history projection. The test measures redundant reads rather than elapsed time.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A second selection reads the same history.</td><td class="ok">Verified</td><td>9 payload rows for three completed turns in both runs, even though only two replies were returned.</td></tr>
+<tr><td>Projection repeats despite the outline cache.</td><td class="ok">Verified</td><td>The route bypasses that cache. The unconditional synchronous builder decodes the selected events before looking for the requested sequence.</td></tr>
+<tr><td>Long threads can stall for over a second.</td><td class="unv">Unverified</td><td>No production workload or timing threshold was tested.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb at <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. The timeline fixture creates a fresh temporary SQLite file from a migrated image per run and removes it afterward. Synthetic agent events only; no provider process, network service, ports or user data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a fresh checkout, prepare the server and its dependencies:<pre>git checkout --detach 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server...</pre></li>
+<li>Save the <a href="#probe">probe below</a> as <code>apps/server/test/services/threads/message-window.test.ts</code>. It reads sequence 2 without context, then sequence 8 with one preceding reply. The recorder counts payload rows rather than scalar metadata queries, and verifies the cold read is observable.</li>
+<li>Run from the repository root:<pre>pnpm exec turbo run test --filter=@bb/server -- test/services/threads/message-window.test.ts</pre></li></ol>
+<p>Expected: the second read returns blue preceded by green, with zero repeated payload rows. Actual: both text checks passed, then the last assertion failed:</p>
+<pre>AssertionError: expected 9 to be +0 // Object.is equality
+
+- Expected
++ Received
+
+- 0
++ 9</pre>
+<h3 id="probe">Regression probe</h3><pre>import { expect, it } from "vitest";
+import { getThreadMessage } from "../../../src/services/threads/timeline.js";
+import { recordStatementExecutions } from "../../helpers/statement-executions.js";
+import {
+  appendRows,
+  withTestThread,
+  type RowSpec,
+} from "../../helpers/timeline-cache-fixture.js";
+
+function reply(turnId: string, text: string): RowSpec[] {
+  const itemId = "reply-" + turnId;
+  return [
+    { type: "turn/started", turnId },
+    {
+      type: "item/completed",
+      turnId,
+      itemId,
+      itemKind: "agentMessage",
+      data: { item: { type: "agentMessage", id: itemId, text } },
+    },
+    { type: "turn/completed", turnId, data: { status: "completed" } },
+  ];
+}
+
+it("changes the selected message and context without fetching the same event payloads", () =&gt; {
+  withTestThread((fixture) =&gt; {
+    const { db, thread } = fixture;
+    const maxSeq = appendRows(fixture, [
+      ...reply("one", "red"),
+      ...reply("two", "green"),
+      ...reply("three", "blue"),
+    ]);
+    const read = (seq: number, before: number) =&gt;
+      getThreadMessage(db, thread, {
+        seq,
+        maxSeq,
+        before,
+        after: 0,
+        includeClearedContextHistory: false,
+        completedTurnDisplay: "collapse",
+      });
+    const payloadRows = (work: () =&gt; void) =&gt;
+      recordStatementExecutions(db.$client, work)
+        .filter(
+          ({ sql }) =&gt;
+            sql.includes('from "events"') &amp;&amp; sql.includes('"created_at"'),
+        )
+        .reduce((count, query) =&gt; count + query.rows, 0);
+
+    expect(
+      payloadRows(() =&gt; {
+        expect(read(2, 0).message.text).toBe("red");
+      }),
+    ).toBeGreaterThan(0);
+    const reread = payloadRows(() =&gt; {
+      const window = read(8, 1);
+      expect(window.message.text).toBe("blue");
+      expect(window.before.map((row) =&gt; row.text)).toEqual(["green"]);
+    });
+    expect(reread).toBe(0);
+  });
+});
+</pre>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/routes/threads/data.ts#L270-L310">outline and message routes</a> share settings, not results. The outline keeps previews, but message lookup needs complete text and nested replies. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/threads/timeline.ts#L2091-L2114">getThreadMessage</a> first requests all conversation rows, then searches them:</p>
+<pre>const rows = buildThreadConversationRows(db, thread, {
+  ...options,
+  includeNestedRows: true,
+});
+const index = rows.findIndex((row) =&gt; row.messageSeq === options.seq);</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/threads/timeline.ts#L1918-L1980">synchronous row builder</a> uses the history boundary (zero here), not the selected sequence or context size. SQLite <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/db/src/data/events.ts#L3841-L3853">reuses a prepared statement</a> but executes it again and sorts the result. The builder decodes each row, compacts events, resolves request context and projects the timeline, including pending steers. None of this work depends on the final slice.</p>
+<pre>const decodedRawEvents = rawEventRows.map((row) =&gt;
+  toThreadEventWithMeta(row),
+);
+const decodedEvents = compactThreadTimelineSummaryEvents(decodedRawEvents);</pre>
+<h2>6. Proposed fix</h2><p>Reuse the full conversation rows per connection and thread until history, workspace or display inputs change. Bound both entry and total size; select each window after the cache lookup. Check for same-sequence rewrites and external database commits as well as appends. Oversized results should still be served without being retained.</p>
+<h2>7. Verification</h2>
+<p>I ran the probe again in a second clean detached worktree at the same commit with a separate installation and new SQLite fixture. Only the probe was added. Running <code>pnpm exec turbo run test --filter=@bb/server -- test/services/threads/message-window.test.ts</code> again failed at line 60 with 9 rather than 0. No correction was needed. No linked open pull request was found at investigation time.</p>
+<h2>8. Related issues</h2><p>#10282 describes the cost of an individual lookup. This test isolates repeated work; a cache would not speed the initial projection.</p>
+<h2>9. Appendix</h2>
+<p>The first full build required building the plugin SDK first. The verification checkout used the filtered build above. Both test runs exited 1 with one failed test. The issue and its proposed test were treated as untrusted evidence; the probe uses the repository’s own fixture and statement recorder.</p>
+<pre>git fetch origin
+git rev-parse origin/main
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build
+git worktree add --detach VERIFY 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+# Repeat the install, filtered build and probe in VERIFY.</pre>
+</main></body></html>
