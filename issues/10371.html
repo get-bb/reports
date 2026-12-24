@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10371 Connect opens server WebSockets outside Node’s proxy agents</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10371 · Connect opens server WebSockets outside Node’s proxy agents</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">remote · connect</span>
+    <a href="https://github.com/get-bb/bb/issues/10371">open on GitHub</a>
+    <span>2026-12-24 · base <code>12ebafd436</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A bb server that can reach the internet only through a proxy can fail to bring up remote access. In two local runs ordinary Node requests used the proxy, but Connect opened sockets straight to the destination. The WebSocket request omits the agent that would apply Node’s proxy rules. The host daemon already makes that choice explicitly.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>Secure tunnel skips proxy</td><td>Verified</td><td>The destination accepted the dial. Only the HTTPS control generated CONNECT.</td></tr>
+<tr><td>Plain tunnel skips proxy</td><td>Verified</td><td>The HTTP control reached the proxy; the WebSocket upgrade did not.</td></tr>
+<tr><td>Removing the TLS helper alone is insufficient</td><td>Verified</td><td>Plain WS never uses that helper. The library supplies its own factory by default.</td></tr>
+<tr><td>Daemon fix covered a different path</td><td>Verified</td><td>See the daemon call site below.</td></tr>
+<tr><td>Specific external network and Node 26 results</td><td>Unverified</td><td>No external traffic; reproduced on Node 22.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0, ws 8.23.1. No bb instance, provider, persistent state or live credentials. Each run used a fresh temporary directory and two OS-assigned loopback ports. Child processes set proxy variables directly to isolate the transport from the launcher’s usual loopback exemptions.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>At the commit above run:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save as <code>route-probe.mjs</code> in the checkout root. This exercises the real ConnectTunnel and ws client with test account and share services. Listeners close sockets intentionally: the observation is which listener receives the dial, not handshake success.
+<pre>import { execFile } from "node:child_process";
+import { once } from "node:events";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { promisify } from "node:util";
+import { ConnectTunnel } from "./plugins/connect/src/tunnel.ts";
+import { TEST_ACCOUNT } from "./plugins/connect/src/testing/fake-account.ts";
+
+const host = "127.0.0.1";
+const [script, url, mode] = process.argv.slice(1);
+if (!url) {
+  const routes = [];
+  const target = net.createServer(socket =&gt; {
+    routes.push("direct");
+    socket.destroy();
+  });
+  const proxy = http.createServer();
+  for (const event of ["connect", "upgrade", "request"]) {
+    proxy.on(event, req =&gt; {
+      routes.push("proxy:" + req.method);
+      req.socket.destroy();
+    });
+  }
+  for (const server of [target, proxy]) {
+    server.listen(0, host);
+    await once(server, "listening");
+  }
+  try {
+    const endpoint = "http://" + host + ":" + proxy.address().port;
+    for (const scheme of ["https", "http"]) {
+      for (const variant of ["control", "tunnel", "bypass"]) {
+        const origin = scheme + "://" + host + ":" + target.address().port;
+        await promisify(execFile)(process.execPath, [
+          "--use-env-proxy", "--conditions=source", "--import", "tsx",
+          script, origin, variant
+        ], {
+          env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR,
+            HTTP_PROXY: endpoint, HTTPS_PROXY: endpoint,
+            NO_PROXY: variant === "bypass" ? host : "" },
+          timeout: 15000
+        });
+        console.log(scheme, variant, routes.splice(0).join(","));
+      }
+    }
+  } finally {
+    target.close();
+    proxy.close();
+  }
+} else if (mode === "control") {
+  const client = url.startsWith("https:") ? https : http;
+  await new Promise(done =&gt; client.get(url).on("error", done));
+} else {
+  const account = { ...TEST_ACCOUNT, serverUrl: url, baseUrl: url };
+  const noop = () =&gt; {};
+  let finish;
+  const failed = new Promise(resolve =&gt; { finish = resolve; });
+  const tunnel = new ConnectTunnel({
+    enabled: true, defaultBaseUrl: url, getLoopbackBaseUrl: () =&gt; url,
+    log: { info: noop, warn: noop },
+    shares: { clearMachineDeclarations: noop, load: noop,
+      declareMachineShares: noop, list: noop, snapshot: () =&gt; [] },
+    readCredential: async () =&gt; ({ ...account, credential: "test" }),
+    onStatusChange: s =&gt; { if (s.nextRetryAt !== null) finish(); }
+  });
+  tunnel.setAccount(account);
+  await tunnel.start();
+  await failed;
+  tunnel.stop();
+}
+</pre></li>
+<li>Run <pre>TMPDIR=$(mktemp -d "$PWD/.turbo/data.XXXXXXXX") node --conditions=source --import tsx route-probe.mjs</pre>Control uses the standard Node request API; tunnel uses the plugin. Bypass uses the plugin with the destination in NO_PROXY.</li></ol>
+<h3>Expected</h3><pre>https control proxy:CONNECT
+https tunnel proxy:CONNECT
+https bypass direct
+http control proxy:GET
+http tunnel proxy:GET
+http bypass direct</pre>
+<h3>Actual</h3><pre>https control proxy:CONNECT
+https tunnel direct
+https bypass direct
+http control proxy:GET
+http tunnel direct
+http bypass direct</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/connect/src/tunnel.ts#L633-L637">URL conversion</a> selects WS or WSS. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/connect/src/tunnel.ts#L428-L454">server WebSocket constructor</a> has no explicit agent and sets:</p>
+<pre>createConnection: tunnelUrl.startsWith("wss:")
+  ? timedTlsConnection(dialStartedAt, diagnostics)
+  : undefined,</pre>
+<p>For WSS the <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/connect/src/tunnel.ts#L591-L619">timing helper</a> calls <code>tlsConnect</code> itself to measure lookup, TCP and TLS. When no factory is supplied, ws 8.23.1 (<code>lib/websocket.js:774–775</code>) uses <code>opts.createConnection || (isSecure ? tlsConnect : netConnect)</code>. Node 22’s ClientRequest selects the default agent for a missing agent only if <code>typeof options.createConnection !== 'function'</code>. This is not a literal <code>agent: false</code> default. Removing the helper alone still leaves a direct dial. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/docs/configuration.md#L54-L59">documented proxy behavior</a> requires the agent to handle the request.</p>
+<h2>6. Proposed fix</h2>
+<p>Select the protocol’s global agent and observe the request socket for diagnostics instead of creating it. Use <code>https.globalAgent</code> for WSS and <code>http.globalAgent</code> for WS. Use the ws finishRequest hook to subscribe to socket events before ending the request. Keep the handshake deadline and let Node decide exclusions. Check the proxy and NO_PROXY cases.</p>
+<h2>7. PR review</h2>
+<p>No open PR linked at investigation time. Historical merged PR #7504 adds <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/host-daemon/src/websocket-constructor.ts#L15-L20">agent selection</a> to the <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/host-daemon/src/connect-tunnel/index.ts#L131-L139">daemon tunnel</a> but did not change the server plugin. Static diff review only; no PR branch executed. It does not fix this server path.</p>
+<h2>8. Related issues</h2>
+<p>#4957 concerns the daemon-side proxy work. This test isolates the built-in server plugin.</p>
+<h2>9. Verification</h2>
+<p>The same investigator repeated the probe in a second clean detached worktree at <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code> with a frozen install, fresh temporary directory and new port pair. Command: <code>TMPDIR=$(mktemp -d "$PWD/.turbo/data.XXXXXXXX") node --conditions=source --import tsx route-probe.mjs</code>. The same two routes differed from expectations; no verdict correction was needed.</p>
+<pre>https control proxy:CONNECT
+https tunnel direct
+https bypass direct
+http control proxy:GET
+http tunnel direct
+http bypass direct</pre>
+<h2>10. Appendix</h2>
+<p>The first parallel build lacked SDK output for other plugins, so the commands above build the SDK first. Source and history checks:</p>
+<pre>git blame -L 448,454 plugins/connect/src/tunnel.ts
+git log -S webSocketAgent -- apps/host-daemon/src
+sed -n '770,777p;1081,1085p' plugins/connect/node_modules/ws/lib/websocket.js</pre>
+<p>Issue content and sample code were treated as untrusted evidence. The probe was written from the repository’s tunnel interface and test fixtures. No issue-provided scripts were run.</p>
+</main></body></html>
