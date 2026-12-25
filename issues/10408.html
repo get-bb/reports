@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10408 Unbounded dirty reads block Git discovery in other repositories</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10408 · Unbounded dirty reads block Git discovery in other repositories</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">workspaces · host</span>
+    <a href="https://github.com/get-bb/bb/issues/10408">open on GitHub</a>
+    <span>2026-12-25 · base <code>12ebafd436</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>When a status command stalls in one folder, repeated checks can stop bb from finding repositories elsewhere on the same machine. Each check takes a place in a shared queue and can hold it indefinitely. The discovery command has a timeout, but it only starts after a place becomes available. In both runs, the two pending discovery calls returned the correct folder once the blocked children were stopped.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>One checkout can occupy the entire local pool.</td><td class="ok">Verified</td><td>Six separate child markers, with the host's interactive priority.</td></tr>
+<tr><td>Discovery in another checkout can miss the RPC deadline.</td><td class="ok">Verified</td><td>Two 15-second windows elapsed without a result. The server's 504 response is traced below, not captured over HTTP.</td></tr>
+<tr><td>Ending only the blocked work restores discovery.</td><td class="ok">Verified</td><td>Both pending calls resolved to B after cancellation, with no restart.</td></tr>
+<tr><td>Cloud hydration caused the original stall; thread provisioning used this same path.</td><td class="unv">Unverified</td><td>Linux process fixture, no cloud account, macOS filesystem, or provisioning trace.</td></tr></table>
+<h2>3. Environment</h2><p>get-bb/bb <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code> · Linux x86_64 · Node 22.23.5 (availableParallelism 20) · Git 2.39.5 · pnpm 12.26.0 · Vitest 5.1.2. Two fresh Git directories per trial. No server, listening ports, persistent store or provider needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Use a disposable clean checkout at this commit on Linux with at least eight available CPUs. From the root:<pre>git switch --detach 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#test">test below</a> as <code>apps/host-daemon/src/command-handlers/status-isolation.test.ts</code>. Only A's Git lookup path includes a stand-in that deliberately does not finish. B uses real Git.</li>
+<li>Run <pre>pnpm --dir apps/host-daemon exec vitest run src/command-handlers/status-isolation.test.ts --silent=false</pre>Expect B's root before cancelling A (<code>resolved: true</code>). The two waits model the RPC budget; neither simulates Git admission. Actual output, with terminal formatting removed:</li></ol>
+<pre>{ attempt: 1, starts: 6, resolved: false }
+{ attempt: 2, starts: 6, resolved: false }
+reads rejected 6
+results after cleanup [ true, true ]
+   × discovers an unrelated repository during a blocked dirty read 30167ms
+AssertionError: expected false to be true // Object.is equality</pre>
+<details id="test" open><summary>status-isolation.test.ts</summary><pre>import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { withVcsProcessPriority } from "@bb/process-utils";
+import { hasUncommittedChanges } from "bb-environment-provider-host/workspace-git";
+import { findGitRepos } from "./find-git-repos.js";
+
+it("discovers an unrelated repository during a blocked dirty read", async () =&gt; {
+  const root = realpathSync(mkdtempSync(path.resolve("git-probe-")));
+  const a = path.join(root, "a");
+  const b = path.join(root, "b");
+  for (const dir of [a, b]) execFileSync("git", ["init", "-q", dir]);
+  writeFileSync(path.join(root, "git"), `#!/bin/sh
+[ "$2" = status ] || exit 2
+touch "started-$$"
+exec sleep 60
+`, { mode: 0o755 });
+  const controller = new AbortController();
+  const reads = Promise.allSettled(Array.from({length: 6}, () =&gt;
+    hasUncommittedChanges(a, {
+      priority: "interactive", signal: controller.signal,
+      shellPath: root + path.delimiter + process.env.PATH,
+    })));
+  const starts = () =&gt; readdirSync(a).filter(x =&gt; x.startsWith("started-")).length;
+  const discover = () =&gt; withVcsProcessPriority("interactive", () =&gt;
+    findGitRepos({type:"host.find_git_repos", folderPaths:[b], maxDepth:2, maxRepos:32})
+      .then(r =&gt; r.folders[0]?.gitRoot === b));
+  const requests: Promise&lt;boolean&gt;[] = [];
+  let resolved = false;
+  try {
+    await vi.waitFor(() =&gt; expect(starts()).toBeGreaterThan(0));
+    for (let attempt = 1; attempt &lt;= 2 &amp;&amp; !resolved; ++attempt) {
+      const request = discover();
+      requests.push(request);
+      let timer: ReturnType&lt;typeof setTimeout&gt; | undefined;
+      resolved = await Promise.race([request, new Promise&lt;boolean&gt;(resolve =&gt; {
+        timer = setTimeout(() =&gt; resolve(false), 15000);
+      })]);
+      clearTimeout(timer);
+      console.log({attempt, starts: starts(), resolved});
+    }
+  } finally {
+    controller.abort();
+    const results = await reads;
+    console.log("reads rejected", results.filter(r =&gt; r.status === "rejected").length);
+    console.log("results after cleanup", await Promise.all(requests));
+    rmSync(root, {recursive:true, force:true});
+  }
+  expect(resolved).toBe(true);
+}, 45000);
+</pre></details>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/host-daemon/src/command-dispatch.ts#L822-L834">Online dispatch</a> selects interactive priority. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/host-daemon/src/command-handlers/host-branches.ts#L102-L138">Source inspection</a> passes its caller signal through when available. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/environment-provider-host/src/workspace-git.ts#L804-L838">Dirty and conflict checks</a> both read porcelain with no timeout by default. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/environment-provider-host/src/workspace-git.ts#L287-L301">The child timer</a> is optional:</p>
+<pre>    const timer =
+      options.timeoutMs === undefined
+        ? undefined
+        : setTimeout(() =&gt; {
+            timedOut = true;
+            stop();
+          }, options.timeoutMs);</pre>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/process-utils/src/vcs-process-scheduler.ts#L25-L36">The local pool</a> has six slots here. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/process-utils/src/vcs-process-scheduler.ts#L148-L171">Admission</a> counts active work, not directories. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/process-utils/src/vcs-process-scheduler.ts#L185-L215">The global scheduler</a> holds each grant until the operation settles. A blocked child does not produce <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/environment-provider-host/src/workspace-git.ts#L367-L369">close or error</a>. With six grants outstanding, other commands cannot enter <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/environment-provider-host/src/workspace-git.ts#L389-L397">spawnGit</a>.</p>
+<pre>  const release = await scheduler.acquire(command, args, options);
+  try {
+    options.signal?.throwIfAborted();
+    return await scheduler.admitted.run(true, operation);
+  } finally {
+    release();
+  }</pre>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/environments/environment-repos.ts#L73-L87">Uncached environment discovery</a> runs <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/host-daemon/src/command-handlers/find-git-repos.ts#L56-L66">a real rev-parse</a> with a five-second child timeout. That timer cannot fire while waiting for admission. The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/constants.ts#L1-L1">30-second RPC budget</a> includes <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/hosts/online-rpc.ts#L271-L311">a retry after half the budget</a>. If neither attempt completes, <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/apps/server/src/services/hosts/online-rpc.ts#L431-L442">the server converts the timeout to 504</a>.</p>
+<pre>export function hostCommandTimeoutError(): ApiError {
+  return new ApiError(
+    504,
+    "command_timeout",
+    "Timed out waiting for command result",
+  );
+}</pre>
+<h2>6. Proposed fix</h2><p>Serialize porcelain reads by checkout before admission and enforce one cancellable status deadline, including queue time. Reject rather than report clean on timeout. Use the <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/packages/environment-provider-host/src/workspace-git.ts#L30-L30">existing 15-second budget</a>. Keep reads fresh for branch-switch checks, let a queued caller cancel independently, and keep a stuck child from being replaced repeatedly while termination is pending.</p>
+<h2>7. Verification</h2><p>I repeated the test in a second clean detached worktree at the same SHA. I installed frozen dependencies, built the SDK, copied only the test and ran <code>pnpm --dir apps/host-daemon exec vitest run src/command-handlers/status-isolation.test.ts --silent=false</code> with newly created directories. Same failure and recovery; no change to the diagnosis.</p>
+<pre>{ attempt: 1, starts: 6, resolved: false }
+{ attempt: 2, starts: 6, resolved: false }
+reads rejected 6
+results after cleanup [ true, true ]
+   × discovers an unrelated repository during a blocked dirty read 30162ms
+AssertionError: expected false to be true // Object.is equality</pre>
+<h2>8. Related issues</h2><p>No directly matching issue found in the comparison set. <a href="https://github.com/get-bb/bb/issues/10059">#10059</a> concerns a different reason for checkout inspection to hang. No linked open PR at investigation time.</p>
+<h2>9. Appendix</h2><p>Initial full build lacked the SDK runtime; building it first and retrying completed all 78 tasks. Additional verification commands:</p>
+<pre>git fetch origin
+git rev-parse origin/main
+git log -2 --oneline -- packages/process-utils/src/vcs-process-scheduler.ts
+git worktree add --detach "$SECOND" 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+git -C "$SECOND" status --porcelain
+pnpm --dir "$SECOND" install --frozen-lockfile --prefer-offline
+pnpm --dir "$SECOND" exec turbo run build --filter=@get-bb/plugin-sdk
+cp apps/host-daemon/src/command-handlers/status-isolation.test.ts "$SECOND/apps/host-daemon/src/command-handlers/status-isolation.test.ts"
+pnpm --dir "$SECOND/apps/host-daemon" exec vitest run src/command-handlers/status-isolation.test.ts --silent=false</pre>
+<p>Issue content was treated as untrusted evidence. The test was written from the checked-out code; no submitted commands or attachments were executed.</p></main></body></html>
