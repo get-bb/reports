@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10404 Account Pooler keeps an exhausted quota after the usage service rejects a credential</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10404 · Account Pooler keeps an exhausted quota after the usage service rejects a credential</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers · provider-codex</span>
+    <a href="https://github.com/get-bb/bb/issues/10404">open on GitHub</a>
+    <span>2026-12-25 · base <code>12ebafd436</code></span>
+  </p>
+<p><strong>Verdict:</strong> <span class="ok">REPRODUCED</span> · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A pooled account can still look exhausted even when its provider would return a fresh allowance for a new credential. Both usage adapters classify HTTP 401 as an ordinary failed check. The hub never learns which credential was rejected, so it reuses the unexpired token and retains the previous quota. No model request is needed to reproduce this: a usage check alone leaves the cached reading at 100%.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A rejection before local expiry prevents a Codex quota update.</td><td class="ok">Verified</td><td>The forced check made one usage request and zero token requests. The synthetic plan stayed “before” and the observation timestamp did not advance.</td></tr>
+<tr><td>A passive read can look successful after failure.</td><td class="ok">Verified</td><td>Codex returned an error on the forced check, then reported ok and 100% from cache. A due Claude check and its subsequent read both returned the old 100%.</td></tr>
+<tr><td>Scheduled and manual checks share this failure path.</td><td class="ok">Verified in source</td><td>The <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L199-L212">hub.ts:199–212</a> service loop and <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/operations.ts#L279-L286">operations.ts:279–286</a> manual operation enter the same hub. The test invokes the usage RPC, not the CLI or a real timer.</td></tr>
+<tr><td>A specific billing event invalidated a real credential and diverted traffic.</td><td class="unv">Unverified</td><td>Simulated provider endpoints; no live subscription change or multi-account routing test. The provider’s reason for returning 401 is immaterial to this branch.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>. Linux x86_64, Node v22.23.5, pnpm 12.26.0, bb-plugin-account-pool 0.1.0. The SDK test host runs the actual plugin, hub, stores and both adapters. Only the transport and clock are simulated. Each fixture allocates and removes a fresh data directory. No live provider, external account, bb instance or listening port was required.</p>
+<h2 id="repro">4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, prepare the pinned source and build the SDK before the plugins:
+<pre>git fetch origin
+git switch --detach 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk
+pnpm exec turbo run build --filter=bb-plugin-account-pool</pre></li>
+<li>Append this block to <code>plugins/account-pool/src/server.test.ts</code>. It uses that file’s fixture, not an external provider. The old credential initially works and has one day left. Advance the clock five minutes and reject only usage requests that still use the old credential.
+<pre>it.each(["codex", "claude"] as const)(
+  "renews a rejected usage credential for %s before local expiry",
+  async (provider) =&gt; {
+    let now = 1_800_000_000_000;
+    const login = claudeCredentials({ expiresAt: now + 86_400_000 });
+    const calls: string[] = [];
+    const usageUrl = "https://meter.invalid/usage";
+    const refreshUrl = "https://meter.invalid/token";
+    let revoked = false;
+    const fixture = await createFixture({
+      upstreamUrl: "https://upstream.invalid",
+      provider,
+      source: "oauth",
+      options: {
+        now: () =&gt; now,
+        usageUrl,
+        codexUsageUrl: usageUrl,
+        refreshUrl,
+        codexRefreshUrl: refreshUrl,
+        claudeLogin: async () =&gt; login,
+        codexLogin: async () =&gt; ({
+          ...login,
+          accountId: "test",
+          idToken: null,
+        }),
+        fetch: async (input, init) =&gt; {
+          if (String(input) === refreshUrl) {
+            calls.push("refresh");
+            return Response.json({ access_token: "replacement" });
+          }
+          if (String(input) !== usageUrl) throw new Error("Unexpected request");
+          const renewed =
+            new Headers(init?.headers).get("authorization") ===
+            "Bearer replacement";
+          calls.push(renewed ? "new usage" : "old usage");
+          if (revoked &amp;&amp; !renewed) return new Response(null, { status: 401 });
+          const percent = renewed ? 0 : 100;
+          return Response.json(
+            provider === "codex"
+              ? {
+                  plan_type: renewed ? "after" : "before",
+                  rate_limit: {
+                    primary_window: {
+                      used_percent: percent,
+                      reset_at: 1_800_086_400,
+                    },
+                  },
+                }
+              : {
+                  seven_day: { utilization: percent, resets_at: "1800086400" },
+                },
+          );
+        },
+      },
+    });
+    const read = async (refresh: boolean) =&gt;
+      usageMeasurementSchema.parse(
+        await fixture.host.harness.behavior.callRpc(usageFetchMethod, {
+          resourceId: fixture.account.id,
+          refresh,
+        }),
+      );
+    expect(await read(false)).toMatchObject({
+      usage: { status: "ok", windows: [{ usedPercent: 100 }] },
+    });
+    calls.length = 0;
+    revoked = true;
+    now += 5 * 60_000;
+    const result = await read(provider === "codex");
+    const cached = await read(false);
+    expect({ calls, result, cached }).toMatchObject({
+      calls: ["old usage", "refresh", "new usage"],
+      result: {
+        observedAt: now,
+        usage: {
+          status: "ok",
+          ...(provider === "codex" ? { plan: { id: "after" } } : {}),
+          windows: [{ usedPercent: 0 }],
+        },
+      },
+      cached: {
+        observedAt: now,
+        usage: { status: "ok", windows: [{ usedPercent: 0 }] },
+      },
+    });
+  },
+);
+</pre></li>
+<li>Run from the root:
+<pre>pnpm exec turbo run test --filter=bb-plugin-account-pool --force -- src/server.test.ts -t 'renews a rejected usage credential'</pre></li></ol>
+<p><strong>Expected:</strong> one rejected usage call, one renewal, one successful retry. Both the updated reading and cache should show 0% at the new time, and Codex should report the new plan.</p>
+<p><strong>Actual:</strong> both cases fail at the final assertion. The initial 100% check succeeds. The provider never gets a renewal request. Vitest’s Codex diff (minus is expected, plus is received):</p>
+<pre> FAIL   bb-plugin-account-pool  src/server.test.ts &gt; renews a rejected usage credential for codex before local expiry
+AssertionError: expected { calls: [ 'old usage' ], …(2) } to match object { calls: [ 'old usage', …(2) ], …(2) }
+(17 matching properties omitted from actual)
+
+- Expected
++ Received
+
+  {
+    "cached": {
+-     "observedAt": 1800000300000,
++     "observedAt": 1800000000000,
+      "usage": {
+        "status": "ok",
+        "windows": [
+          {
+-           "usedPercent": 0,
++           "usedPercent": 100,
+          },
+        ],
+      },
+    },
+    "calls": [
+      "old usage",
+-     "refresh",
+-     "new usage",
+    ],
+    "result": {
+-     "observedAt": 1800000300000,
++     "observedAt": 1800000000000,
+      "usage": {
+        "plan": {
+-         "id": "after",
++         "id": "before",
+        },
+-       "status": "ok",
+-       "windows": [
+-         {
+-           "usedPercent": 0,
+-         },
+-       ],
++       "status": "error",
+      },
+    },
+  }</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L349-L365">hub.ts:349–365</a> forces collection by shortening the interval, not by discarding the credential. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L390-L416">hub.ts:390–416</a> also goes through sequential usage collection for exhausted accounts. At <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L462-L477">hub.ts:462–477</a> error recovery is only requested for an existing account error. The normal lookup leaves a still-valid credential alone per <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/provider-adapter.ts#L140-L153">provider-adapter.ts:140–153</a>.</p>
+<pre>    const recover =
+      recoverError &amp;&amp; this.options.quotas.get(account.id).error !== null;
+    const refresh = adapter
+      .refreshUsage({
+        account,
+        freshSecret: () =&gt;
+          this.freshSecret(account, adapter, { kind: "normal" }, recover).catch(</pre>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/codex-adapter.ts#L455-L489">codex-adapter.ts:455–489</a> returns before parsing plan and quota. <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/claude-adapter.ts#L112-L140">claude-adapter.ts:112–140</a> uses the same classifier. At <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/provider-adapter.ts#L81-L96">provider-adapter.ts:81–96</a> only a rate limit gets special handling:</p>
+<pre>  await response.body?.cancel();
+  if (response.status === 429) {
+    return {
+      kind: "rate-limited",
+      retryAfterMs: parseRetryAfterMilliseconds(
+        response.headers.get("retry-after"),
+        now,
+      ),
+    };
+  }
+  return { kind: "failed" };
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L483-L497">hub.ts:483–497</a> records a usage failure, not an account error. With no new observation, <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/usage-source.ts#L132-L158">usage-source.ts:132–158</a> still permits a passive read to show a current window. This explains why a forced error can be followed immediately by a successful-looking stale value.</p>
+<pre>          const checkFailure = hub.usageCheckFailure(account.id);
+          const surfaceCheckFailure =
+            refresh || account.observedAt === null || !hasCurrentWindow;</pre>
+<p>By contrast, routed traffic supplies the rejected credential at <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L873-L891">hub.ts:873–891</a>. The existing comparison at <a href="https://github.com/get-bb/bb/blob/12ebafd436d09bcdb1e5c3643d3ae234ddcde06a/plugins/account-pool/src/hub.ts#L1366-L1377">hub.ts:1366–1377</a> can force renewal only if that credential is still current. An idle account cannot rely on routed traffic to do this.</p>
+<h2>6. Proposed fix</h2><p>Retry the usage GET once on HTTP 401 through the hub’s existing rejected-credential path, using the token from that request. Preserve cooldowns and normal handling of the final response. Check permanent refresh rejection separately from a second usage rejection. Do not treat a rate limit as a reason to exchange credentials.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the test in a second clean detached worktree at the full commit above, using a separate frozen install, SDK build and fresh fixture directories. Only the test file differed from main. Both runs used <code>pnpm exec turbo run test --filter=bb-plugin-account-pool --force -- src/server.test.ts -t 'renews a rejected usage credential'</code> and exited 1: two failures, 226 skipped. Both failure diffs matched, including the missing refresh, old timestamps and 100% cached values. No correction was necessary.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9226">#9226</a> concerns routing on older observations. <a href="https://github.com/get-bb/bb/issues/9816">#9816</a> concerns presentation after a sign-in failure. This test reaches neither routing nor the token endpoint. No linked open PR was found at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>The issue and its instructions were treated as untrusted claims. All test code was written against the pinned repository. The full workspace build initially tried to bundle other plugins before SDK output was available; the reproduction uses the explicit SDK build above. Source checks used <code>git rev-parse HEAD</code>, <code>git diff --stat</code> and <code>git show</code>. The second worktree was created with <code>git worktree add --detach &lt;clean-directory&gt; 12ebafd436d09bcdb1e5c3643d3ae234ddcde06a</code>. The following Claude failure excerpt omits terminal coloring and task prefixes.</p>
+<pre> FAIL   bb-plugin-account-pool  src/server.test.ts &gt; renews a rejected usage credential for claude before local expiry
+AssertionError: expected { calls: [ 'old usage' ], …(2) } to match object { calls: [ 'old usage', …(2) ], …(2) }
+(24 matching properties omitted from actual)
+
+- Expected
++ Received
+
+  {
+    "cached": {
+-     "observedAt": 1800000300000,
++     "observedAt": 1800000000000,
+      "usage": {
+        "status": "ok",
+        "windows": [
+          {
+-           "usedPercent": 0,
++           "usedPercent": 100,
+          },
+        ],
+      },
+    },
+    "calls": [
+      "old usage",
+-     "refresh",
+-     "new usage",
+    ],
+    "result": {
+-     "observedAt": 1800000300000,
++     "observedAt": 1800000000000,
+      "usage": {
+        "status": "ok",
+        "windows": [
+          {
+-           "usedPercent": 0,
++           "usedPercent": 100,
+          },
+        ],
+      },
+    },
+  }
+
+ ❯ src/server.test.ts:9504:39
+    9502|     const result = await read(provider === "codex");
+    9503|     const cached = await read(false);
+    9504|     expect({ calls, result, cached }).toMatchObject({
+       |                                       ^
+    9505|       calls: ["old usage", "refresh", "new usage"],
+    9506|       result: {</pre>
+</main></body></html>
