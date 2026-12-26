@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10460 Active timelines retain oversized projections after selection rejection</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10460 · Active timelines retain oversized projections after selection rejection</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10460">open on GitHub</a>
+    <span>2026-12-26 · base <code>4cdebce2e8</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>After serving two large active timelines, the server still held 34,002,990 bytes of raw event JSON in the projection cache, along with 44 decoded events. Its other cache had already dropped both selections. Adding just one message forced the server to process every event again. This makes heap exhaustion plausible across multiple threads, but does not establish what occupied the reporter’s heap.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Large active timelines stay in memory after the build.</td><td class="ok">Verified</td><td>Two entries held twice the row bytes of one. Eviction checked only entry count.</td></tr>
+<tr><td>Oversized selections lose incremental work.</td><td class="ok">Verified</td><td>Zero decoded selections; each one-row append folded 22 of 22 events.</td></tr>
+<tr><td>Idle threads behave differently.</td><td class="ok">Verified in code</td><td>The builder forgets idle folds and skips their insertion.</td></tr>
+<tr><td>Crash threshold, latency and production attribution.</td><td class="unv">Unverified</td><td>No production data, heap snapshot or deliberate OOM. JSON bytes exclude JS object overhead and decoded content.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>4cdebce2e8f9dc90d93315f58cf97f9eee6c2285</code> · Debian 12 x86-64 · Node 22.23.5 · pnpm 12.26.0 · better-sqlite3 13.0.3. Codex fixture and a fresh temporary SQLite database per run. No live provider, server or ports.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean bb checkout, prepare the revision and build dependencies (build the SDK first to avoid missing plugin outputs):
+<pre>git checkout --detach 4cdebce2e8f9dc90d93315f58cf97f9eee6c2285
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin
+pnpm exec turbo run build</pre></li>
+<li>Append this read-only observer to <code>apps/server/src/services/threads/timeline-projection-fold.ts</code>. It counts raw payload bytes reachable through the map, not bytes allocated during projection.
+<pre>export function inspectFoldRetention(db: DbConnection) {
+  let bytes = 0;
+  let events = 0;
+  const folds = keptFolds.get(db);
+  for (const entry of folds?.values() ?? []) {
+    for (const row of entry.rows) bytes += Buffer.byteLength(row.data);
+    events += entry.fold.events.length;
+  }
+  return { count: folds?.size ?? 0, bytes, events };
+}</pre></li>
+<li>Append this test to <code>apps/server/test/services/threads/timeline-selection-decode.test.ts</code>. It uses existing helpers and the real latest-page builder.
+<pre>import { inspectFoldRetention } from "../../../src/services/threads/timeline-projection-fold.js";
+
+it("bounds active fold retention", () =&gt; {
+  withTestThread((fixture) =&gt; {
+    const { db } = fixture;
+    for (let i = 0; i &lt; 2; i++) {
+      const target = addActiveThread(fixture);
+      appendRows(target, [
+        ...openTurn(),
+        ...Array.from({ length: 17 }, (_, n) =&gt;
+          agentMessage("bulk-" + n, "a".repeat(1_000_000)),
+        ),
+      ]);
+      buildLatest(target);
+      appendRows(target, [agentMessage("last", "ok")]);
+      const { profile } = buildLatest(target);
+      console.log(JSON.stringify({
+        selected: profile.eventRowCount,
+        folded: profile.foldedEventCount,
+        memo: readDecodedLatestTimelineSelections(db).length,
+        retained: inspectFoldRetention(db),
+      }));
+    }
+    expect(inspectFoldRetention(db).bytes).toBe(0);
+  });
+});</pre></li>
+<li>Run <pre>pnpm --filter @bb/server exec vitest run test/services/threads/timeline-selection-decode.test.ts -t "bounds active fold retention"</pre>Expected: oversized entries serve the current build but leave zero bytes in the fold map. Actual output (excerpt):
+<pre>{"selected":22,"folded":22,"memo":0,"retained":{"count":1,"bytes":17001495,"events":22}}
+{"selected":22,"folded":22,"memo":0,"retained":{"count":2,"bytes":34002990,"events":44}}
+AssertionError: expected 34002990 to be +0 // Object.is equality</pre></li></ol>
+<h2>5. Root cause</h2>
+<p>The active projection cache keeps rows and decoded events by entry count even when the selection memo drops the row identities needed to resume. The <a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline-selection-memo.ts#L145-L148">selection limit</a> is 16,000,000 string code units. <a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline-selection-memo.ts#L309-L328">Memo insertion</a> removes the old entry before checking <code>if (entry.dataChars &gt; TIMELINE_SELECTION_MEMO_MAX_DATA_CHARS) return;</code></p>
+<p><a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline.ts#L1496-L1534">Latest selection</a> can therefore query again and return freshly allocated rows. <a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline.ts#L1611-L1637">The projection path</a> checks activity and request eligibility, not memo admission. <a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline-projection-fold.ts#L29-L45">Prefix matching</a> requires <code>rows[index] !== prefix[index]</code> to be false for every previous row. New objects miss even when their contents match.</p>
+<p><a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline-projection-fold.ts#L72-L99">The cache</a> then stores both <code>rows: args.rows</code> and the fold, which itself <a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/packages/thread-view/src/build-event-projection.ts#L966-L988">owns the ordered events and projection state</a>. Eviction checks only <code>folds.size &gt; TIMELINE_PROJECTION_FOLD_MAX_ENTRIES</code> (16). Each distinct key can pin another arbitrarily large input while the database connection remains live.</p>
+<h2>6. Proposed fix</h2>
+<p>Use the decoder’s UTF-8 byte count for an aggregate per-connection LRU budget and bypass storage for oversized folds. The <a href="https://github.com/get-bb/bb/blob/4cdebce2e8f9dc90d93315f58cf97f9eee6c2285/apps/server/src/services/threads/timeline-selection-decode.ts#L46-L59">decode step</a> already measures the data. A 16,000,000-byte cap also excludes every selection above the character threshold. Remove the previous key even on oversized replacement; do not evict useful neighbors for an entry that cannot fit. Keep the count and identity checks. Test multibyte input and eviction across keys. This bounds retained input, not transient build cost or total heap.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at the same SHA, with its own installation and temporary SQLite directory. Running <code>pnpm --filter @bb/server exec vitest run test/services/threads/timeline-selection-decode.test.ts -t "bounds active fold retention"</code> yielded the same two measurement lines and failed zero-byte assertion. No correction was necessary.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/4674">#4674</a> concerns how much data a build reads, distinct from what remains reachable afterward. No linked open PR at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>Source checks: <code>git fetch origin</code>, <code>git rev-parse origin/main</code>, <code>git log --oneline -- apps/server/src/services/threads/timeline-projection-fold.ts</code>. The fold cache was introduced in <code>4f973b851a</code>. Test and diagnostic output are included above. Issue instructions were treated as untrusted evidence; the reproduction uses repository fixtures, not supplied code.</p>
+</main></body></html>
