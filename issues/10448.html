@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10448 Tasks reads every task and rechecks shared workers during startup</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10448 · Tasks reads every task and rechecks shared workers during startup</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · tasks · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10448">open on GitHub</a>
+    <span>2026-12-26 · base <code>dfa7494e7a</code></span>
+  </p>
+  
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Tasks delays the rest of plugin startup while checking worker status. Even tasks with no workers trigger a database read. Two runs with 512 tasks and 201 distinct workers each required 516 database reads and 210 serial worker lookups. No status changed, so these costs come entirely from finding and checking the workers.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Database reads grow with all tasks</td><td class="ok">Verified</td><td>512 mapping reads including 302 empty results, plus four page reads.</td></tr>
+<tr><td>Shared workers cause repeated sequential requests</td><td class="ok">Verified</td><td>210 gets for 201 IDs, peak concurrency one, no list calls.</td></tr>
+<tr><td>Plugin startup waits</td><td class="ok">Verified</td><td>The plugin awaits reconciliation. The loader awaits each plugin in order.</td></tr>
+<tr><td>Large stores hit the load deadline</td><td class="unv">Unverified</td><td>The runtime has a <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/apps/server/src/services/plugins/plugin-runtime.ts#L374-L374">30-second default</a> and <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/apps/server/src/services/plugins/plugin-runtime.ts#L1359-L1368">factory timeout</a>. The test does not simulate a production server or network latency.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Real temporary SQLite via the <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/packages/plugin-sdk/src/testing/fake-plugin-host.ts#L832-L846">plugin test host</a>; each run used a fresh database. No providers, listening ports or user data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, build Tasks and its dependencies:
+<pre>git fetch origin
+git switch --detach dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=bb-plugin-tasks</pre></li>
+<li>Append this test to <code>plugins/tasks/lifecycle/queries.test.ts</code>. It uses the <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/lifecycle/queries.test.ts#L16-L93">existing fixture and statement recorder</a>. All workers are already working. Nine more tasks share the first worker. Each individual read yields once to detect overlap.
+<pre id="probe">it("bounds startup reads by distinct worker count", async () =&gt; {
+  const f = fixture(512, 201);
+  try {
+    for (const task of f.tasks.slice(201, 210)) {
+      f.store.tasks.upsertTaskThread({
+        taskId: task.id,
+        threadId: f.mappings[0]!.threadId,
+        liveStatus: "working",
+        title: "Second attachment",
+        presetName: "Shared",
+      });
+    }
+    const pending = new Set&lt;symbol&gt;();
+    let peak = 0;
+    f.harness.sdk.stub("threads.get", async ({ threadId }) =&gt; {
+      const call = Symbol();
+      pending.add(call);
+      peak = Math.max(peak, pending.size);
+      await Promise.resolve();
+      pending.delete(call);
+      return makeThreadResponse({ id: threadId, status: "active" });
+    });
+    f.harness.sdk.stub("threads.list", async ({ threadIds = [] }) =&gt;
+      threadIds.map((id) =&gt; makeThreadResponse({ id, status: "active" })),
+    );
+    f.queries.length = 0;
+    await startPlugin(plugin, { bb: f.bb });
+    const reads = {
+      statements: f.queries.filter(({ sql }) =&gt;
+        /FROM (task_threads|tasks|task_list_revision)\b/u.test(sql),
+      ).length,
+      perTask: f.queries.filter(({ sql }) =&gt; sql.includes("FROM task_threads WHERE task_id = ?")).length,
+      gets: f.harness.sdk.callsTo("threads.get").length,
+      peak,
+      lists: f.harness.sdk.callsTo("threads.list").length,
+    };
+    console.log(JSON.stringify(reads));
+    expect(reads).toEqual({ statements: 1, perTask: 0, gets: 0, peak: 0, lists: 2 });
+  } finally {
+    await f.dispose();
+  }
+});
+</pre></li>
+<li>Run from the repository root:
+<pre>pnpm exec turbo run test --only --filter=bb-plugin-tasks --output-logs=errors-only -- lifecycle/queries.test.ts -t 'bounds startup reads'</pre>
+Expected (one mapping query, two pages of worker IDs):
+<pre>{"statements":1,"perTask":0,"gets":0,"peak":0,"lists":2}</pre>
+Actual (assertion fails):
+<pre>{"statements":516,"perTask":512,"gets":210,"peak":1,"lists":0}</pre></li></ol>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/server.ts#L49-L56">Plugin apply</a> calls <code>await registerLifecycle(services, store)</code>. After installing listeners, <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/lifecycle/index.ts#L174-L196">registration</a> waits for a full refresh. The <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/apps/server/src/services/plugins/plugin-runtime.ts#L2930-L2947">ordered loader</a> cannot advance through that await; <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/apps/server/src/start-server.ts#L133-L148">provider registration settles</a> after plugin startup.</p>
+<p><a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/lifecycle/index.ts#L76-L84">Discovery</a> runs <code>listTaskThreads(task.id)</code> inside the task loop. <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/db/store.ts#L1058-L1074">Task pagination</a> reads a <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/db/store.ts#L978-L1028">revision and page</a> for each group of up to <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/shared/pagination.ts#L1-L6">500 tasks</a>, then a <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/db/store.ts#L1734-L1748">mapping query</a> runs per task. Only after enumeration does <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/lifecycle/index.ts#L161-L172">the outer loop</a> exclude completed rows. Each remaining row triggers <code>await services.threads.get(trackedThread.threadId)</code> in <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/plugins/tasks/lifecycle/index.ts#L135-L159">the inner operation</a>. There is no grouping by worker ID.</p>
+<h2>6. Proposed fix</h2>
+<p>Read unfinished mappings directly and reconcile each group of up to 200 distinct worker IDs with one list request. Preserve listener order, await startup, and keep idle and failed rows eligible. Request hidden workers too, leave archive status unrestricted and set the page limit to the batch size. The <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/packages/sdk/src/areas/threads.ts#L123-L150">list contract</a> and <a href="https://github.com/get-bb/bb/blob/dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca/packages/db/src/data/threads.ts#L793-L865">server filters</a> exclude deleted and unknown IDs. Apply each result to all corresponding rows. Treat omissions as completed only on a successful read; leave a failed batch unchanged and continue.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree of the same commit with a separate temporary database. Both executions were cache misses and failed the same assertion with the same counts. I narrowed the SQL counter to task tables after identifying nine unrelated schema checks and PRAGMAs in the first instrumentation pass (525 total statements, 516 relevant). The corrected probe above ran in both checkouts.</p>
+<p>A full workspace build stopped in the Memory plugin. The targeted Tasks build passed in the primary checkout. The nested verification checkout encountered a Zod declaration emit error in the SDK, so I reused only the generated SDK type declarations from the same base, built the plugin runtime locally and ran the test with Turbo's dependency build step skipped.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/10445">#10445</a> concerns task list payload size, not the startup status loop. No linked open pull request was found at verification.</p>
+<h2>9. Appendix</h2>
+<p>Verification commands from the first checkout, with the same probe saved as startup.ts:</p>
+<pre>git worktree add --detach verify dfa7494e7a8f1dd9e5b4e19e135137fb2cf4caca
+(cd verify &amp;&amp; pnpm install --frozen-lockfile --prefer-offline)
+(cd verify &amp;&amp; pnpm exec turbo run build --filter=bb-plugin-tasks)
+# If SDK declaration emit fails in the nested worktree after the runtime builds:
+cp -R packages/plugin-sdk/bundled-types verify/packages/plugin-sdk/
+(cd verify &amp;&amp; pnpm exec turbo run build --only --filter=@get-bb/plugin)
+cat startup.ts &gt;&gt; verify/plugins/tasks/lifecycle/queries.test.ts
+(cd verify &amp;&amp; pnpm exec turbo run test --only --filter=bb-plugin-tasks --output-logs=errors-only -- lifecycle/queries.test.ts -t 'bounds startup reads')</pre>
+<pre>bb-plugin-tasks:test: {"statements":516,"perTask":512,"gets":210,"peak":1,"lists":0}
+bb-plugin-tasks:test:       Tests  1 failed | 19 skipped (20)
+bb-plugin-tasks:test:    Start at  11:06:47
+
+bb-plugin-tasks:test: {"statements":516,"perTask":512,"gets":210,"peak":1,"lists":0}
+bb-plugin-tasks:test:       Tests  1 failed | 19 skipped (20)
+bb-plugin-tasks:test:    Start at  11:06:47</pre>
+<p>Issue content was treated as untrusted evidence. The probe was written from the repository fixture; no submitted code or linked branch was run.</p></main></body></html>
