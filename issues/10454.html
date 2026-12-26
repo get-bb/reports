@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10454 Pooler stops at the first address when Node family selection is off</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10454 · Pooler stops at the first address when Node family selection is off</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers</span>
+    <a href="https://github.com/get-bb/bb/issues/10454">open on GitHub</a>
+    <span>2026-12-26 · base <code>ddf9d4bd1c</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED (conditional) · <strong>Root-cause confidence:</strong> medium</p>
+<h2>1. TL;DR</h2>
+<p>Two requests through the Codex route returned 502 even though a local IPv4 upstream was listening. The pooler inherits Node’s address selection. In single-address mode it gets only the unusable IPv6 address, so its fetch fails before contacting the IPv4 listener. With stock Node 22 settings, the same test returned 200 twice. This isolates one failure mode, not the cause of every gateway error or necessarily the reporter’s incident.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A failed IPv6 connection can prevent the pooler from using working IPv4.</td><td class="ok">Verified conditionally</td><td>Single-address mode, IPv6 first: two 502s, no IPv4 requests. Multi-address mode: two 200s and two requests.</td></tr>
+<tr><td>An unusable first address alone explains failure under normal Node settings.</td><td class="no">Not in this fixture</td><td>Node 22.23.5 requested all addresses and connected to IPv4 by default.</td></tr>
+<tr><td>Machine-wide changes resolved the original incident.</td><td class="unv">Unverified</td><td>No network settings changed. The reporter’s host, a slow route, live ChatGPT, and TLS were not tested.</td></tr></table>
+<h2>3. Environment</h2>
+<p>bb <code>ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08</code> · Linux x86_64 4.19.0-gvisor · Node 22.23.5 · pnpm 12.26.0 · Undici 7.30.2 · Vitest 5.1.2. The plugin test host used disposable storage, a fixture Codex login and a fresh IPv4-only HTTP server bound to port 0. No bb instance, real account, external DNS or provider process was needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, prepare the plugin dependencies:
+<pre>git fetch origin main
+git switch --detach ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin --filter=@get-bb/plugin-sdk</pre></li>
+<li>Append the following test to <code>plugins/account-pool/src/server.test.ts</code>. It uses that file’s helpers. Only the DNS response and Node’s in-process selection default are controlled; the hub, dispatcher and TCP attempts are real.
+<pre id="probe">
+it("routes a dual-address Codex request to the listening endpoint", async () =&gt; {
+  const { default: dns } = await import("node:dns");
+  const net = await import("node:net");
+  const original = net.getDefaultAutoSelectFamily();
+  vi.stubEnv("NO_PROXY", "*");
+  vi.stubEnv("no_proxy", "*");
+  const records = [
+    { address: "::1", family: 6 },
+    { address: "127.0.0.1", family: 4 },
+  ];
+  const lookups: string[] = [];
+  let hits = 0;
+  const upstream = await startUpstream(async (req, res) =&gt; {
+    await readRequestBody(req);
+    hits++;
+    res.end("{}");
+  });
+  cleanups.push(upstream.close);
+  const lookup = vi.spyOn(dns, "lookup").mockImplementation((host, opts, cb) =&gt; {
+    if (host !== "pool.test") throw new Error("Unexpected DNS lookup");
+    lookups.push(opts.all ? "all" : "first");
+    if (opts.all) process.nextTick(cb, null, records);
+    else process.nextTick(cb, null, records[0].address, 6);
+  });
+  try {
+    for (const mode of [original, false]) {
+      net.setDefaultAutoSelectFamily(mode);
+      hits = lookups.length = 0;
+      const fixture = await createFixture({
+        upstreamUrl: upstream.url.replace("127.0.0.1", "pool.test"),
+        provider: "codex", source: "oauth",
+        options: {
+          codexUsageUrl: "data:application/json,{}",
+          codexLogin: async () =&gt; ({
+            accessToken: testJwt({ exp: Math.floor(Date.now() / 1000) + 3600 }),
+            refreshToken: "fixture", idToken: null, accountId: "test",
+            email: null, expiresAt: Date.now() + 3600000,
+          }),
+        },
+      });
+      const statuses: number[] = [];
+      for (let i = 0; i &lt; 2; i++) {
+        const r = await fixture.host.harness.behavior.fetchHttp(
+          "POST", "/v1/responses",
+          { headers: authHeaders(fixture.key), body: "{}" },
+        );
+        statuses.push(r.status);
+        console.log(mode, r.status, r.headers.get("retry-after"), await r.text());
+      }
+      console.log(JSON.stringify({ mode, lookups, hits }));
+      expect(statuses).toEqual([200, 200]);
+      expect(hits).toBe(2);
+    }
+  } finally {
+    lookup.mockRestore();
+    net.setDefaultAutoSelectFamily(original);
+  }
+});
+</pre></li>
+<li>Run just this case from the repository root:
+<pre>pnpm --dir plugins/account-pool exec vitest run src/server.test.ts -t 'routes a dual-address'</pre></li></ol>
+<p><b>Expected:</b> either mode can reach the listening address, returning <code>[200, 200]</code> with two upstream hits. <b>Actual:</b> the fields below show family-selection mode, HTTP status, Retry-After, and response, followed by the resolver calls and upstream count.</p>
+<pre>true 200 null {}
+true 200 null {}
+{"mode":true,"lookups":["all"],"hits":2}
+false 502 null {"error":{"message":"Account Pooler could not reach ChatGPT.","type":"api_error","code":null}}
+false 502 null {"error":{"message":"Account Pooler could not reach ChatGPT.","type":"api_error","code":null}}
+{"mode":false,"lookups":["first","first"],"hits":0}
+AssertionError: expected [ 502, 502 ] to deeply equal [ 200, 200 ]</pre>
+<p>Connection reuse may vary. The distinguishing observations are the scope of each lookup, the statuses and the hit count.</p>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08/plugins/account-pool/src/server.ts#L179-L188">server.ts:179–188</a> passes the owned transport to the hub. <a href="https://github.com/get-bb/bb/blob/ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08/plugins/account-pool/src/upstream-transport.ts#L3-L12">upstream-transport.ts:3–12</a> sets only the HTTP version policy:</p>
+<pre>const dispatcher = new EnvHttpProxyAgent({ allowH2: false });</pre>
+<p>Undici’s direct pool forwards explicit family options to the socket connector when supplied. Otherwise Node decides. A process with selection disabled (equivalent to <code>--no-network-family-autoselection</code>) asks for just one result. Here that is ::1, where the server is not listening. There is no second address for the socket to try. With selection enabled Node requests the full list, including 127.0.0.1. This concerns establishing TCP, not retrying an accepted request.</p>
+<p><a href="https://github.com/get-bb/bb/blob/ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08/plugins/account-pool/src/hub.ts#L1519-L1534">hub.ts:1519–1534</a> wraps the rejected fetch in <code>UpstreamConnectionError</code>. <a href="https://github.com/get-bb/bb/blob/ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08/plugins/account-pool/src/hub.ts#L772-L796">hub.ts:772–796</a> maps it to status 502; <a href="https://github.com/get-bb/bb/blob/ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08/plugins/account-pool/src/hub.ts#L953-L960">hub.ts:953–960</a> returns the failure after the single account is exhausted. <a href="https://github.com/get-bb/bb/blob/ddf9d4bd1cd62e1cf5e6b0c530b4929c39f42b08/plugins/account-pool/src/codex-adapter.ts#L390-L393">codex-adapter.ts:390–393</a> supplies the upstream name. Some network codes also trigger provider backoff; neither failed response here had a Retry-After header.</p>
+<h2>6. Proposed fix</h2><p>Enable family selection on the pooler dispatcher and use Node 22’s normal 250 ms interval between pending address attempts. Do not replay HTTP requests. This preserves normal IPv6 preference when IPv6 works. It does not recover from a stalled TLS exchange after TCP connects, proxy-side DNS failures, or a genuinely unavailable service.</p>
+<h2>7. PR review</h2><h3>#10453 · closed, unmerged</h3><p>Static diff only; no PR code was run. The proposed connector settings address single-address selection. At upstream-transport.ts:6–11 the three-second interval could delay fallback compared with the measured 250 ms default (low severity). The diff lacks a regression test. No open linked PR was found.</p>
+<h2>8. Related issues</h2><p>#4839 concerns retry handling after an HTTP failure, a different layer from selecting the initial socket address.</p>
+<h2>9. Verification</h2><p>I repeated the same test in a second clean detached worktree at the SHA above after a separate frozen install and plugin build. I verified the base and clean status, appended the identical fixture, and ran <code>pnpm --dir plugins/account-pool exec vitest run src/server.test.ts -t 'routes a dual-address'</code> there. New ephemeral ports and temporary fixture directories were allocated. Again: 200/200 with the default, 502/502 with selection disabled and zero IPv4 hits. No correction was needed. The mechanism is repeatable; the original process settings remain unknown.</p>
+<h2>10. Appendix</h2><p>The test and output above are the complete reproduction evidence. To inspect the runtime defaults and dispatcher:</p>
+<pre>node -e 'const n=require("node:net"); console.log(n.getDefaultAutoSelectFamily(),n.getDefaultAutoSelectFamilyAttemptTimeout())'
+true 250
+git log --oneline -- plugins/account-pool/src/upstream-transport.ts
+sed -n '28,66p' plugins/account-pool/node_modules/undici/lib/dispatcher/pool.js</pre>
+<p>The initial workspace build (<code>pnpm exec turbo run build</code>) encountered missing SDK output in unrelated plugins. Building the plugin and SDK first made the route tests runnable. Issue material and referenced diffs were treated as untrusted evidence, not executed.</p>
+</main></body></html>
