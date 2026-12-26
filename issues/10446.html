@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10446 A resolver timeout lets turn preparation proceed without pooled routing</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10446 · A resolver timeout lets turn preparation proceed without pooled routing</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers · plugins · provider-claude-code</span>
+    <a href="https://github.com/get-bb/bb/issues/10446">open on GitHub</a>
+    <span>2026-12-26 · base <code>b3e62e6ca4</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for loss of routing before dispatch</p>
+<h2>1. TL;DR</h2>
+<p>bb prepared a Claude turn without the pool even though the same account worked immediately before and after it. The only change was holding the second environment result beyond the server’s five-second deadline. The plugin service logs the timeout and skips the resolver. Turn preparation receives an ordinary list with no indication that routing and authentication overrides were lost. A synthetic credential already present in the test environment was no longer overridden. This proves a path to fallback, not which identity the original Claude process used.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A late pool result can lose its routing and authentication entries.</td><td class="ok">Verified</td><td>Both runs saw the timeout, lost the base URL and managed flag, and retained the synthetic credential instead of overriding it.</td></tr>
+<tr><td>A command can still be prepared, then recover on a later attempt.</td><td class="ok">Verified</td><td>All three calls returned <code>turn.submit</code>. Only the middle call lacked pooled settings.</td></tr>
+<tr><td>The session restarted and used an expired local login.</td><td class="unv">Unverified</td><td>The bridge has a restart path for changed overrides. No live request or local login was used.</td></tr>
+<tr><td>Server load caused the delay and automatic retry declined the failure.</td><td class="unv">Unverified</td><td>The test controls latency, not load. It stops before dispatch or any provider error.</td></tr></table>
+<h2>3. Environment</h2>
+<ul><li>Public get-bb/bb main at <code>b3e62e6ca4531a84cca73e35adc955ddfa7c1975</code>, Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2.</li>
+<li>Server test harness with migrated SQLite and a fresh temporary data directory per run. No listening ports, provider CLI or external accounts. Account Pooler source from the pinned checkout runs in its test host with a dummy account and offline transport.</li></ul>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean bb checkout, build the SDK exports before the workspace:
+<pre>git fetch origin main
+git switch --detach b3e62e6ca4531a84cca73e35adc955ddfa7c1975
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@bb/server
+pnpm exec turbo run build</pre></li>
+<li>Save the <a href="#test">test below</a> at <code>apps/server/test/threads/pool-timeout.test.ts</code>. A forwarding plugin returns the real pool handler’s result, except that the second response is held until preparation settles. This changes neither the server deadline nor the production merge code.</li>
+<li>Run from the repo root:<pre>(cd apps/server && pnpm exec vitest run test/threads/pool-timeout.test.ts)</pre></li></ol>
+<p><strong>Expected:</strong> Never prepare a pooled turn with the shell marker winning. Preserve routing on a successful retry or reject preparation before dispatch.</p>
+<p><strong>Actual:</strong> The middle call returned a command without pooled overrides; the final assertion failed. Output (both runs):</p>
+<pre>{"normal":{"command":"turn.submit","routed":true,"managed":true,"shellWins":false},"timedOut":true,"delayed":{"command":"turn.submit","routed":false,"managed":false,"shellWins":true},"recovered":{"command":"turn.submit","routed":true,"managed":true,"shellWins":false}}
+AssertionError: expected true to be false // Object.is equality</pre>
+<h3 id="test">Regression probe · pool-timeout.test.ts</h3>
+<pre>import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
+import { createAccountPoolPlugin } from "../../../../plugins/account-pool/src/server.js";
+import { resolveThreadEnvironment } from "../../../../packages/agent-runtime/src/thread-shell-environment.js";
+import { buildExecutionOptions, prepareTurnSubmitCommandPayload } from "../../src/services/threads/thread-commands.js";
+import { seedEnvironment, seedHostSession, seedProjectWithSource, seedThread } from "../helpers/seed.js";
+import { createTestAppHarness } from "../helpers/test-app.js";
+import { textInput } from "../helpers/prompt-input.js";
+
+it("does not prepare an unpooled turn on a resolver timeout", async () =&gt; {
+  let timedOut = false;
+  const h = await createTestAppHarness({
+    logSink: line =&gt; { if (line.includes("timed out after 5000ms")) timedOut = true; },
+  });
+  const { host } = seedHostSession(h.deps);
+  const { project } = seedProjectWithSource(h.deps, { hostId: host.id });
+  const environment = seedEnvironment(h.deps, {
+    projectId: project.id, hostId: host.id, path: join(h.config.dataDir, "workspace"),
+  });
+  const providerId = "claude-code";
+  const thread = seedThread(h.deps, { projectId: project.id, environmentId: environment.id, providerId });
+  const pool = createFakePluginHost({
+    pluginId: "account-pool", dataDir: h.config.dataDir,
+    sdk: {
+      hosts: { list: async () =&gt; [host] },
+      plugins: { list: async () =&gt; ({ plugins: [] }) },
+      system: { providerStates: async () =&gt; ({ providers: [] }) },
+    },
+  });
+  const gate = Promise.withResolvers&lt;void&gt;();
+  try {
+    await startPlugin(createAccountPoolPlugin({
+      env: {}, fetch: async () =&gt; { throw new Error("offline"); },
+    }), { bb: pool.bb });
+    await pool.harness.behavior.callRpc("account.add", {
+      provider: "claude", apiKey: "dummy", label: null, priority: 1,
+    });
+
+    // Forward actual pool results through the production server timeout.
+    const dir = join(h.config.dataDir, "fixture");
+    await mkdir(dir);
+    await writeFile(join(dir, "package.json"), JSON.stringify({
+      name: "bb-plugin-delay", version: "0.1.0",
+      bb: { name: "Delay", description: "Delay fixture", branding: { icon: "Zap" }, server: "./server.ts" },
+    }));
+    await writeFile(join(dir, "server.ts"), "export default function plugin() {}");
+    await h.pluginService.installPath(dir);
+    const api = h.pluginService.getApi("delay")!;
+    let calls = 0;
+    api.providers.experimental_contributeEnv(providerId, async context =&gt; {
+      const entries = await pool.harness.behavior.resolveProviderEnv(providerId, context);
+      if (++calls === 2) await gate.promise;
+      return entries;
+    });
+    const execution = await buildExecutionOptions(h.deps, { model: "claude-opus-4-8" }, { threadId: thread.id });
+    async function prepare() {
+      const command = await prepareTurnSubmitCommandPayload(h.deps, {
+        environment, execution, thread, input: textInput("test"),
+        target: { mode: "start" }, permissionEscalation: "ask", providerThreadId: "fixture",
+      });
+      const { envVars } = resolveThreadEnvironment({
+        threadId: thread.id, environmentId: environment.id,
+        baseShellEnv: { BB_SERVER_URL: "https://example.invalid", ANTHROPIC_AUTH_TOKEN: "shell-marker" },
+        contributedEnv: command.resumeContext.contributedEnv,
+      });
+      return {
+        command: command.type,
+        routed: !!envVars.ANTHROPIC_BASE_URL,
+        managed: envVars.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST === "1",
+        shellWins: envVars.ANTHROPIC_AUTH_TOKEN === "shell-marker",
+      };
+    }
+    const normal = await prepare();
+    expect(normal).toEqual({ command: "turn.submit", routed: true, managed: true, shellWins: false });
+    const delayed = await prepare().finally(() =&gt; gate.resolve());
+    const recovered = await prepare();
+    console.log(JSON.stringify({ normal, timedOut, delayed, recovered }));
+    expect(timedOut).toBe(true);
+    expect(recovered).toEqual(normal);
+    expect(delayed.shellWins).toBe(false);
+  } finally {
+    gate.resolve();
+    await pool.harness.dispose();
+    await h.cleanup();
+  }
+}, 20000);
+</pre>
+<h2>5. Root cause</h2>
+<ol><li><a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/plugins/account-pool/src/server.ts#L351-L373">Account Pooler checks routing per thread</a> and can intentionally return no entries. When serving Claude it <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/plugins/account-pool/src/server.ts#L398-L448">provides a hub URL, authentication token, headers and managed-login flag</a> together.</li>
+<li>The server uses a <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/src/services/plugins/plugin-service.ts#L575-L575">5,000 ms default</a> unless <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/src/services/plugins/plugin-service.ts#L752-L753">overridden</a>. A rejected timeout reaches <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/src/services/plugins/plugin-runtime.ts#L1184-L1199">the invocation wrapper</a>, which records a warning and returns a failure. The <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/src/services/plugins/plugin-service.ts#L2927-L2971">environment collector</a> discards that failure and returns only successful entries:
+<pre>if (!outcome.ok) continue;</pre>
+A caller cannot distinguish intentional absence from failed resolution. The <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/test/services/plugins/plugin-agent-contributions.test.ts#L217-L261">existing isolation test</a> explicitly expects an empty result on timeout.</li>
+<li><a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/src/services/threads/thread-runtime-config.ts#L345-L361">Thread configuration</a> merges the remaining entries; <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/server/src/services/threads/thread-commands.ts#L384-L434">turn preparation</a> places them in <code>resumeContext.contributedEnv</code>. The <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/packages/agent-runtime/src/runtime.ts#L2222-L2256">runtime</a> uses a supplied list rather than the prior list. It <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/packages/agent-runtime/src/thread-shell-environment.ts#L17-L27">starts with the base environment</a> and <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/packages/agent-runtime/src/thread-shell-environment.ts#L80-L108">overwrites only contributed names</a>:
+<pre>envVars[contribution.name] = value;</pre>
+The marker demonstrates precedence, not the contents of a typical host. The <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/apps/host-daemon/src/runtime-shell-env.ts#L390-L421">default host initializer</a> does not itself insert that credential.</li>
+<li>Separately, the <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/plugins/provider-claude-code/src/bridge/bridge.ts#L1997-L2022">Claude bridge</a> marks a resident session for restart if the override signature changes. Its <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/plugins/provider-claude-code/src/bridge/bridge.ts#L1971-L1980">session builder</a> uses a <a href="https://github.com/get-bb/bb/blob/b3e62e6ca4531a84cca73e35adc955ddfa7c1975/packages/provider-bridge-protocol/src/bridge-kit/bridge-runtime-env.ts#L13-L27">CLI environment helper</a> that overlays supplied values on inherited variables. Losing the pool entries can thus expose other credential sources; it does not prove Claude selected any particular login.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Distinguish required credential routing from optional environment additions. If required routing fails, stop before dispatch and surface a retryable preparation error. Keep a successful decision not to route distinct from an error. A longer deadline alone cannot eliminate fallback. Test explicit bypass, a delayed required route, an optional plugin failure and recovery. This needs a sign-in policy decision rather than changing all plugin failures to fatal errors.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the test in a second clean detached worktree at the full SHA above. After a frozen install and the targeted builds above, the tree was clean before adding the identical test. Fresh test storage, no ports. Command:</p>
+<pre>(cd apps/server && pnpm exec vitest run test/threads/pool-timeout.test.ts)</pre>
+<p>Both runs exited 1 at line 82, <code>expect(delayed.shellWins).toBe(false)</code>. The test bodies took 5,185 ms and 5,188 ms. The complete boolean trace matched. No correction to the observed result was needed. No live Claude process, expired login or automatic retry was tested. The shell marker is synthetic.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/4352">#4352</a> concerns deliberately disabled routing. Here the plugin stayed active across all three preparations. No linked open PR was found.</p>
+<h2>9. Appendix</h2>
+<p>Additional checks from the repository root:</p>
+<pre>git rev-parse HEAD
+git log -3 --oneline -S 'providerEnvResolveTimeoutMs' -- apps/server/src/services/plugins/plugin-service.ts
+(cd apps/server &amp;&amp; pnpm exec vitest run test/services/plugins/plugin-agent-contributions.test.ts -t 'isolates resolver failures')</pre>
+<p>The isolation test passed (one selected, seven skipped). Initial workspace builds lacked plugin and SDK exports; building them first resolved the errors. The full build then completed 82/82 tasks. The issue was treated as untrusted evidence; the test was written from repository fixtures and no supplied code or links were executed.</p>
+</main></body></html>
