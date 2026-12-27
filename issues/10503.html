@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10503 Account Pooler reports a successful refresh when no measurement was written</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10503 · Account Pooler reports a successful refresh when no measurement was written</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers · cli · provider-claude-code</span>
+    <a href="https://github.com/get-bb/bb/issues/10503">open on GitHub</a>
+    <span>2026-12-27 · base <code>5a9a7cf09d</code></span>
+  </p>
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: high for the two tested paths.</p>
+<h2>1. TL;DR</h2>
+<p>A successful command does not guarantee a new quota reading. The pool can take an empty response as a success, or it can correctly defer a request during rate limiting. In both cases the CLI reports success because the account itself is healthy. The tests establish how this happens, not which response the original account received.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>Empty usage data can leave a silent stale reading.</td><td>Verified</td><td>HTTP 200 with <code>{}</code> on both checks. One manual request, same timestamp in the list, no account error, exit 0.</td></tr>
+<tr><td>A manual refresh may do nothing after HTTP 429.</td><td>Verified</td><td>No extra usage fetch during the 300-second retry window. Same timestamp and exit 0. The next valid check after the delay advanced it.</td></tr>
+<tr><td>The usage view conceals all failures while windows are current.</td><td>Qualified</td><td>Passive reads returned the valid 0% weekly window in both cases. A forced usage-source read already reported the 429 on main, but returned ok for the empty response.</td></tr>
+<tr><td>Inactivity explains the original seven-hour gap.</td><td>Unverified</td><td>No upstream trace. The injected clock models elapsed time, not seven hours of background traffic. Neither four accounts nor a routing decision was necessary.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0, bb-plugin-account-pool 0.1.0. Vitest used the repository’s fake plugin host, real pool handlers and per-test temporary storage with synthetic OAuth and HTTP fixtures. No live provider, installed provider CLI, user data, persistent server or ports needed. Not a run of the packaged release.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout of get-bb/bb, build the dependencies:
+<pre>git fetch origin
+git switch --detach 5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Append this entire test to <code>plugins/account-pool/src/server.test.ts</code> to use its existing fixture and cleanup:
+<pre>it.each(["empty", "rate-limited"] as const)(
+  "reports %s usage checks through account refresh without discarding cached usage",
+  async (failure) =&gt; {
+    let now = Date.now();
+    let fail = false;
+    let calls = 0;
+    const { host, account } = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      source: "oauth",
+      options: {
+        now: () =&gt; now,
+        usageUrl: "https://upstream.example/usage",
+        claudeLogin: async () =&gt;
+          claudeCredentials({ expiresAt: now + 30 * 86_400_000 }),
+        fetch: async (input) =&gt; {
+          if (new URL(String(input)).pathname !== "/usage")
+            return Response.json({});
+          calls++;
+          if (fail)
+            return failure === "empty"
+              ? Response.json({})
+              : new Response(null, {
+                  status: 429,
+                  headers: { "retry-after": "300" },
+                });
+          return Response.json({
+            seven_day: {
+              utilization: 0,
+              resets_at: String(Math.floor(now / 1_000) + 86_400),
+            },
+          });
+        },
+      },
+    });
+    const usage = async (refresh: boolean) =&gt;
+      usageMeasurementSchema.parse(
+        await host.harness.behavior.callRpc(usageFetchMethod, {
+          resourceId: account.id,
+          refresh,
+        }),
+      );
+    const refresh = () =&gt;
+      host.harness.behavior.runCli(["account", "refresh", account.id]);
+    const observedAt = now;
+    expect(account.observedAt).toBe(observedAt);
+    now += 7 * 3_600_000;
+    fail = true;
+    expect(await usage(false)).toMatchObject({
+      observedAt,
+      usage: { status: "ok", windows: [{ usedPercent: 0 }] },
+    });
+    const before = calls;
+    const result = await refresh();
+    expect(calls - before).toBe(failure === "empty" ? 1 : 0);
+    const list = await host.harness.behavior.runCli(["account", "list", "--json"]);
+    expect(JSON.parse(list.stdout)).toMatchObject({
+      accounts: [{ observedAt, error: null }],
+    });
+    expect.soft(result.exitCode, result.stdout).toBe(1);
+    expect.soft(result.stderr).toMatch(
+      failure === "empty" ? /check usage/i : /rate.limit/i,
+    );
+    expect.soft((await usage(true)).usage.status).toBe("error");
+    fail = false;
+    now += 300_000;
+    expect((await refresh()).exitCode).toBe(0);
+    expect((await usage(false)).observedAt).toBe(now);
+  },
+);
+</pre></li>
+<li>Run from the repository root:
+<pre>pnpm exec turbo run test --filter=bb-plugin-account-pool -- src/server.test.ts -t 'usage checks through account refresh'</pre></li></ol>
+<p>Expected: preserve the last measurement but fail the command with a usage or rate-limit diagnostic. Forced usage reads should report an error. Actual: the account list kept the initial timestamp and null account error; both commands returned zero with empty stderr. The extra forced-read assertion failed only for the empty response. Fixture identifiers below are replaced by ACCOUNT.</p>
+<pre>Expected exit: 1
+Actual exit:   0
+stdout: Refreshed usage for ACCOUNT.
+stderr: ""</pre>
+<h2>5. Root cause</h2>
+<ol><li><a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/usage.ts#L135-L154">usage.ts:135–154</a> returns null for a schema mismatch or an object with none of the supported fields. <a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/claude-adapter.ts#L124-L140">claude-adapter.ts:124–140</a> starts with <code>{ kind: "done" }</code> and only writes <code>if (quota !== null) context.quotas.put(quota);</code>. An empty object therefore succeeds without writing. A valid zero is different: the initial zero-percent window was stored.</li>
+<li><a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/hub.ts#L483-L505">hub.ts:483–505</a> clears failures and records a successful refresh time on done. Conversely, <a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/hub.ts#L451-L460">hub.ts:451–460</a> honors an active rate limit even on forced calls via <code>failure.kind === "rate-limited" || minIntervalMs &gt; 0</code>. This is intentional throttling, not a new measurement.</li>
+<li><a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/operations.ts#L279-L287">operations.ts:279–287</a> returns the account summary, not a usage result. <a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/cli.ts#L646-L659">cli.ts:646–659</a> returns <code>exitCode: 0</code> and chooses success text by <code>account.error === null</code>. A usage-check failure is separate from that persistent error.</li>
+<li><a href="https://github.com/get-bb/bb/blob/5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec/plugins/account-pool/src/usage-source.ts#L137-L153">usage-source.ts:137–153</a> checks <code>refresh || account.observedAt === null || !hasCurrentWindow</code>. A forced read can expose a recorded failure, but cannot expose an empty response that the adapter classified as successful.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Record a failed check when the Claude parser returns null. Surface usage-check failures in the CLI without bypassing rate limits or clearing cached windows. Keep transient collection failures separate from account health. Check for recovery with another valid response; do not infer failure from zero utilization.</p>
+<h2>7. Verification</h2>
+<p>I repeated the frozen install, SDK build and same focused command in a second clean detached worktree at the full SHA above, adding only the test. A fresh fixture and a new test execution produced the same five assertion failures across two cases. No report correction was needed after that run. No open PR was linked at investigation time.</p>
+<h2>8. Related issues</h2>
+<p>#9226 concerns how old observations affect routing. #10404 concerns a Codex authorization response. Neither is required to reproduce this Claude usage-check defect.</p>
+<h2>9. Appendix</h2>
+<p>Matching log excerpts from both runs (ANSI removed and ephemeral IDs normalized):</p>
+<pre>bb-plugin-account-pool:test: AssertionError: Refreshed usage for ACCOUNT.
+bb-plugin-account-pool:test: AssertionError: expected '' to match /check usage/i
+bb-plugin-account-pool:test: AssertionError: expected 'ok' to be 'error' // Object.is equality
+bb-plugin-account-pool:test: AssertionError: Refreshed usage for ACCOUNT.
+bb-plugin-account-pool:test: AssertionError: expected '' to match /rate.limit/i
+bb-plugin-account-pool:test:       Tests  2 failed | 227 skipped (229)</pre>
+<p>Additional verification commands (repeat step 4 inside the new worktree after creating it):</p>
+<pre>git rev-parse HEAD
+git worktree add --detach ../pool-verify 5a9a7cf09d3c9ba3cb6e0650d638e0760431bcec
+git log -4 --oneline -- plugins/account-pool/src/usage-source.ts plugins/account-pool/src/claude-adapter.ts
+git fetch origin main
+git rev-parse origin/main</pre>
+<p>Issue content was treated as untrusted evidence. The test was written from the repository fixtures; no supplied code or external instructions were executed.</p>
+</main></body></html>
