@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10495 Codex drops task completion when replacing its app-server</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10495 · Codex drops task completion when replacing its app-server</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">providers · provider-codex</span>
+    <a href="https://github.com/get-bb/bb/issues/10495">open on GitHub</a>
+    <span>2026-12-27 · base <code>0a3990c666</code></span>
+  </p>
+<p class="verdict">REPRODUCED · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>bb still lists a command as running when the Codex process that owned it is gone. Changing one environment variable causes the next turn to replace that process. The bridge forgets the task before sending a completion event. Stop then reaches a new session with no record of the command.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>A settings change replaces the session.</td><td class="ok">Verified</td><td>The same value kept the task open without a reset. Changing the value triggered one replacement.</td></tr>
+<tr><td>The task gets no terminal state.</td><td class="ok">Verified</td><td>Both runs show an open followed by a reset without a close.</td></tr>
+<tr><td>Stop cannot recover that task.</td><td class="ok">Verified</td><td>Both bridge responses returned error −32000 for the opened family.</td></tr>
+<tr><td>Specific profile, port and UI timer behavior on macOS.</td><td class="unv">Unverified</td><td>No live account, real terminal service or UI in this test.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb main at <code>0a3990c666f476341929c93e4f22fc3f55908256</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, bb-plugin-provider-codex 0.1.1. The <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/fake-codex-app-server.mjs#L669-L699">fixture</a> emits a command and completes the turn without finishing that command. Each run starts fresh child processes with a new temporary workspace. Communication uses stdio; no bb instance, ports, persistent store or installed Codex CLI needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone of get-bb/bb run:
+<pre>git fetch origin
+git switch --detach 0a3990c666f476341929c93e4f22fc3f55908256
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save this entire test as <code>plugins/provider-codex/src/bridge/session-probe.test.ts</code>:<pre>import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { z } from "zod";
+import { experimental_createBridgeJsonRpcTestHarness as rpc } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { handleLine } from "./bridge.js";
+import { FULL_ACCESS_SESSION_OPTIONS, stubFakeCodexAppServer } from "./fake-codex-app-server-harness.js";
+
+it("delivers the terminal command state before resetting the next session", async () =&gt; {
+  const cwd = mkdtempSync(join(tmpdir(), "session-probe-"));
+  stubFakeCodexAppServer();
+  const bridge = rpc(handleLine);
+  const threadId = "thr_session_probe";
+  const options = (value: string) =&gt; ({
+    ...FULL_ACCESS_SESSION_OPTIONS, envVars: { TEST_COLOR: value },
+  });
+  const batch = z.object({ deltas: z.array(z.object({
+    kind: z.string(),
+    item: z.object({
+      type: z.string(), familyId: z.string().optional(), taskStatus: z.string().optional(),
+    }).optional(),
+  })) });
+  function timeline() {
+    return bridge.messages.flatMap(m =&gt; {
+      if (m.method !== "thread/delta") return [];
+      return batch.parse(m.params).deltas.flatMap(d =&gt; {
+        if (d.kind === "session.reset") return ["reset"];
+        if (d.item?.type !== "backgroundTask") return [];
+        return [[d.kind, d.item.familyId, d.item.taskStatus].join(":")];
+      });
+    });
+  }
+  let providerThreadId = "cleanup";
+  try {
+    bridge.sendRequest(10, "thread/start", {
+      cwd, threadId, instructionMode: "append", options: options("blue"),
+    });
+    providerThreadId = z.object({providerThreadId: z.string()})
+      .parse((await bridge.waitForResponse(10)).result).providerThreadId;
+    async function turn(id: number, color: string, text: string) {
+      bridge.sendRequest(id, "turn/start", {
+        threadId, providerThreadId, options: options(color),
+        input: [{type: "text", text, mentions: []}], clientRequestId: "creq_testshade" + (id - 9),
+      });
+      expect((await bridge.waitForResponse(id)).error).toBeUndefined();
+    }
+    await turn(11, "blue", "/background-command");
+    const open = "item.open:exec-fx-1:running";
+    await vi.waitFor(() =&gt; expect(timeline()).toContain(open), {timeout: 5000});
+    await turn(12, "blue", "control");
+    expect(timeline()).toEqual(["reset", open]);
+    await turn(13, "green", "resume");
+    const events = timeline();
+    const replacements = bridge.messages.filter(m =&gt; m.method === "session/replaced").length;
+    bridge.sendRequest(14, "thread/backgroundTask/stop", {
+      threadId, providerThreadId, familyId: "exec-fx-1",
+    });
+    const stop = await bridge.waitForResponse(14);
+    console.log(JSON.stringify({events, replacements, error: stop.error}));
+    expect(replacements).toBe(1);
+    expect(events).toEqual(["reset", open, "item.close:exec-fx-1:stopped", "reset"]);
+  } finally {
+    bridge.sendRequest(15, "thread/stop", {threadId, providerThreadId, intent: "release", activeTurnId: null});
+    await bridge.waitForResponse(15);
+    bridge.restore();
+    vi.unstubAllEnvs();
+    rmSync(cwd, {recursive: true, force: true});
+  }
+}, 30000);
+</pre></li>
+<li>Run from the repository root:<pre>pnpm --filter bb-plugin-provider-codex exec vitest run src/bridge/session-probe.test.ts</pre></li></ol>
+<p>Expected: one stopped close for the original family before the second reset. The test snapshots that ordering before making a diagnostic Stop request. Stop on an already closed family is not expected to succeed.</p>
+<p>Actual (both checkouts):</p><pre>{"events":["reset","item.open:exec-fx-1:running","reset"],"replacements":1,"error":{"code":-32000,"message":"Codex is not running background command exec-fx-1"}}
+AssertionError: expected [ 'reset', …(2) ] to deeply equal [ 'reset', …(3) ]
+
+- Expected
++ Received
+
+  [
+    "reset",
+    "item.open:exec-fx-1:running",
+-   "item.close:exec-fx-1:stopped",
+    "reset",
+  ]</pre>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L612-L624">construction signature</a> includes an environment hash. A <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L1913-L1921">different hash</a> makes the bridge <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L1935-L1950">resume the thread in a new session</a>. That creates a <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L1365-L1374">fresh translator</a> and <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L1434-L1453">changes the active session</a> before releasing the old one:</p>
+<pre>  sessionsByBbThreadId.set(args.threadId, session);
+  if (existing) {
+    const previousChildExit = releaseSession(existing);
+    session.previousChildExit = previousChildExit;
+    await previousChildExit;</pre>
+<p><a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L540-L552">Release</a> marks the old session as closing and kills the child. Its <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L1068-L1076">exit handler</a> ignores sessions whose <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L529-L538">serial no longer matches</a>. This skips the <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L1111-L1119">normal exit cleanup</a>, which would have <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/translator.ts#L572-L585">settled tracked commands</a> and <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/delta-translation.ts#L199-L223">emitted stopped closes</a>.</p>
+<pre>  const session = currentSession(bbThreadId, serial);
+  if (!session) {
+    return;
+  }</pre>
+<p>The assembler <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/packages/provider-bridge-protocol/src/assembler/delta-assembler.ts#L2285-L2294">drops state on reset</a> rather than generating the <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/packages/provider-bridge-protocol/src/assembler/delta-assembler.ts#L1576-L1585">completion event</a> a close would have produced. The new <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/delta-translation.ts#L106-L118">process ID lookup</a> has no entry, so <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L2783-L2791">Stop fails</a> before it can invoke terminal termination.</p>
+<h2>6. Proposed fix</h2>
+<p>Emit the outgoing translator’s child-exit deltas before resetting the bridge session. Preserve errors for unknown Stop targets. Reuse the <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.ts#L2532-L2539">interrupt cleanup</a> while the original translator still has the family and command metadata. Do not manufacture a completion for a missing process ID: the <a href="https://github.com/get-bb/bb/blob/0a3990c666f476341929c93e4f22fc3f55908256/plugins/provider-codex/src/bridge/bridge.background-command-stop.test.ts#L152-L161">existing duplicate-Stop test</a> requires an error. This prevents new orphan rows but does not repair historical ones.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at the same SHA with a new temporary directory and fresh fixture processes. After a declaration emit error in that nested checkout I reran the build with the shared Turbo cache from the first checkout (6/6 successful). No source workaround. The same command failed at the same ordering assertion with identical events and Stop error; no correction to the finding was needed.</p>
+<pre>pnpm --filter bb-plugin-provider-codex exec vitest run src/bridge/session-probe.test.ts</pre>
+<h2>8. Related issues</h2>
+<p>#9412 describes similar stale task state, but these runs do not establish its trigger. No linked open pull request was found during investigation.</p>
+<h2>9. Appendix</h2>
+<p>Both checkouts used the steps above; the second was prepared from the repository root with the following commands (use a fresh path for VERIFY):</p>
+<pre>cache="$PWD/.turbo/cache"
+git worktree add --detach "$VERIFY" 0a3990c666f476341929c93e4f22fc3f55908256
+cd "$VERIFY"
+git status --short
+git rev-parse HEAD
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --cache-dir="$cache" --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin
+# Add the test above, then run:
+pnpm --filter bb-plugin-provider-codex exec vitest run src/bridge/session-probe.test.ts</pre>
+<p>Test summaries, in order:</p><pre> Test Files  1 failed (1)
+      Tests  1 failed (1)
+ Test Files  1 failed (1)
+      Tests  1 failed (1)</pre>
+<p>Issue content was treated as untrusted evidence. The probe was written from the repository’s own test harness; no submitted code, private logs or linked PR code were used.</p>
+</main></body></html>
