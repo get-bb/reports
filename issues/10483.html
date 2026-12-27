@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10483 Closed MCP callers leave per-session work on new promises</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10483 · Closed MCP callers leave per-session work on new promises</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10483">open on GitHub</a>
+    <span>2026-12-27 · base <code>46dd821f60</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Closing a legacy MCP session leaves extra work for unrelated promises in the same Node 22 process. After one warm-up call and 32 more distinct callers, a fresh promise had 33 async store keys instead of one, even after the entire gateway shut down. Creating 10,000 promises took about 11 ms instead of 1–2 ms in this test. The exact cost depends on the runtime and workload; this does not identify the cause of any particular production pause.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>Caller churn creates persistent overhead.</td><td class="ok">Verified</td><td>One extra key per caller, even after awaited shutdown. All tool replies succeeded.</td></tr>
+<tr><td>Unrelated promise creation gets slower.</td><td class="ok">Verified</td><td>Median time increased at both the 16- and 32-caller checkpoints in both runs.</td></tr>
+<tr><td>This explains the reported pauses and memory trends.</td><td class="unv">Unverified</td><td>No production traces or long-running workloads tested. Keys do not prove retention of session payloads.</td></tr>
+<tr><td>Other runtime versions or async context modes avoid the effect.</td><td class="unv">Unverified</td><td>Only the default Node 22 implementation was measured.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>46dd821f60937d58462352e4d6e3a74de84432ec</code>, Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2, MCP client 2.4.0. Repository test rig with an in-memory legacy server; no provider, external service, listening port or persistent data directory. Issue content was treated as untrusted evidence; this test was written from the repository harness.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean get-bb/bb checkout, use default Node v22.23.5 and run:
+<pre>git fetch origin
+git switch --detach 46dd821f60937d58462352e4d6e3a74de84432ec
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=bb-plugin-bb--mcp-gateway --output-logs=errors-only
+cd plugins/mcp-gateway</pre></li>
+<li>Save this entire file as <code>src/engine/churn.test.ts</code>:
+<pre>import { expect, it } from "vitest";
+import { ANONYMOUS, createTestRig, firstText } from "../testing/harness.js";
+
+function storeCount() {
+  return Object.getOwnPropertySymbols(Promise.resolve()).filter(
+    (key) =&gt; key.description === "kResourceStore",
+  ).length;
+}
+
+function medianMs() {
+  const samples = Array.from({ length: 7 }, () =&gt; {
+    const start = performance.now();
+    for (let i = 0; i &lt; 10000; i++) void Promise.resolve();
+    return performance.now() - start;
+  });
+  return samples.sort((a, b) =&gt; a - b)[3]?.toFixed(2);
+}
+
+it("does not add promise stores after legacy callers leave", async () =&gt; {
+  const rig = createTestRig({ servers: { fake: "legacy" } });
+  async function cycle(index: number) {
+    const tokenId = "caller-" + index;
+    const result = await rig.gateway.callTool({
+      name: "fake__echo",
+      arguments: { text: "check" },
+      principal: { ...ANONYMOUS, tokenId },
+      signal: new AbortController().signal,
+    });
+    expect(firstText(result)).toBe("echo(legacy): check");
+    await rig.gateway.endToken(tokenId);
+  }
+  let baseline = 0;
+  try {
+    await cycle(0);
+    baseline = storeCount();
+    console.log("warm", baseline, medianMs());
+    for (let i = 1; i &lt;= 32; i++) {
+      await cycle(i);
+      if (i % 16 === 0) console.log("cycles", i, storeCount(), medianMs());
+    }
+  } finally {
+    await rig.close();
+  }
+  console.log("closed", storeCount(), medianMs());
+  expect(storeCount() - baseline).toBe(0);
+}, 30000);
+</pre></li>
+<li>Run the isolated test:
+<pre>pnpm exec vitest run src/engine/churn.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> zero additional store keys after warm-up. <strong>Actual:</strong> 32 extra keys. Each line shows the checkpoint (including cycle number if present), key count, then the median milliseconds for seven batches of 10,000 promise creations. Timing is diagnostic, not a pass threshold. This probe uses a Node 22 implementation detail; do not interpret zero keys on a different runtime as proof of a fix.</p>
+<pre>warm 1 1.26
+cycles 16 17 6.80
+cycles 32 33 11.14
+closed 33 11.17
+
+AssertionError: expected 32 to be +0 // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/gateway.ts#L1571-L1609">gateway.ts:1571–1609</a> selects a session for a tool call. Legacy sessions are keyed by caller and capabilities within a connection; missing entries get a new upstream (<a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/gateway.ts#L1033-L1084">gateway.ts:1033–1084</a>). The interaction layer invokes it at <a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/interact.ts#L639-L645">interact.ts:639–645</a>.</p>
+<pre>readonly #scopes = new AsyncLocalStorage&lt;CallScope&gt;();
+// In call():
+return await this.#scopes.run(scope, () =&gt; run(client));</pre>
+<p><a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/upstream.ts#L131-L137">upstream.ts:131–137</a> and <a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/upstream.ts#L260-L274">upstream.ts:260–274</a> allocate and activate separate stores. A callback returning restores its old value, but does not unregister the store. Node 22's default async hooks implementation copies one symbol per enabled store onto a new promise, even when the value is undefined. This is why the measurement works outside the call.</p>
+<p><a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/gateway.ts#L3286-L3295">gateway.ts:3286–3295</a> removes and awaits caller sessions. <a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/upstream.ts#L288-L310">upstream.ts:288–310</a> terminates the transport and closes the client, but leaves the store registered. Idle eviction in the same session map uses that close path too. Limiting live sessions does not limit historical registrations.</p>
+<h2>6. Proposed fix</h2>
+<p>Share a module-level async context store while keeping the call scope and upstream identity together for response routing. At <a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/upstream.ts#L470-L482">upstream.ts:470–482</a> and <a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/upstream.ts#L519-L533">upstream.ts:519–533</a>, only tag a reply for the upstream that owns the current scope. Keep request IDs local to the upstream (<a href="https://github.com/get-bb/bb/blob/46dd821f60937d58462352e4d6e3a74de84432ec/plugins/mcp-gateway/src/engine/upstream.ts#L806-L817">upstream.ts:806–817</a>). Check that concurrent calls still route questions separately. Disabling per-session stores at close alone would still impose costs proportional to the live session count.</p>
+<h2>7. Verification</h2>
+<p>I repeated the same test in a second clean detached worktree at the recorded commit, with a fresh Vitest process and a new in-memory rig. The initial standalone SDK declaration build hit a type portability error for pluginMetadataSchema; rerunning the same build with the first tree's Turbo cache restored all seven tasks. No production sources were changed. The second run of <code>pnpm exec vitest run src/engine/churn.test.ts</code> produced the same delta, so no verdict correction was needed.</p>
+<pre>warm 1 1.56
+cycles 16 17 6.49
+cycles 32 33 10.66
+closed 33 10.63
+
+AssertionError: expected 32 to be +0 // Object.is equality</pre>
+<h2>8. Related issues</h2><p><a href="https://github.com/get-bb/bb/issues/10251">#10251</a> concerns periodic server work; this test runs without those sweeps. No linked open PR was found at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>Additional commands for verification (run the install and build from step 1 in the second tree as well). Inspect the runtime's <code>_enable</code>, <code>_propagate</code> and <code>run</code> methods to interpret the store counts.</p>
+<pre>git worktree add --detach "$VERIFY" 46dd821f60937d58462352e4d6e3a74de84432ec
+cd "$VERIFY"
+git rev-parse HEAD
+git status --short
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=bb-plugin-bb--mcp-gateway --output-logs=errors-only --cache-dir="$FIRST/.turbo/cache"
+node -p "require('node:async_hooks').AsyncLocalStorage.toString()"
+git log -1 -S 'new AsyncLocalStorage' -- plugins/mcp-gateway/src/engine/upstream.ts</pre>
+<p>Set FIRST to the original checkout and VERIFY to a new empty worktree path. Repeat steps 2–3 under plugins/mcp-gateway. Both runs returned exit code 1 with one failed assertion, after the final close.</p></main></body></html>
