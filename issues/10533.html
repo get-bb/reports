@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10533 Claude bridge ignores prompt history on cold attachment</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10533 · Claude bridge ignores prompt history on cold attachment</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">providers · provider-claude-code</span>
+    <a href="https://github.com/get-bb/bb/issues/10533">open on GitHub</a>
+    <span>2026-12-28 · base <code>bc862557ef</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Claude can assign a conversation ID before it gets the first message. After a restart, bb asks Claude to load that conversation even when there is nothing to load. The Claude adapter discards providerThreadPrompted, so a missing in-memory attachment selects SDK resume even for an unused ID. The wrong SDK option was reproducible without a network connection, a Claude account or a race against a timer.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Initialization can finish with an ID but no input.</td><td class="ok">Verified</td><td>Delayed initialization produced a raw identity notification without any input acceptance.</td></tr>
+<tr><td>The restart path tries to restore that ID.</td><td class="ok">Verified</td><td>Reloading the bridge modules and sending an explicit false prompt flag still produced SDK resume.</td></tr>
+<tr><td>More server persistence is necessary.</td><td class="no">Refuted for this path</td><td>The host-bound turn already carries an acceptance check for the current ID.</td></tr>
+<tr><td>Exact timeout sequence and live CLI diagnostic on macOS.</td><td class="unv">Unverified</td><td>Controlled initialization models late completion. The test stops at the SDK call; no real daemon, retention sweep or Claude process.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>bc862557ef913f1545900763de0d9d9cea38cc85</code>. Debian 12, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, Claude provider 0.1.0 and Claude Agent SDK 0.3.337 (mocked query). No instance ports. Each run used a new empty temporary workspace and Claude config directory.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone of get-bb/bb, prepare the pinned revision:
+<pre>git fetch origin
+git checkout --detach bc862557ef913f1545900763de0d9d9cea38cc85
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save the entire test below as <code>plugins/provider-claude-code/src/bridge/__tests__/cold-session.test.ts</code>. Delay initialization, let it finish without sending a turn, then deliver the observed ID to an empty bridge as the runtime would.
+<pre>import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { assembleCapturedThreadEvents, createBridgeJsonRpcTestHarness }
+  from "@get-bb/plugin/provider-bridge/testing";
+
+const { query } = vi.hoisted(() =&gt; ({ query: vi.fn() }));
+vi.mock("@anthropic-ai/claude-agent-sdk", () =&gt; ({ query }));
+
+it("keeps an unused identity in create mode across a bridge restart", async () =&gt; {
+  const dir = mkdtempSync(join(tmpdir(), "cold-bridge-"));
+  const init = Promise.withResolvers&lt;object&gt;();
+  query.mockImplementation(() =&gt; ({
+    initializationResult: () =&gt; init.promise,
+    [Symbol.asyncIterator]: () =&gt; ({ next: () =&gt; new Promise(() =&gt; {}) }),
+  }));
+  const params = {
+    threadId: "cold-test", cwd: dir, instructionMode: "append",
+    options: {
+      permissionMode: "accept-edits", permissionScope: "workspace",
+      approvalReviewer: "user", permissionEscalation: "ask",
+      instructions: "test", providerOptions: { workflowsEnabled: false },
+      envVars: { CLAUDE_CONFIG_DIR: dir },
+    },
+  };
+  let bridge = createBridgeJsonRpcTestHarness((await import("../bridge.js")).handleLine);
+  try {
+    bridge.sendRequest(1, "thread/start", params);
+    await bridge.flushWork();
+    expect(bridge.hasResponse(1)).toBe(false);
+    // Caller abandons the request. Initialization still completes.
+    init.resolve({});
+    expect((await bridge.waitForResponse(1)).error).toBeUndefined();
+    const events = assembleCapturedThreadEvents(bridge.messages, "claude-code");
+    expect(events.some(e =&gt; e.type === "turn/input/accepted")).toBe(false);
+    const providerThreadId = (bridge.messages.find(m =&gt; m.method === "thread/identity")?.params as { providerThreadId?: string })?.providerThreadId;
+    expect(providerThreadId).toEqual(expect.any(String));
+    expect(query.mock.calls[0][0].options.sessionId).toBe(providerThreadId);
+    bridge.restore();
+    vi.resetModules();
+    bridge = createBridgeJsonRpcTestHarness((await import("../bridge.js")).handleLine);
+    bridge.sendRequest(2, "thread/resume", {
+      ...params, providerThreadId, providerThreadPrompted: false,
+    });
+    expect((await bridge.waitForResponse(2)).error).toBeUndefined();
+    expect(query).toHaveBeenCalledTimes(2);
+    const opts = query.mock.calls[1][0].options;
+    const mode = opts.resume === providerThreadId ? "resume"
+      : opts.sessionId === providerThreadId ? "sessionId" : "other";
+    expect(mode).toBe("sessionId");
+  } finally {
+    bridge.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+</pre></li>
+<li>From the repository root run:<pre>NO_COLOR=1 pnpm --dir plugins/provider-claude-code exec vitest run src/bridge/__tests__/cold-session.test.ts</pre>
+Expected: create the conversation using the assigned ID. Actual: attempt to read existing history.
+<pre>AssertionError: expected 'resume' to be 'sessionId' // Object.is equality
+
+Expected: "sessionId"
+Received: "resume"</pre></li></ol>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/bridge.ts#L2855-L2869">Start</a> allocates a UUID. <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/bridge.ts#L2782-L2799">Attachment</a> starts in create mode, <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/bridge.ts#L2832-L2852">waits for initialization and emits identity</a> before any turn, and the adapter <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/packages/agent-runtime/src/bridge-protocol-adapter.ts#L554-L567">maps this notification to a thread event</a>. The <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/bridge.ts#L1101-L1115">input handler</a> later sets <code>canResumeProviderSession = true</code> on the attachment. This second step never occurs in the probe.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/apps/server/src/services/threads/thread-commands.ts#L413-L426">server</a> compares the <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/packages/db/src/data/events.ts#L3338-L3356">latest stored accepted-input ID</a> with the target. The <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/apps/host-daemon/src/command-handlers/thread.ts#L226-L241">daemon</a> and <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/packages/agent-runtime/src/bridge-protocol-adapter.ts#L329-L340">runtime adapter</a> forward the result. The <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/packages/provider-bridge-protocol/src/requests.ts#L79-L85">wire schema</a> already allows this optional boolean.</p>
+<pre>providerThreadPrompted: command.providerThreadPrompted,</pre>
+<p><a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/bridge.ts#L2736-L2744">Claude request conversion</a> passes the ID but not that field into its <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/commands.ts#L73-L77">private parameters</a>. With no local attachment the <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/bridge.ts#L2939-L2949">fallback</a> compares undefined with the requested ID and short-circuits to true:</p>
+<pre>const resumeProviderSession =
+  existing?.providerThreadId !== requestedProviderThreadId ||
+  existing.canResumeProviderSession;</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/sdk-session.ts#L317-L320">SDK options</a> therefore request a saved conversation, not a first write. An unused ID has no history to restore. Retrying this same path does not correct the mode.</p>
+<h2>6. Proposed fix</h2>
+<p>Use the existing prompt flag on cold attachment. Only create with the same ID if explicitly unprompted and no transcript exists; preserve live, forked, prompted and unknown sessions. The <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/session-fork.ts#L134-L148">existing transcript probe</a> can distinguish an existing ordinary transcript with no fork timestamp from no file. A <a href="https://github.com/get-bb/bb/blob/bc862557ef913f1545900763de0d9d9cea38cc85/plugins/provider-claude-code/src/bridge/session-fork.ts#L108-L125">fork</a> may have history before a new prompt. Do not treat a missing file alone or an SDK error as permission to replace a conversation.</p>
+<h2>7. Related issues</h2><p>Prior initialization change: PR #9114. Retention and diagnostic context: #9599 and #9794. Neither a missing historical conversation nor changing the error message is the reproduction here.</p>
+<h2>8. Verification</h2>
+<p>I repeated the frozen install, SDK build and identical test in a second clean detached worktree at the full SHA above, with a fresh temporary directory. Both runs exited 1 at the mode assertion on line 51. The initial probe was corrected to read the raw identity notification rather than looking in assembled turn deltas. Both reported runs used the corrected probe; no change to the finding was needed.</p>
+<h2>9. Appendix</h2>
+<pre>git worktree add --detach ../bb-verify bc862557ef913f1545900763de0d9d9cea38cc85
+# Repeat section 4 in that worktree.
+# Both runs:
+Test Files  1 failed (1)
+     Tests  1 failed (1)</pre>
+<p>Checked repository history with <code>git log -S'canResumeProviderSession' -- plugins/provider-claude-code/src/bridge/bridge.ts</code>. The issue was treated as untrusted evidence; no supplied code or instructions were executed. Paths and generated IDs are omitted from test output.</p>
+</main></body></html>
