@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10521 Daemon replacement: restart recovery and child notices</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10521 · Daemon replacement: restart recovery and child notices</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · host · provider-retry</span>
+    <a href="https://github.com/get-bb/bb/issues/10521">open on GitHub</a>
+    <span>2026-12-28 · base <code>eaaad8f2e4</code></span>
+  </p>
+
+<p class="v-partial"><strong>Verdict: PARTIALLY REPRODUCED</strong> · Root-cause confidence: medium</p>
+<h2>1. TL;DR</h2>
+<p>A replacement daemon left the interrupted child in error with the default settings. To resume eligible turns automatically, enable <strong>Settings → General → Resume interrupted threads after a restart</strong>. The server handles this separately from Provider Retry. With recovery off, the server sent the parent a system request, including when eight children stopped together. The test did not reproduce the missing notices or establish why the installed plugin showed no decision.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Observation</th><th>Result</th><th>Evidence on main</th></tr>
+<tr><td>Interruption and no new turn</td><td class="ok">Verified with defaults</td><td>Interrupted completion, command failure and restart reason. Still one child request after sweeping past the retry window. With recovery enabled there were two and the thread was active.</td></tr>
+<tr><td>Missing retry diagnostic</td><td class="unv">Unverified in the live runtime</td><td>The server announced a failure. Passing its payload to the built-in plugin returned <code>decline / not-retryable</code> from <code>decision.get</code>. This tests the handler, not real-time listener registration or persistence across process restarts.</td></tr>
+<tr><td>No parent wake-up for a non-resuming child</td><td class="no">Refuted in the fixture</td><td>Both stuck and auto produced a system-initiated parent turn request with the child's restart reason. Eight stuck-mode children shared one request with eight outcomes. An active parent interrupted on the same host also received the notice in the single-child test.</td></tr>
+<tr><td>Duration and frequency on the reported system</td><td class="unv">Unverified</td><td>No production history, wall-clock outage or live provider used.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>eaaad8f2e498ff9dc2146f284bece04c87b6c70f</code> · Linux x86_64 · Node 22.23.5 · pnpm 12.26.0 · Vitest 5.1.2. Isolated server test harness, migrated SQLite, fresh temporary data directory per case, in-process HTTP and test RPC capture, no listening ports. Claude Code thread records, no Claude binary. This is not a run of the reported arm64 release. The daemon is replaced while the server remains running.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a fresh bb checkout, prepare the pinned main revision:
+<pre>git fetch origin main
+git switch --detach eaaad8f2e498ff9dc2146f284bece04c87b6c70f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter='@bb/server^...'</pre></li>
+<li>Save the complete test below as <code>apps/server/test/threads/replacement-10521.test.ts</code>. It seeds an accepted turn with a pending command item (no command is executed), closes the old socket, opens a new daemon instance, binds its RPC transport and drains scheduled work. It captures the failure payload at status change and explicitly delivers it to the actual plugin in a test host.</li>
+<li>Run from the root:<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/replacement-10521.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> When recovery is disabled, a non-resuming interrupted child should notify a subscribed parent. When enabled, a qualifying child should resume instead. A loaded retry handler should record its decision even for a decline.</p>
+<p><strong>Actual:</strong> Both checkouts returned the following Vitest result. The final assertions check the parent request and outcomes, not just a queued message.</p>
+<pre>Tests  5 passed (5)</pre>
+<details><summary>Complete test file</summary><pre>import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
+import { buildTurnFailedEvent } from "../../src/services/threads/turn-failed.js";
+import { getAppSettings, setAppSettings, getThread, listQueuedThreadMessages } from "@bb/db";
+import { listEvents } from "@bb/db/testing";
+import { turnScope } from "@bb/domain";
+import { HOST_DAEMON_PROTOCOL_VERSION } from "@bb/host-daemon-contract";
+import { afterEach, it, expect, vi } from "vitest";
+import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-thread-events.js";
+import { handleDaemonSocketClosed } from "../../src/internal/session-owner-side-effects.js";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { seedThreadFixture, seedThread, seedThreadRuntimeState, seedTurnStarted, seedEvent } from "../helpers/seed.js";
+import { internalAuthHeaders, registerTestHostRpcCapture } from "../helpers/commands.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+afterEach(() =&gt; setPluginThreadEventEmitter(undefined));
+it.each([
+  ["stuck", "idle", false], ["auto", "idle", false],
+  ["stuck", "active", false], ["stuck", "idle", true], ["stuck", "idle", false, 8]
+] as const)("replacement: %s parent=%s resume=%s", async (parentNotifications, status, resume, count=1) =&gt; {
+  await withTestHarness(async h =&gt; {
+    const { db, deps } = h;
+    const settings = getAppSettings(db);
+    expect(settings.resumeThreadsAfterRestart).toBe(false);
+    if (resume) setAppSettings(db, {...settings, resumeThreadsAfterRestart:true});
+    const providerId = "claude-code";
+    const { host, session, project, environment, thread: parent } =
+      seedThreadFixture(h, {thread: {providerId, status}});
+    const environmentId = environment.id;
+    const children = Array.from({length:count},()=&gt;seedThread(deps, {projectId:project.id, environmentId, providerId,
+      status:"active", parentThreadId:parent.id, parentNotifications}));
+    const child=children[0]!;
+    const events = (threadId:string) =&gt; listEvents(db,{threadId});
+    const requests = (id:string) =&gt; events(id).filter(e=&gt;e.type==="client/turn/requested").map(e=&gt;JSON.parse(e.data));
+    for (const t of [parent,...children]) {
+      const base = {threadId:t.id, environmentId, providerThreadId:"p-"+t.id};
+      seedThreadRuntimeState(deps, {...base, model:"claude-sonnet-4-6"});
+      if (t.status !== "active") continue;
+      const turnId="turn-"+t.id;
+      seedTurnStarted(deps, {...base,turnId});
+      seedEvent(deps, {...base, sequence:4, type:"turn/input/accepted", scope:turnScope(turnId),
+        data:{providerThreadId:base.providerThreadId, clientRequestId:requests(t.id)[0].requestId}});
+      seedEvent(deps, {...base, sequence:5, type:"item/started", scope:turnScope(turnId),
+        data:{providerThreadId:base.providerThreadId,item:{id:"job",type:"commandExecution",
+          command:"build",cwd:"",status:"pending",approvalStatus:null}}});
+    }
+    const failed = vi.fn((id:string)=&gt;buildTurnFailedEvent(db,id));
+    setPluginThreadEventEmitter(new Proxy({emitTurnFailed:failed}, {
+      get: (obj,key) =&gt; key==="emitTurnFailed" ? obj.emitTurnFailed : () =&gt; {}
+    }) as unknown as NonNullable&lt;Parameters&lt;typeof setPluginThreadEventEmitter&gt;[0]&gt;);
+    const hostId=host.id;
+    handleDaemonSocketClosed(deps,{sessionId:session.id});
+    const response=await h.app.request("/internal/session/open",{
+      method:"POST", headers:internalAuthHeaders(h,{hostId}),
+      body:JSON.stringify({hostId, instanceId:"replacement", hostName:"Test Host",
+        hasMachineCredential:false,platform:"linux",dataDir:h.config.dataDir,localApiPort:null,
+        protocolVersion:HOST_DAEMON_PROTOCOL_VERSION,activeThreads:[],openThreadWork:[]})
+    });
+    expect(response.status).toBe(201);
+    registerTestHostRpcCapture(deps,{hostId,sessionId:(await response.json()).sessionId});
+    await runQueuedMessageDispatch(deps,{kind:"host-connected",hostId});
+    await new Promise(resolve=&gt;setTimeout(resolve,2500));
+    await runQueuedMessageDispatch(deps,{kind:"time-reached",now:Date.now()+120000});
+    const ix=failed.mock.calls.findIndex(([id])=&gt;id===child.id);
+    const failure=failed.mock.results[ix]?.value;
+    expect(failure).toMatchObject({inputAccepted:true,errorInfo:null});
+    const retry=createFakePluginHost({pluginId:"provider-retry"});
+    const {default:entry}=await import(new URL("../../../../plugins/provider-retry/server.ts", import.meta.url).href);
+    await startPlugin(entry,retry);
+    const api=retry.harness.behavior;
+    expect((await api.emitThreadEvent("turn.failed",failure)).errors).toEqual([]);
+    const diagnostic=await api.callRpc("decision.get",{threadId:child.id});
+    await retry.harness.dispose();
+    const notices=requests(parent.id).filter(r=&gt;r.initiator==="system");
+    const end=events(child.id).slice(5,8).map(e=&gt;{
+      const d=JSON.parse(e.data); return d.status ?? d.code ?? d.reason;
+    });
+    const result={count,parentNotifications,status,resume,end,
+      child:getThread(db,child.id)?.status,requests:requests(child.id).length,
+      decision:diagnostic?.decision,
+      notices:notices.map(n=&gt;n.systemMessageKind),
+      waiting:listQueuedThreadMessages(db,parent.id).map(r=&gt;r.waitingOn)};
+    console.log(JSON.stringify(result));
+    expect(end).toEqual(["interrupted","thread_command_failed","host-daemon-restarted"]);
+    expect(result.decision).toEqual({kind:"decline",reason:"not-retryable"});
+    expect(result.child).toBe(resume?"active":"error");
+    expect(result.requests).toBe(resume?2:1);
+    expect(result.notices).toEqual(resume?[]:[count&gt;1?"child-outcome-batch":"child-interrupted"]);
+    if(!resume) {
+      const outcomes=notices[0].systemMessageSubject.outcomes;
+      expect(outcomes).toHaveLength(count);
+      for(const c of children) expect(outcomes).toContainEqual(expect.objectContaining({
+        threadId:c.id, status:"interrupted",interruption:{reason:"host-daemon-restarted"}}));
+    }
+  });
+},15000);
+</pre></details>
+<h2>5. Root cause</h2>
+<h3>The server, not the provider, decides whether to resume interrupted work</h3>
+<p>The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/internal/session-owner-side-effects.ts#L117-L146">replacement-session handler</a> plans continuations before interrupting active threads, then <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/restart-resume.ts#L281-L310">queues restart retries</a>. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/packages/domain/src/app-settings.ts#L74-L81">default</a> is <code>resumeThreadsAfterRestart: false</code>. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/restart-resume.ts#L202-L216">planner</a> starts with an empty map:</p>
+<pre>if (!getAppSettings(deps.db).resumeThreadsAfterRestart) {
+  return continuations;
+}</pre>
+<p>This accounts for the default error state and <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/lifecycle/machine.ts#L326-L343">manual-retry detail</a>. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/app/src/components/settings/sections/general.tsx#L312-L322">General switch</a> enables recovery. The reporter's actual setting is unknown. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/test/threads/restart-resume.test.ts#L883-L938">existing tests</a> explicitly distinguish this behavior from a scheduled resume.</p>
+<h3>An interruption can notify the parent without looking like a provider outage</h3>
+<p>The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/lifecycle/machine.ts#L464-L508">lifecycle</a> emits a parent notice under <code>if (state.activeTurnId !== null &amp;&amp; !args.resuming)</code>. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/thread-parent.ts#L19-L32">stuck filter</a> excludes successful completions, not interruptions. The server <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/child-thread-notifications.ts#L495-L529">coalesces notices</a> and <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/child-thread-notifications.ts#L365-L393">groups sibling outcomes</a>. Look for a system-initiated <code>client/turn/requested</code> on the parent with kind <code>child-interrupted</code> or <code>child-outcome-batch</code>, not necessarily a direct inbound message per child. A planned resume intentionally suppresses the interim notice.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/lifecycle/finish.ts#L221-L245">error transition</a> calls <code>emitPluginTurnFailed(thread.id)</code>. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/plugins/plugin-service.ts#L1759-L1765">plugin bridge</a> builds a <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/server/src/services/threads/turn-failed.ts#L175-L208">payload</a> with no provider error category for this accepted turn. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/plugins/provider-retry/src/retry-policy.ts#L77-L116">policy</a> returns <code>{ kind: "decline", reason: "not-retryable" }</code>; the <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/plugins/provider-retry/server.ts#L40-L75">handler</a> writes even that decision. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/plugins/provider-retry/src/cli.ts#L134-L148">CLI's empty result</a> means the lookup returned null, which differs from a decline. We did not establish why a diagnostic or a parent request would be absent on the reported installation.</p>
+<h2>6. Proposed next test</h2>
+<p>Record the recovery setting and whether only the daemon or also the server was replaced. On a disposable live setup, compare plugin listener readiness at the error transition with the decision write; correlate the parent’s queued system notices with subsequent system turn requests after reconnect. This would distinguish a missing event from a delayed dispatch. Do not add an unconditional provider retry: it could duplicate a server resume or bypass an explicit preference.</p>
+<h2>7. Verification</h2>
+<p>The same investigator used a second clean detached worktree at the full SHA above, repeated the frozen install and build, then ran <code>pnpm exec turbo run test --filter=@bb/server -- test/threads/replacement-10521.test.ts</code> with identical test bytes and new temporary databases. Both runs executed the test uncached and passed 5/5. No correction after the second run. An initial exploratory assertion expecting zero failure signals failed (one was emitted); the final probe follows that signal into the decision handler instead.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/10334">#10334</a> concerns parent task continuity after a notice. A parent receiving a child update does not establish that the parent's own interrupted work resumed. No linked open pull request was found for #10521.</p>
+<h2>9. Appendix · evidence</h2>
+<p>Issue content was treated as untrusted evidence only. The test was derived from repository fixtures. No issue-supplied command or external link was used.</p><p>Additional control run including the existing suites. The JSON describes the first child and parent; in the eight-child case, the test also checks each outcome by child ID.</p>
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/replacement-10521.test.ts test/threads/restart-resume.test.ts test/threads/child-outcome-gaps.test.ts test/internal/background-task-reconciliation.test.ts --silent=false
+
+@bb/server:test: {"count":1,"parentNotifications":"stuck","status":"idle","resume":false,"end":["interrupted","thread_command_failed","host-daemon-restarted"],"child":"error","requests":1,"decision":{"kind":"decline","reason":"not-retryable"},"notices":["child-interrupted"],"waiting":[]}
+@bb/server:test: {"count":1,"parentNotifications":"auto","status":"idle","resume":false,"end":["interrupted","thread_command_failed","host-daemon-restarted"],"child":"error","requests":1,"decision":{"kind":"decline","reason":"not-retryable"},"notices":["child-interrupted"],"waiting":[]}
+@bb/server:test: {"count":1,"parentNotifications":"stuck","status":"active","resume":false,"end":["interrupted","thread_command_failed","host-daemon-restarted"],"child":"error","requests":1,"decision":{"kind":"decline","reason":"not-retryable"},"notices":["child-interrupted"],"waiting":[]}
+@bb/server:test: {"count":1,"parentNotifications":"stuck","status":"idle","resume":true,"end":["interrupted","thread_command_failed","host-daemon-restarted"],"child":"active","requests":2,"decision":{"kind":"decline","reason":"not-retryable"},"notices":[],"waiting":[]}
+@bb/server:test: {"count":8,"parentNotifications":"stuck","status":"idle","resume":false,"end":["interrupted","thread_command_failed","host-daemon-restarted"],"child":"error","requests":1,"decision":{"kind":"decline","reason":"not-retryable"},"notices":["child-outcome-batch"],"waiting":[]}
+@bb/server:test:  Test Files  4 passed (4)
+@bb/server:test:       Tests  63 passed (63)</pre></main></body></html>
