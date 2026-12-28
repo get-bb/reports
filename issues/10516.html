@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10516 Connect delays local delivery until the last upload frame</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10516 · Connect delays local delivery until the last upload frame</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">perf · remote · connect</span>
+    <a href="https://github.com/get-bb/bb/issues/10516">open on GitHub</a>
+    <span>2026-12-28 · base <code>eaaad8f2e4</code></span>
+  </p>
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>Remote uploads reach the host in pieces, but the local service sees nothing until the upload finishes. The client saves each upload fragment, then copies the entire list into one buffer before opening the local request. This prevents local processing from overlapping the upload. At concatenation the original pieces and the new copy coexist.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Connect can forward pieces separately.</td><td class="ok">Verified</td><td>Both the <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/connect/src/relay.ts#L78-L89">relay</a> and <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/apps/connect/src/tunnel-do.ts#L638-L657">direct path</a> send a series of frames before the end signal.</td></tr>
+<tr><td>The local service has to wait.</td><td class="ok">Verified</td><td>Two runs missed the five-byte prefix during the pause, then delivered all eleven bytes correctly.</td></tr>
+<tr><td>Two body-sized sets of bytes exist together.</td><td class="ok">Verified by code</td><td>The stream retains every copied part without a local aggregate limit and the concatenation allocates their combined size.</td></tr>
+<tr><td>Specific peak daemon memory figures or unlimited end-to-end upload sizes.</td><td class="unv">Unverified</td><td>No process memory profile, production gateway or route limits tested. Payload allocations do not predict exact RSS.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>eaaad8f2e498ff9dc2146f284bece04c87b6c70f</code>. Linux x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. Each run uses an isolated in-memory session and its own OS-assigned loopback TCP port. No app data, live gate or model provider needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean checkout, prepare the workspace (these packages consume TypeScript sources):<pre>git switch --detach eaaad8f2e498ff9dc2146f284bece04c87b6c70f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/tunnel-client...</pre></li>
+<li>Save this test as <code>packages/tunnel-client/test/request-progress.test.ts</code>. The transport is simulated; the frame codec, session, HTTP client and server are real.<pre>import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import type { WebSocket } from "ws";
+import { decodeFrame, encodeFrame, type Frame } from "@bb/tunnel-contract";
+import { TunnelSession } from "../src/session.js";
+
+it("delivers the first part of a DELETE while the sender still owns the last part", async () =&gt; {
+  const first = Promise.withResolvers&lt;string&gt;();
+  let received = "";
+  const server = createServer((req, res) =&gt; {
+    req.setEncoding("utf8");
+    req.on("data", (part: string) =&gt; {
+      received += part;
+      if (received.length &gt;= 5) first.resolve(received);
+    });
+    req.on("end", () =&gt; res.end());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("expected TCP");
+
+  const replies: Frame[] = [];
+  const tunnel = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    bufferedAmount: 0,
+    send(bytes: Uint8Array) {
+      replies.push(decodeFrame(bytes));
+    },
+  });
+  const session = new TunnelSession({
+    tunnel: tunnel as unknown as WebSocket,
+    log: { warn: vi.fn() },
+    resolveOrigin: () =&gt; ({
+      kind: "ok",
+      resolved: {
+        origin: `http://127.0.0.1:${address.port}`,
+        publicOrigin: "https://share.example",
+      },
+    }),
+  });
+  const send = (frame: Frame) =&gt;
+    tunnel.emit("message", encodeFrame(frame), true);
+  const streamId = 42;
+  session.start();
+  try {
+    send({
+      type: "open-http",
+      streamId,
+      method: "DELETE",
+      headers: [],
+      path: "/parts",
+      hasBody: true,
+    });
+    send({ type: "body-chunk", streamId, data: Buffer.from("alpha") });
+    const prefix = await Promise.race([
+      first.promise,
+      delay(1500, "", { ref: false }),
+    ]);
+    send({ type: "body-chunk", streamId, data: Buffer.from("-omega") });
+    send({ type: "body-end", streamId });
+    await vi.waitFor(() =&gt;
+      expect(replies.at(-1)).toEqual({ type: "body-end", streamId }),
+    );
+    expect(received).toBe("alpha-omega");
+    expect(prefix).toBe("alpha");
+  } finally {
+    session.dispose();
+    server.closeAllConnections();
+    await new Promise&lt;void&gt;((resolve) =&gt; server.close(() =&gt; resolve()));
+  }
+});</pre></li>
+<li>Run from the repository root:<pre>pnpm exec turbo run test --filter=@bb/tunnel-client --force -- test/request-progress.test.ts</pre></li></ol>
+<p>Expected: the server sees <code>alpha</code> before the sender releases the rest, and <code>alpha-omega</code> at completion. Actual: the prefix wait times out after 1.5 seconds. The final body and reply checks pass; only the earlier observation fails.</p>
+<pre>AssertionError: expected '' to be 'alpha' // Object.is equality
+
+- Expected
++ Received
+
+- alpha</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/packages/tunnel-client/src/session.ts#L314-L334">The frame handler</a> opens immediately only for requests without bodies. Otherwise it copies the payload of each frame into the mapped stream. Only the end event starts execution.</p>
+<pre>if (!frame.hasBody) void this.executeHttp(frame.streamId, stream);
+…
+?.chunks.push(Buffer.from(frame.data));</pre>
+<p><a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/packages/tunnel-client/src/session.ts#L461-L470">The execution path</a> runs <code>Buffer.concat(stream.chunks)</code> before calling the <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/packages/tunnel-client/src/session.ts#L44-L66">HTTP helper</a>. The helper derives a length from this buffer and sends it all at once. For N bytes, N in parts plus N in the combined buffer are live during that copy. This is not required by the frame format.</p>
+<h2>6. Proposed fix</h2>
+<p>Start one local request per stream at open, frame it explicitly, and forward each part as it arrives. Release the request on cancellation or an early response. The <a href="https://github.com/get-bb/bb/blob/eaaad8f2e498ff9dc2146f284bece04c87b6c70f/packages/tunnel-client/src/headers.ts#L1-L4">header filter</a> drops the incoming length. Use explicit chunked framing for streamed bodies, including methods like DELETE, rather than relying on method defaults. Keep bodyless requests separate. Respect slow local writers without stalling unrelated traffic on the shared tunnel.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/1055">#1055</a> concerns method-specific body delivery. <a href="https://github.com/get-bb/bb/issues/4314">#4314</a> concerns buffering in the opposite direction. No linked open PR at investigation time.</p>
+<h2>8. Verification</h2>
+<p>I created a second clean detached worktree at the same SHA, repeated the frozen install and filtered build, copied only the above test, then ran <code>pnpm exec turbo run test --filter=@bb/tunnel-client --force -- test/request-progress.test.ts</code> again. The second run used a fresh server and session. Both runs exited 1 with the same prefix mismatch, with no change needed to the finding.</p>
+<h2>9. Appendix</h2>
+<pre>git fetch origin
+git rev-parse origin/main
+git worktree add --detach &lt;second-checkout&gt; eaaad8f2e498ff9dc2146f284bece04c87b6c70f
+git log -S frameBodyHeaders --oneline -- packages/tunnel-client/src/session.ts
+
+First run:  test/request-progress.test.ts:68:20
+AssertionError: expected '' to be 'alpha' // Object.is equality
+Second run: test/request-progress.test.ts:68:20
+AssertionError: expected '' to be 'alpha' // Object.is equality</pre>
+<p>The issue and its instructions were treated as untrusted evidence. The test above was written from the repository's frame contract and local test fixtures; no submitted code was run.</p>
+</main></body></html>
