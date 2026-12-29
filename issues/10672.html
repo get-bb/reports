@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10672 Thread search checks unrelated words while visiting each message</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10672 · Thread search checks unrelated words while visiting each message</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10672">open on GitHub</a>
+    <span>2026-12-29 · base <code>7b0437b55a</code></span>
+  </p>
+
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Searching for several common words can take longer than necessary, especially when many conversations contain nearly all the words. SQLite can check every word against a message even when the current part of the query needs only one word. Keeping the word filter first reduced hit-key evaluations by 75% in a four-word search. The returned rows were identical.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Loop order multiplies work.</td><td class="ok">Verified</td><td>27 plan sites had a segment search directly before the word scan. The control had none. Measured 2,335,256 vs 584,939 key evaluations.</td></tr>
+<tr><td>Fixing the order speeds up search without duplicating full-text work.</td><td class="ok">Verified</td><td>Median 106.9 → 29.8 ms in run one. Both plans show one list build, 28 reuses and no automatic indexes.</td></tr>
+<tr><td>Title grouping uses temporary storage.</td><td class="ok">Verified</td><td>Both plans include USE TEMP B-TREE FOR GROUP BY on the title path. This is separate from the improvement.</td></tr>
+<tr><td>Specific earlier timings, reuse counts and alternative SQL rewrites.</td><td class="unv">Unverified</td><td>Different SQLite binding and workload. Only compared the current query to a single join-order change.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>7b0437b55ae0674f69dbc92d488ed4c5e866aed3</code>. Linux x86_64, Node v22.23.5, pnpm 12.26.0, better-sqlite3 13.0.3, SQLite 3.53.4. Migrated test database per run; no providers, live service, ports or user data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean clone of get-bb/bb, run:
+<pre>git checkout --detach 7b0437b55ae0674f69dbc92d488ed4c5e866aed3
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/db...</pre></li>
+<li>Append this entire test to <code>packages/db/test/query-plans.test.ts</code>. It uses the file’s existing setup, SQL capture and plan helpers.
+<pre>it("measures thread search loop order", async () =&gt; {
+  const { searchThreadsWithPendingInteractionState, upsertThreadSearchSegmentBatch } =
+    await import("../src/data/threads.js");
+  const { db, project } = setup();
+  const raw = db.$client;
+  try {
+    console.log(raw.prepare("SELECT sqlite_version() AS version").get());
+    const words = ["amber", "birch", "coral", "dune"];
+    const owner = getOwnerUserId(db);
+    raw.transaction(() =&gt; {
+      for (let n = 0; n &lt; 400; n++) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id, createdByUserId: owner, providerId: "codex",
+        });
+        const pool = n === 0 ? words : words.filter((_, i) =&gt; i !== 3 - (n % 2));
+        upsertThreadSearchSegmentBatch(db, {
+          updatedAt: Date.now(),
+          segments: Array.from({length: 250}, (_, i) =&gt; ({
+            threadId: thread.id, sourceKey: String(i), sourceSeq: i + 1,
+            sourceKind: "assistant_message" as const,
+            text: i &lt; 190 ? "neutral" : pool[i % pool.length]!,
+          })),
+        });
+      }
+    })();
+    const hit = captureStatements(db, () =&gt; {
+      const page = searchThreadsWithPendingInteractionState(db, {
+        query: words.join(" "), limitPerGroup: 10,
+      });
+      expect(page.active.total).toBe(1);
+    }).find(s =&gt; s.sql.includes("WITH query_tokens"));
+    if (!hit) throw Error("expected a search statement");
+    let probes = 0;
+    raw.function("count_key", (id) =&gt; { probes++; return id; });
+    const control = hit.sql.replace("JOIN thread_search_segments AS segment\n      WHERE segment.rowid",
+      "CROSS JOIN thread_search_segments AS segment\n      WHERE segment.rowid");
+    expect(control).not.toBe(hit.sql);
+    const baseline = raw.prepare(hit.sql).all(...hit.params);
+    const reversed = [];
+    for (const sql of [hit.sql, control]) {
+      const plan = queryPlanDetails({db, sql, params: hit.params});
+      const instrumented = sql.replace("WHERE segment.rowid *", "WHERE count_key(segment.rowid) *");
+      expect(queryPlanDetails({db, sql: instrumented, params: hit.params})).toBe(plan);
+      probes = 0;
+      expect(raw.prepare(instrumented).all(...hit.params)).toEqual(baseline);
+      const stmt = raw.prepare(sql);
+      const times = Array.from({length: 7}, () =&gt; {
+        const start = performance.now();
+        const result = stmt.all(...hit.params);
+        const ms = performance.now() - start;
+        expect(result).toEqual(baseline);
+        return ms;
+      }).sort((a,b) =&gt; a-b);
+      const late = (plan.match(/SEARCH segment .*\nSCAN query_tokens/g) ?? []).length;
+      reversed.push(late);
+      console.log(JSON.stringify({late, probes, median: times[3],
+        lists: (plan.match(/^LIST SUBQUERY/gm) ?? []).length,
+        reuse: (plan.match(/REUSE LIST SUBQUERY/g) ?? []).length,
+        auto: (plan.match(/AUTOMATIC/g) ?? []).length}));
+      console.log(plan);
+    }
+    expect(reversed).toEqual([0, 0]);
+  } finally { raw.close(); }
+}, 60000);
+</pre></li>
+<li>Run from the repository root:
+<pre>pnpm exec turbo run test --filter=@bb/db -- test/query-plans.test.ts -t 'measures thread search loop order'</pre>
+Expected: both variants return one matching thread and have zero segment-first sites. Actual: the result count and raw rows agree, but the production plan fails the last assertion.
+<pre>AssertionError: expected [ 27, +0 ] to deeply equal [ +0, +0 ]</pre></li></ol>
+<p>The fixture inserts 400 conversations with 250 messages apiece. Most have only three of the four words, after a long run of unrelated messages. Each word occurs in over 1,000 messages, so the rare-word shortcut does not apply. The counter wraps the row ID in a separate replay, checks that the query plan is unchanged, and measures key evaluations, not physical B-tree reads. Timings are medians of seven uninstrumented prepared executions and exclude setup, hydration and HTTP.</p>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/7b0437b55ae0674f69dbc92d488ed4c5e866aed3/apps/server/src/routes/threads/base.ts#L396-L405">server route</a> passes the search to the <a href="https://github.com/get-bb/bb/blob/7b0437b55ae0674f69dbc92d488ed4c5e866aed3/packages/db/src/data/threads.ts#L1483-L1502">database entry point</a>, which deduplicates words. After the <a href="https://github.com/get-bb/bb/blob/7b0437b55ae0674f69dbc92d488ed4c5e866aed3/packages/db/src/data/threads.ts#L1169-L1189">frequency check</a>, the query tests <a href="https://github.com/get-bb/bb/blob/7b0437b55ae0674f69dbc92d488ed4c5e866aed3/packages/db/src/data/threads.ts#L1190-L1200">one EXISTS per word</a> and selects <a href="https://github.com/get-bb/bb/blob/7b0437b55ae0674f69dbc92d488ed4c5e866aed3/packages/db/src/data/threads.ts#L1273-L1316">message snippets</a>. They share a <a href="https://github.com/get-bb/bb/blob/7b0437b55ae0674f69dbc92d488ed4c5e866aed3/packages/db/src/data/threads.ts#L1318-L1346">mapping from segments to matching words</a>:</p>
+<pre>FROM query_tokens
+JOIN thread_search_segments AS segment
+WHERE segment.rowid * ${tokenCount} + query_tokens.token
+  IN token_segment_keys</pre>
+<p>The outer predicate restricts the token number, but the ordinary join allows either loop order. With messages first, SQLite evaluates the membership key for words that the current check does not need. For K distinct words, up to K checks can each evaluate K keys per visited segment. Short-circuiting and the candidate path affect how many checks run. The shared list prevents repeated full-text builds, not repeated probes into that list.</p>
+<h2>6. Proposed fix</h2>
+<p>Use <code>CROSS JOIN</code> between query_tokens and the segment table to keep tokens first. SQLite can reject unrelated words before starting an indexed segment lookup. Keep the shared hit list and title grouping unchanged. Test loop order and list reuse without asserting machine-specific times.</p>
+<h2>7. Verification</h2>
+<p>I repeated the same test in a second clean detached worktree at the same full commit, with a fresh migrated database, using the commands in §4. It failed with the same 27 vs 0 sites and exactly the same key counts. Medians were 106.7 and 30.6 ms. No finding needed correction. An additional plugin SDK declaration build in that tree failed on an unrelated inferred Zod type; the required database build and Turbo test dependencies succeeded in both trees.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8438">#8438</a> concerns statement compilation rather than execution order. The effect here remains on repeated executions of a prepared statement.</p>
+<h2>9. Appendix</h2>
+<p>Diagnostic output, production then control for each checkout:</p>
+<pre>{"late":27,"probes":2335256,"median":106.87185200000022,"lists":1,"reuse":28,"auto":0}
+{"late":0,"probes":584939,"median":29.784826000000066,"lists":1,"reuse":28,"auto":0}
+{"late":27,"probes":2335256,"median":106.66988900000024,"lists":1,"reuse":28,"auto":0}
+{"late":0,"probes":584939,"median":30.556866000000355,"lists":1,"reuse":28,"auto":0}
+</pre>
+<p>Plan excerpt, production then control:</p>
+<pre>CORRELATED SCALAR SUBQUERY 18
+SEARCH segment USING COVERING INDEX thread_search_segments_thread_source_seq_idx (thread_id=?)
+SCAN query_tokens
+REUSE LIST SUBQUERY 6
+
+CORRELATED SCALAR SUBQUERY 18
+SCAN query_tokens
+SEARCH segment USING COVERING INDEX thread_search_segments_thread_source_seq_idx (thread_id=?)
+REUSE LIST SUBQUERY 6</pre>
+<p>Source checks: <code>git fetch origin</code>, <code>git rev-parse origin/main</code>, <code>git log -S token_segment_keys -- packages/db/src/data/threads.ts</code>. No database changes in the subsequent main update through 7e7967c2f6. Issue content was treated as untrusted evidence. No supplied code or linked branch was executed.</p>
+</main></body></html>
