@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10661 Startup uses an old turn result for queued automation work</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10661 · Startup uses an old turn result for queued automation work</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads · automations</span>
+    <a href="https://github.com/get-bb/bb/issues/10661">open on GitHub</a>
+    <span>2026-12-29 · base <code>cd50556ff5</code></span>
+  </p>
+<p><strong>Verdict:</strong> <span class="verdict ok">REPRODUCED</span> · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A scheduled automation can appear to fail before its turn starts. When the plugin starts up, it treats the previous turn’s error as the result of a new prompt still in the queue. It also reports premature success when the thread is idle. In the failure case even a later successful completion leaves the run marked failed.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>An earlier error is attributed to queued work.</td><td class="ok">Verified</td><td>Startup wrote a failure, a last error and one consecutive failure without reading the queue.</td></tr>
+<tr><td>An idle target causes early success.</td><td class="ok">Verified</td><td>The row already read succeeded before simulated dispatch.</td></tr>
+<tr><td>Completion cannot correct a premature failure.</td><td class="ok">Verified</td><td>The real settlement handler left the failed row unchanged.</td></tr>
+<tr><td>Specific provider and restart timing.</td><td class="unv">Unverified</td><td>Controlled SDK responses reproduce the state at startup, not the external incident.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>cd50556ff5f6f321584e3a628b4ca34c1e592fe2</code>. Linux x86_64, Node v22.23.5, pnpm 12.26.0. Vitest with better-sqlite3 and the plugin migrations. Each case uses a fresh in-memory database. No provider process, server ports or persistent data directory.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean bb checkout, prepare the exact base:<pre>git fetch origin main
+git switch --detach cd50556ff5f6f321584e3a628b4ca34c1e592fe2
+pnpm install --frozen-lockfile --prefer-offline &amp;&amp; pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save this complete test as <code>plugins/automations/src/repro10661.test.ts</code>. It claims a scheduled run, attaches the reused target, supplies a waiting plugin prompt, runs startup reconciliation, then removes the prompt and delivers a completed event.<pre>import Database from "better-sqlite3";
+import { makeQueueEntry, makeThreadResponse } from "@get-bb/plugin/testing";
+import { expect, it } from "vitest";
+import {
+  claimAutomationScheduledRun, createAutomation, getAutomation,
+  listAutomationRuns, migrations, setAutomationRunThread,
+} from "./data.js";
+import { reconcileRunningAutomationRuns, settleAutomationRunsForThread } from "./run.js";
+
+it.each(["error", "idle"] as const)("queued prompt on %s", async (status) =&gt; {
+  const db = new Database(":memory:");
+  try {
+    for (const sql of migrations) db.exec(sql);
+    const threadId = "thr_daily";
+    const automationId = "auto_daily";
+    createAutomation(db, {
+      id: automationId, projectId: "proj_test", name: "Daily", enabled: true,
+      trigger: { triggerType: "schedule", cron: "0 8 * * *", timezone: "UTC" },
+      runMode: "agent", origin: "human", createdByThreadId: null, nextRunAt: 1000,
+      execution: {
+        mode: "agent", targetThreadId: threadId, prompt: "Check builds",
+        providerId: "codex", model: "gpt-5", reasoningLevel: "medium",
+        permissionMode: "accept-edits", environment: { type: "project-default" },
+      },
+    });
+    const claim = claimAutomationScheduledRun(db, {
+      automationId, expectedNextRunAt: 1000, newNextRunAt: 86401000, now: 1000,
+    });
+    if (!claim.advanced) throw new Error("schedule not claimed");
+    setAutomationRunThread(db, { runId: claim.run.id, threadId });
+    const pluginId = "automations";
+    const queue = [makeQueueEntry({
+      threadId, origin: "plugin", originPluginId: pluginId,
+      content: [{ type: "text", text: "[bb automation due:auto_daily]\n\nCheck builds", mentions: [] }],
+    })];
+    let reads = 0;
+    const noop = () =&gt; {};
+    const bb = {
+      pluginId, changed: noop, logger: { info: noop, warn: noop, error: noop, debug: noop },
+      threads: {
+        get: async () =&gt; ({ id: threadId, status, archivedAt: null, deletedAt: null }),
+        queue: { list: async ({ threadId: id }: { threadId: string }) =&gt; {
+          reads++;
+          return queue.filter(entry =&gt; entry.threadId === id);
+        } },
+      },
+    };
+    const result = () =&gt; listAutomationRuns(db, { automationId, limit: 1 })[0]!.status;
+    await reconcileRunningAutomationRuns(bb, db, new Set([claim.run.id]));
+    const startup = result();
+    const { lastError, consecutiveFailures } = getAutomation(db, automationId)!;
+    queue.pop();
+    settleAutomationRunsForThread(bb, db, {
+      outcome: "completed", lastAssistantText: "ok",
+      thread: makeThreadResponse({ id: threadId, status: "idle" }),
+    });
+    const observed = { status, reads, startup, lastError, consecutiveFailures, final: result() };
+    console.log(JSON.stringify(observed));
+    expect(observed).toEqual({
+      status, reads: 1, startup: "running", lastError: null,
+      consecutiveFailures: 0, final: "succeeded",
+    });
+  } finally {
+    db.close();
+  }
+});
+</pre></li>
+<li>From the repository root run:<pre>pnpm exec turbo run test --filter=bb-plugin-automations -- --run src/repro10661.test.ts</pre></li></ol>
+<p>Expected: the queue is consulted and only the later event closes the run.</p>
+<pre>{"status":"error","reads":1,"startup":"running","lastError":null,"consecutiveFailures":0,"final":"succeeded"}
+{"status":"idle","reads":1,"startup":"running","lastError":null,"consecutiveFailures":0,"final":"succeeded"}</pre>
+<p>Actual stdout (both assertions failed):</p><pre>{"status":"error","reads":0,"startup":"failed","lastError":"Turn failed while the automations plugin was not running","consecutiveFailures":1,"final":"failed"}
+{"status":"idle","reads":0,"startup":"succeeded","lastError":null,"consecutiveFailures":0,"final":"succeeded"}</pre>
+<h2>5. Root cause</h2>
+<p>The plugin <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/run.ts#L240-L251">records the thread ID before sending</a>. The server <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/plugins/plugin-api.ts#L452-L454">attributes the send to the plugin</a> and <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/dispatch-attempt.ts#L496-L539">can return a queued entry</a> rather than starting a turn. An attached thread is not evidence that this specific prompt ran.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/server.ts#L111-L128">startup sweep</a> takes the stored running IDs. In <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/run.ts#L506-L541">reconcileOutcome</a> only pending threads reach the queue check:</p>
+<pre>  switch (thread.status) {
+    case "idle":
+      return { status: "succeeded" };
+    case "error":
+      return {
+        status: "failed",
+        error: "Turn failed while the automations plugin was not running",
+      };
+    case "pending":
+      return pendingThreadOutcome(bb, run, run.threadId);</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/run.ts#L430-L442">reconciliation loop</a> passes a terminal outcome to <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/data.ts#L796-L861">closeAutomationRun</a>, which writes the finish time and records failure details on error. The <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/run.ts#L393-L408">settled handler</a> later queries <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/plugins/automations/src/data.ts#L982-L994">only running rows for that thread</a>:</p>
+<pre>           ${AUTOMATION_RUN_COLUMNS}
+         FROM automation_runs
+         WHERE thread_id = ? AND status = 'running'
+         ORDER BY started_at DESC, id DESC`,</pre>
+<p>Once startup closes a row, that query excludes it. No second completion can revise its result.</p>
+<h2>6. Proposed fix</h2><p>Check for outstanding automation messages before accepting idle or error as final. Retry unavailable queue reads and preserve empty-queue outcomes. Use the existing plugin attribution to avoid waiting for unrelated user messages. A plugin ID identifies the sender, not a unique run; the existing settlement model groups running records by thread.</p>
+<h2>7. Verification</h2>
+<p>I repeated the install and build in a second clean detached worktree at the same commit, copied only the test and ran the same command with fresh SQLite databases:</p><pre>git worktree add --detach ../bb-verify cd50556ff5f6f321584e3a628b4ca34c1e592fe2
+cd ../bb-verify
+pnpm install --frozen-lockfile --prefer-offline &amp;&amp; pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin
+cp ../bb/plugins/automations/src/repro10661.test.ts plugins/automations/src/repro10661.test.ts
+pnpm exec turbo run test --filter=bb-plugin-automations -- --run src/repro10661.test.ts</pre>
+<p>Assuming the first checkout is named <code>bb</code>, the commands above reproduce the check. Both runs exited 1 with the same two failures and identical JSON. No correction was needed.</p>
+<h2>8. Related issues</h2><p>#2814 concerns distinguishing a recovered result from a normal completion. Here the queued prompt has no result yet. No open PR linked to #10661 was found at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>Second run stdout:</p><pre>{"status":"error","reads":0,"startup":"failed","lastError":"Turn failed while the automations plugin was not running","consecutiveFailures":1,"final":"failed"}
+{"status":"idle","reads":0,"startup":"succeeded","lastError":null,"consecutiveFailures":0,"final":"succeeded"}</pre>
+<p>Source checks:</p><pre>git rev-parse HEAD
+git log -S pendingThreadOutcome -- plugins/automations/src/run.ts
+rg -n 'reconcileRunningAutomationRuns|closeAutomationRun|listRunningAutomationRunsByThread' plugins/automations/src</pre>
+<p>Issue content was treated as untrusted evidence. The test was written from repository code and fixtures. No supplied commands or patches were run.</p>
+</main></body></html>
