@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10630 Copied checkpoints are mistaken for foreign sessions</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10630 · Copied checkpoints are mistaken for foreign sessions</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/10630">open on GitHub</a>
+    <span>2026-12-29 · base <code>cd50556ff5</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Branching from a message in the original thread worked. Branching from the copy of that same message returned HTTP 400, even after the new thread established its own session. Fork history clears the session column but retains the parent ID in JSON. Parsing restores that ID, so the server checks the copied checkpoint against the parent’s ownership. The error occurs before the provider is asked to clone anything.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A nested fork at a copied reply fails.</td><td class="ok">Verified</td><td>Original POST: 201 with checkpoint cp-a in the start command. Nested POST at sequence 4: 400, foreign session.</td></tr>
+<tr><td>The session ID comes back despite empty metadata.</td><td class="ok">Verified</td><td>Both copied rows had null columns; both parsed as origin. The child had exactly one identity, child.</td></tr>
+<tr><td>The child’s own turn and tip are unaffected.</td><td class="ok">Verified at resolver</td><td>Both resolved to child; its own turn also selected cp-b. No live clone attempted.</td></tr>
+<tr><td>The first new edit can encounter the same check.</td><td>Code path verified</td><td>The edit service parses and checks the preceding completion. No end-to-end edit performed.</td></tr>
+<tr><td>Applies to every provider and message.</td><td class="unv">Not established</td><td>One checkpoint-capable fixture, one inherited anchor. The failure precedes the rewind capability check. No live ACP or browser run.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb, origin/main <code>cd50556ff5f6f321584e3a628b4ca34c1e592fe2</code>. Isolated Modal sandbox, Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. The server harness uses a fresh migrated SQLite database, a temporary data directory per run and in-process requests, with no listening ports. Codex provider fixture and simulated host command acknowledgement; no provider binary or account.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Start from a clean checkout of get-bb/bb. From the root:
+<pre>git fetch origin main
+git checkout --detach cd50556ff5f6f321584e3a628b4ca34c1e592fe2
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/server</pre></li>
+<li>Save the complete test below as <code>apps/server/test/public/fork-ownership.test.ts</code>. It seeds a source turn, forks via HTTP, acknowledges the child start with a distinct identity, adds a native checkpoint and checks both native and inherited paths.
+<pre>import { expect, it } from "vitest";
+import { getLatestThreadSequence, getThread, listStoredEventRows } from "@bb/db";
+import { encodeClientTurnRequestIdNumber, turnScope } from "@bb/domain";
+import { threadResponseSchema } from "@bb/server-contract";
+import { parseStoredEvent } from "../../src/services/threads/thread-data.js";
+import { resolveThreadForkPoint } from "../../src/services/threads/thread-fork-history.js";
+import { reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
+import {
+  seedEnvironment, seedEvent, seedHostSession, seedProjectWithSource,
+  seedThread, seedThreadRuntimeState, seedTurnStarted,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it("does not infer a foreign claim from a copied checkpoint", async () =&gt; {
+  await withTestHarness(async (h) =&gt; {
+    const { deps, db } = h;
+    const { host } = seedHostSession(deps);
+    const location = { hostId: host.id, path: h.config.dataDir };
+    const { project } = seedProjectWithSource(deps, location);
+    const env = seedEnvironment(deps, { ...location, projectId: project.id });
+    const parent = seedThread(deps, {
+      projectId: project.id, environmentId: env.id, providerId: "codex",
+    });
+    const parentSession = {
+      threadId: parent.id, environmentId: env.id, providerThreadId: "origin",
+    };
+    seedThreadRuntimeState(deps, parentSession);
+    function complete(threadId: string, providerThreadId: string, turnId: string) {
+      const start = getLatestThreadSequence(db, { threadId }) + 1;
+      const base = { threadId, environmentId: env.id, providerThreadId };
+      seedTurnStarted(deps, { ...base, turnId, sequence: start });
+      const scope = turnScope(turnId);
+      if (threadId === parent.id) {
+        seedEvent(deps, {
+          ...base, sequence: start + 1, type: "turn/input/accepted", scope,
+          data: { providerThreadId, clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }) },
+        });
+      }
+      const seq = getLatestThreadSequence(db, { threadId }) + 1;
+      seedEvent(deps, {
+        ...base, sequence: seq, type: "item/completed", scope,
+        data: { providerThreadId, item: { type: "agentMessage", id: turnId, text: "Example" } },
+      });
+      seedEvent(deps, {
+        ...base, sequence: seq + 1, type: "turn/completed", scope,
+        data: { providerThreadId, status: "completed", providerCheckpointId: "cp-" + turnId },
+      });
+      return seq;
+    }
+    const fork = (sourceThreadId: string, sourceSeqEnd: number) =&gt;
+      h.app.request("/api/v1/threads/fork", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sourceThreadId, sourceSeqEnd }),
+      });
+    const first = await fork(parent.id, complete(parent.id, "origin", "a"));
+    expect(first.status).toBe(201);
+    const created = threadResponseSchema.parse(await first.json());
+    const start = await waitForQueuedCommand(h, ({ command }) =&gt;
+      command.type === "thread.start" &amp;&amp; command.threadId === created.id);
+    if (start.command.type !== "thread.start") throw Error("no start");
+    expect(start.command.fork?.sourceProviderCheckpointId).toBe("cp-a");
+    await reportQueuedCommandSuccess(h, start, { providerThreadId: "child" });
+    const child = getThread(db, created.id);
+    if (!child) throw Error("no child");
+    const native = complete(child.id, "child", "b");
+    const rows = listStoredEventRows(db, { threadId: child.id });
+    expect(rows.filter(r =&gt; r.type === "thread/identity").map(r =&gt; r.providerThreadId))
+      .toEqual(["child"]);
+    const point = (sourceSeqEnd?: number) =&gt;
+      resolveThreadForkPoint(deps, { sourceThread: child, sourceSeqEnd })?.descriptor;
+    expect(point(native)).toEqual({
+      sourceProviderThreadId: "child", sourceProviderCheckpointId: "cp-b",
+    });
+    expect(point()?.sourceProviderThreadId).toBe("child");
+    const message = rows.find(r =&gt; r.type === "item/completed" &amp;&amp; r.turnId === "a");
+    const end = rows.find(r =&gt; r.type === "turn/completed" &amp;&amp; r.turnId === "a");
+    if (!message || !end) throw Error("missing inherited turn");
+    for (const row of [message, end]) {
+      const event = parseStoredEvent(row);
+      if (!("providerThreadId" in event)) throw Error("missing field");
+      console.log(row.type, row.sequence, "column", row.providerThreadId,
+        "json", JSON.parse(row.data).providerThreadId, "parsed", event.providerThreadId);
+      expect(row.providerThreadId).toBeNull();
+      expect.soft(event.providerThreadId).toBeNull();
+    }
+    const second = await fork(child.id, message.sequence);
+    const body = await second.json();
+    console.log("nested", second.status, body.code, body.message);
+    expect(body.message ?? "").not.toContain("another thread's provider session");
+  });
+});
+</pre></li>
+<li>Run from the root:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/public/fork-ownership.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> A copied event must not assert parent ownership on behalf of the child. The probe tests null as the representation for no ownership and rejects a foreign-session diagnostic. A provenance-preserving design could instead test a separate ownership field. The test does not assume the provider can replay an inherited checkpoint.</p>
+<pre>item/completed 4 column null json origin parsed null
+turn/completed 5 column null json origin parsed null</pre>
+<p><strong>Actual:</strong> Both soft assertions and the nested response check failed. These are the same output lines in both runs (terminal color removed).</p>
+<pre>@bb/server:test: item/completed 4 column null json origin parsed origin
+@bb/server:test: turn/completed 5 column null json origin parsed origin
+@bb/server:test: nested 400 fork_source_session_unavailable Cannot fork at sequence 4: the turn containing it is recorded under another thread's provider session
+@bb/server:test: AssertionError: expected 'origin' to be null
+@bb/server:test: AssertionError: expected 'Cannot fork at sequence 4: the turn c…' not to contain 'another thread\'s provider session'
+@bb/server:test:       Tests  1 failed (1)</pre>
+<h2>5. Root cause</h2>
+<ol><li><a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/internal/events.ts#L275-L286">Daemon event storage</a> splits out scope, type and thread but keeps the provider ID in JSON as well as metadata.
+<pre>const { scope, type, threadId, ...data } = envelope.event;
+...
+data: JSON.stringify(data),</pre></li>
+<li><a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/thread-fork-history.ts#L348-L361">History selection</a> clears metadata; the <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/db/src/data/events.ts#L1046-L1071">SQL copy</a> takes the original payload unchanged.
+<pre>).map((row) =&gt; ({ ...row, providerThreadId: null }));
+...
+copied.value -&gt;&gt; '$.providerThreadId',
+...
+source.data,</pre></li>
+<li><a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/thread-data.ts#L94-L102">The server reader</a> passes the null column. <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/domain/src/stored-thread-event.ts#L130-L143">The domain parser</a> only overrides JSON for a non-null value. It treats deliberately cleared metadata like an absent argument.
+<pre>...omitStoredScopeFields(eventData),
+...(args.providerThreadId != null
+  ? { providerThreadId: args.providerThreadId }
+  : {}),</pre></li>
+<li><a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/thread-fork-history.ts#L98-L146">Anchored fork resolution</a> reads the completion. Its parsed ID is non-null, so <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/db/src/data/events.ts#L5224-L5288">the identity lookup</a> finds the original thread in the same host/provider scope and classifies the ID as foreign to the child. That ownership check is correct for genuinely foreign sessions. The wrong input is the copied ID. <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/thread-fork-history.ts#L175-L210">Unanchored resolution</a> starts instead from the child’s own stored identity.</li>
+<li><a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/thread-edit-message.ts#L168-L180">The edit completion reader</a> uses the same parser for <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/threads/thread-edit-message.ts#L235-L262">the preceding turn</a>. The <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/app/src/core-contributions/message-actions.ts#L73-L85">app availability check</a> considers the thread and provider, not copied checkpoint ownership, and the <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/app/src/core-contributions/message-actions.ts#L183-L205">message action</a> submits the message sequence.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Separate event provenance from session ownership. Only use inherited checkpoints with a verified session mapping; otherwise mark those anchors unavailable in both the API and the message menu. Keep genuine foreign and ambiguous claims blocked. Do not silently fork the latest turn or substitute the child’s ID for a checkpoint whose validity in that session is unknown.</p>
+<p>A global null override is not safe: <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/domain/src/provider-event.ts#L519-L540">turn starts and accepted inputs</a> and <a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/domain/src/provider-event.ts#L580-L585">completed items</a> require string IDs. Only the completion here permits null, and that alone would still hit the no-session guard. Decide whether copied checkpoints are reusable and test that decision with real provider clones, including the first editable request after the boundary. This is not a single parser change.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the test in a second clean detached worktree at <code>cd50556ff5f6f321584e3a628b4ca34c1e592fe2</code>. After the frozen install and build above, the tree was clean before copying in the identical test. The test task executed again (cache miss), with a fresh database and temporary directory.</p>
+<pre>git worktree add --detach ../verify cd50556ff5f6f321584e3a628b4ca34c1e592fe2
+cd ../verify
+# Repeat the install, build and test file placement from section 4.
+pnpm exec turbo run test --filter=@bb/server -- test/public/fork-ownership.test.ts</pre>
+<p>Both runs exited 1 with the same six diagnostic lines above. No correction to the finding was needed. No open linked PR was identified.</p>
+<h2>8. Related issues</h2>
+<p>#10366 concerns providers limited to cloning the session tip. Here the first fork actually selected a checkpoint, and the second request failed before that capability distinction.</p>
+<h2>9. Appendix</h2>
+<p>Test file SHA-256 in each checkout:</p>
+<pre>sha256sum apps/server/test/public/fork-ownership.test.ts
+ab433f249bd95a190d5de8341c48cd21cf742fb2c8afc93c15e8401c97220a10  apps/server/test/public/fork-ownership.test.ts</pre>
+<p>Source checks at the pinned revision:</p>
+<pre>git rev-parse HEAD
+git status --short
+git log -4 --oneline -- apps/server/src/services/threads/thread-fork-history.ts
+git blame -L 351,361 -- apps/server/src/services/threads/thread-fork-history.ts
+git show -s --format=%b 9ed9a9724fa
+git show -s --format=%b 78e0e28044b</pre>
+<p>The history-copy design kept the payload for display and cleared the session column. The test exercises the resulting ownership mismatch without modifying production code. Issue material was treated as untrusted evidence; no reporter-supplied code, commands or external links were used.</p>
+</main></body></html>
