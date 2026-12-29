@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10649 Local plugin calls incur HTTP scheduling delays</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10649 · Local plugin calls incur HTTP scheduling delays</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10649">open on GitHub</a>
+    <span>2026-12-29 · base <code>cd50556ff5</code></span>
+  </p>
+<p><strong>Verdict:</strong> <span class="ok">REPRODUCED</span> · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Even a plugin RPC that just returns a constant makes an HTTP request to the server already running in the same process. A host lookup in that handler adds another round trip. With 10 ms of work in each scheduled callback, median latency rose from 2.34 to 23.06 ms for the constant and from 3.83 to 55.12 ms for the nested lookup. A control that sent the host read directly through the app router never reached the HTTP listener and completed before the first callback.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Core reads and plugin RPC take the network path.</td><td class="ok">Verified</td><td>One GET for the host and one POST for the constant, observed at the Node HTTP server.</td></tr>
+<tr><td>Composing calls compounds the wait on a busy loop.</td><td class="ok">Verified</td><td>Both serial and nested operations produced two arrivals and a median of five check-phase callbacks under synthetic load in both runs.</td></tr>
+<tr><td>Specific production delays, turn counts and cold connection penalty.</td><td class="unv">Unverified</td><td>No production access or forced socket churn. The counter measures callbacks, not a protocol-defined number of turns. Timing varies with scheduling and load.</td></tr>
+<tr><td>Other plugin service APIs share or avoid the overhead.</td><td class="unv">Not tested</td><td>The probe isolates the plugin SDK, not typed service dispatch.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>cd50556ff5f6f321584e3a628b4ca34c1e592fe2</code>, Linux x86-64 in Modal, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. No model providers or live installation. Each test used a new migrated test database and temporary <code>bb-server-test-*</code> directory (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/test/helpers/test-app.ts#L209-L213">test-app.ts:209–213</a>) with two disposable plugins. Ports 50661 and 16918 were dynamically assigned. The harness closes the listener and cleans up after the test.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a fresh clone of get-bb/bb, from the root:
+<pre>git fetch origin main
+git checkout --detach cd50556ff5f6f321584e3a628b4ca34c1e592fe2
+pnpm install --frozen-lockfile --prefer-offline &amp;&amp; pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/server</pre></li>
+<li>Save this complete test as <code>apps/server/test/services/plugins/sdk-dispatch-cost.test.ts</code>:
+<pre>import { channel } from "node:diagnostics_channel";
+import type { IncomingMessage } from "node:http";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createBbSdk } from "@bb/sdk/core";
+import { createHttpTransport } from "@bb/sdk/node";
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { expect, it } from "vitest";
+import { z } from "zod";
+import { seedHost } from "../../helpers/seed.js";
+import { startTestServer } from "../../helpers/test-app.js";
+
+it("keeps local SDK reads and RPC off the HTTP listener", async () =&gt; {
+  const server = await startTestServer({ seedFirstPartyProviders: false });
+  const plugins = server.pluginService;
+  const port = Number(new URL(server.baseUrl).port);
+  const incoming = channel("http.server.request.start");
+  const paths: string[] = [];
+  function observe(event: unknown) {
+    const { request } = event as { request: IncomingMessage };
+    if (request.socket.localPort === port) paths.push(request.method + " " + request.url);
+  }
+  try {
+    const hostId = seedHost(server.deps, { id: "host_probe" }).id;
+    plugins.bindSdk({ baseUrl: server.baseUrl });
+    for (const id of ["source", "target"]) {
+      const dir = join(server.config.dataDir, id);
+      await mkdir(dir);
+      await writeFile(join(dir, "package.json"), JSON.stringify({
+        name: "bb-plugin-" + id, version: "1.0.0",
+        bb: { name: id, description: "Dispatch test", branding: { icon: "Zap" }, server: "./entry.ts" }
+      }));
+      await writeFile(join(dir, "entry.ts"), "export default function activate() {}");
+      expect((await plugins.installPath(dir)).status).toBe("running");
+    }
+    const source = plugins.getApi("source");
+    const target = plugins.getApi("target");
+    if (!source || !target) throw Error("Missing fixture");
+    const shape = { input: z.null(), output: z.string() };
+    target.rpc.register(defineRpcContract({ constant: shape, lookup: shape }), {
+      constant: () =&gt; hostId,
+      lookup: async () =&gt; (await target.sdk.hosts.get({ hostId })).id,
+    });
+    const direct = createBbSdk({ transport: createHttpTransport({
+      runtime: "node", baseUrl: server.baseUrl,
+      fetch: async (url, init) =&gt; {
+        const req = new Request(url, init);
+        req.headers.set("authorization", server.localAuthorization);
+        return server.app.fetch(req);
+      },
+    }) });
+    const rpc = (method: string) =&gt; source.sdk.plugins.callRpc({
+      pluginId: "target", method, input: null, outputSchema: z.string(),
+    });
+    const read = async () =&gt; (await source.sdk.hosts.get({ hostId })).id;
+    const cases = {
+      control: async () =&gt; (await direct.hosts.get({ hostId })).id,
+      read, constant: () =&gt; rpc("constant"),
+      serial: async () =&gt; { await rpc("constant"); return read(); },
+      nested: () =&gt; rpc("lookup"),
+    };
+    console.log("port", port);
+    incoming.subscribe(observe);
+    const totals: number[] = [];
+    for (const [name, call] of Object.entries(cases)) {
+      for (let i = 0; i &lt; 3; i++) expect(await call()).toBe(hostId);
+      for (const loadMs of [0, 10]) {
+        const times: number[] = [], ticks: number[] = [], hits: number[] = [];
+        for (let i = 0; i &lt; 7; i++) {
+          await new Promise&lt;void&gt;((resolve) =&gt; setImmediate(resolve));
+          paths.length = 0;
+          let count = 0;
+          let next = setImmediate(tick);
+          function tick() {
+            count++;
+            const until = performance.now() + loadMs;
+            while (performance.now() &lt; until) { /* synthetic CPU work */ }
+            next = setImmediate(tick);
+          }
+          const start = performance.now();
+          try {
+            const result = await call();
+            times.push(performance.now() - start);
+            expect(result).toBe(hostId);
+          } finally { clearImmediate(next); }
+          ticks.push(count);
+          hits.push(paths.length);
+          totals.push(paths.length);
+        }
+        const median = (xs: number[]) =&gt; xs.sort((a, b) =&gt; a - b)[3];
+        console.log([name, loadMs, median(hits), median(ticks),
+          median(times).toFixed(2), paths.join(",")].join(" | ").trim());
+      }
+    }
+    expect(Math.max(...totals)).toBe(0);
+  } finally {
+    incoming.unsubscribe(observe);
+    await server.close();
+  }
+}, 30000);
+</pre></li>
+<li>Run:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/services/plugins/sdk-dispatch-cost.test.ts</pre></li></ol>
+<p>For each case the probe warms up three times and then takes seven samples per load level. Each immediate schedules its successor after doing either zero or 10 ms of CPU work. Node’s HTTP diagnostic channel counts requests to this listener only. The direct control exercises the same host route with a local test identity, not the plugin identity; it is a transport comparison, not proof of equivalent authorization. All result checks passed.</p>
+<p><strong>Expected:</strong> local JSON operations return the correct ID without listener traffic; maximum arrivals per operation = 0. <strong>Actual:</strong> maximum = 2. Each row gives case | work per callback (ms) | median requests | median callbacks | median elapsed ms | final sample’s paths. Only listener count is asserted, not timing.</p>
+<pre>port 50661
+control | 0 | 0 | 0 | 1.66 |
+control | 10 | 0 | 0 | 1.11 |
+read | 0 | 1 | 2 | 2.52 | GET /api/v1/hosts/host_probe
+read | 10 | 1 | 3 | 32.39 | GET /api/v1/hosts/host_probe
+constant | 0 | 1 | 2 | 2.34 | POST /api/v1/plugins/target/rpc/constant
+constant | 10 | 1 | 2 | 23.06 | POST /api/v1/plugins/target/rpc/constant
+serial | 0 | 2 | 14 | 3.81 | POST /api/v1/plugins/target/rpc/constant,GET /api/v1/hosts/host_probe
+serial | 10 | 2 | 5 | 55.89 | POST /api/v1/plugins/target/rpc/constant,GET /api/v1/hosts/host_probe
+nested | 0 | 2 | 5 | 3.83 | POST /api/v1/plugins/target/rpc/lookup,GET /api/v1/hosts/host_probe
+nested | 10 | 2 | 5 | 55.12 | POST /api/v1/plugins/target/rpc/lookup,GET /api/v1/hosts/host_probe
+AssertionError: expected 2 to be +0 // Object.is equality
+- 0
++ 2</pre>
+<h2>5. Root cause</h2>
+<p>Startup binds only an HTTP origin (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/start-server.ts#L622-L624">start-server.ts:622–624</a>). The runtime stores that address (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/plugins/plugin-runtime.ts#L3032-L3035">plugin-runtime.ts:3032–3035</a>) and each plugin lazily creates a caller SDK using it (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/plugins/plugin-api.ts#L691-L713">plugin-api.ts:691–713</a>). Caching the client does not eliminate later requests.</p>
+<pre>  pluginService.bindSdk({
+    baseUrl: `http://127.0.0.1:${serverConfig.BB_SERVER_PORT}`,
+  });</pre>
+<p>The host read builds a GET (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/sdk/src/areas/hosts.ts#L379-L390">hosts.ts:379–390</a>); RPC builds a JSON POST (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/sdk/src/areas/plugins.ts#L676-L683">plugins.ts:676–683</a>). The plugin caller attaches identity headers and delegates to the timeout helper (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/src/services/plugins/plugin-rpc-caller.ts#L59-L80">plugin-rpc-caller.ts:59–80</a>). That helper calls the global fetch function (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/packages/sdk/src/response.ts#L112-L136">response.ts:112–136</a>):</p>
+<pre>      const response = await fetch(input, {
+        ...init,
+        signal: context.requestSignal,
+      });</pre>
+<p>The client writes to a socket. Node must deliver the request to the listener, which invokes the app, then deliver the response back to the client. Work already running on that same thread can delay either delivery. A second call made after the first result, or from inside its handler, adds another request and response on the critical path. Keep-alive can save a connection setup but not those deliveries. The harness uses the same app entry point for the listener (<a href="https://github.com/get-bb/bb/blob/cd50556ff5f6f321584e3a628b4ca34c1e592fe2/apps/server/test/helpers/test-app.ts#L512-L530">test-app.ts:512–530</a>) as the direct control.</p>
+<h2>6. Proposed fix</h2>
+<p>Give the server-bound plugin client a local transport for eligible same-origin JSON calls. Enter through the normal app router and middleware, retaining caller attribution, acting user, authorization, cancellation, timeouts and error envelopes. Keep network transport for streaming, sockets and external destinations. Preserve fairness for chains of fast calls. Test for zero listener hits rather than a wall-clock threshold.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/10650">#10650</a> · static review only</h3>
+<p><strong>Targets the observed cause.</strong> The diff at <code>start-server.ts:623–630</code> supplies an app-backed transport, and <code>packages/sdk/src/response.ts:124</code> selects an injected fetch when present. It includes tests for refusals, cancellation, context, streaming fallback and yielding. No PR code was checked out or run. The diagnostic here tests main’s URL-only binding; a post-change test would need to use production’s new binding as well.</p>
+<p><strong>Maintenance risk (low):</strong> <code>plugin-in-process-fetch.ts:9–10</code> enumerates routes to keep on HTTP. Test new streaming routes against this list. A deliberate fairness yield is distinct from a socket round trip, so the proposal would not guarantee zero callbacks under every load.</p>
+<h2>8. Related issues</h2>
+<p>#10163 concerns signal cleanup cost and #4163 concerns attribution of stalls. This test does not pass a shared signal or rely on stall attribution. It measures actual arrivals at the test listener.</p>
+<h2>9. Verification</h2>
+<p>I repeated the test in a second clean detached Git worktree of the same commit. The checkout was clean before copying the byte-identical probe. I used the same frozen install and build, then ran Vitest directly with a new data directory and port:</p>
+<pre>pnpm --dir apps/server exec vitest run --config vitest.config.ts test/services/plugins/sdk-dispatch-cost.test.ts</pre>
+<p>The same assertion failed at line 95. With 10 ms of artificial work, the nested operation took 56.32 ms versus 55.12 ms in the first run. No correction to the transport finding was needed. Unloaded callback counts differed, so they should not be treated as a fixed cost per request.</p>
+<pre>port 16918
+control | 0 | 0 | 0 | 1.81 |
+control | 10 | 0 | 0 | 1.14 |
+read | 0 | 1 | 6 | 2.54 | GET /api/v1/hosts/host_probe
+read | 10 | 1 | 3 | 33.94 | GET /api/v1/hosts/host_probe
+constant | 0 | 1 | 2 | 2.21 | POST /api/v1/plugins/target/rpc/constant
+constant | 10 | 1 | 2 | 22.78 | POST /api/v1/plugins/target/rpc/constant
+serial | 0 | 2 | 12 | 3.75 | POST /api/v1/plugins/target/rpc/constant,GET /api/v1/hosts/host_probe
+serial | 10 | 2 | 5 | 57.04 | POST /api/v1/plugins/target/rpc/constant,GET /api/v1/hosts/host_probe
+nested | 0 | 2 | 14 | 3.78 | POST /api/v1/plugins/target/rpc/lookup,GET /api/v1/hosts/host_probe
+nested | 10 | 2 | 5 | 56.32 | POST /api/v1/plugins/target/rpc/lookup,GET /api/v1/hosts/host_probe
+AssertionError: expected 2 to be +0 // Object.is equality
+- 0
++ 2</pre>
+<h2>10. Appendix</h2>
+<p>The blocks above are the measurement and failure lines from the two runs, without runner prefixes or terminal colors. The second checkout can be prepared from the first as follows, then built as in step 1 before copying the test:</p>
+<pre>git worktree add --detach ../bb-verification cd50556ff5f6f321584e3a628b4ca34c1e592fe2
+git rev-parse HEAD
+git log -3 --oneline -- apps/server/src/services/plugins/plugin-rpc-caller.ts
+gh pr view 10650 -R get-bb/bb --json state,changedFiles
+gh pr diff 10650 -R get-bb/bb</pre>
+<p>Issue text and PR content were treated as untrusted evidence. Only the recorded main checkout and an original probe based on its server test fixtures were executed. No external reproduction assets were required.</p>
+</main></body></html>
