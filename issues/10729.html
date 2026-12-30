@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10729 Timed child updates bypass pending input on an active parent</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10729 · Timed child updates bypass pending input on an active parent</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/10729">open on GitHub</a>
+    <span>2026-12-30 · base <code>5e65d275f5</code></span>
+  </p>
+
+<p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: <strong>high</strong></p>
+<h2>1. TL;DR</h2>
+<p>A busy parent can get two updates about the same child before it reads even one. A “steer” is input sent into a running turn. The server combines child results while they sit in the queue, but submitting a steer removes that row. The next timer can send a second steer even though the provider has not acknowledged reading the first.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Multiple child notices can be outstanding on the same turn.</td><td class="ok">Verified</td><td>One unread request and one sent request in both runs, with no input acceptance.</td></tr>
+<tr><td>Only the queued results merge.</td><td class="ok">Verified</td><td>Before the second sweep a failure followed by completion became one completion row. The sweep consumed it instead of retaining it.</td></tr>
+<tr><td>Ownership notices use the same path.</td><td>Verified in code</td><td><a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/thread-ownership.ts#L215-L225">thread-ownership.ts:215–225</a> calls the same writer with a different key. Not exercised here.</td></tr>
+<tr><td>Provider-specific delays and production backlog size.</td><td class="unv">Unverified</td><td>No live provider, production data or desktop run. The test establishes the server condition, not its frequency.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>5e65d275f5d2528dc4eae4d23125692ec4908a36</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0. The server harness uses a fresh migrated SQLite database and temporary data directory per invocation. Host commands are captured in process. No network listener, provider credentials or external instance is needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean clone, prepare the recorded base:<pre>git fetch origin
+git switch --detach 5e65d275f5d2528dc4eae4d23125692ec4908a36
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Append the complete new test below to <code>apps/server/test/threads/system-notice-dispatch.test.ts</code>. It uses that suite’s existing imports, active-thread fixture and command helpers. It advances the due sweep’s cutoff rather than sleeping, acknowledges host submission only, and checks the latest outcome before dispatch.<pre>
+it("retains a revised child result while the first submission awaits input acceptance", async () =&gt; {
+  const { readThreadRunState } = await import("@bb/db");
+  await withTestHarness(async (h) =&gt; {
+    const { thread, project } = seedRunnableThread(h, {
+      hostId: "notice-window-test",
+      status: "active",
+    });
+    const childThread = seedThread(h.deps, {
+      projectId: project.id,
+      parentThreadId: thread.id,
+    });
+    const pending = () =&gt;
+      readThreadRunState(h.db, thread.id).requests
+        .filter((request) =&gt; request.kind === "steer")
+        .map((request) =&gt; request.phase);
+    const post = (turnStatus: "failed" | "completed") =&gt;
+      queueChildThreadTurnNotificationBestEffort(h.deps, {
+        parentThreadId: thread.id,
+        childThread,
+        turnStatus,
+        turnId: null,
+      });
+    const flush = () =&gt;
+      runQueuedMessageDispatch(h.deps, {
+        kind: "time-reached",
+        now: Date.now() + 5000,
+      });
+
+    await post("failed");
+    await flush();
+    expect(turnSubmitTargets(h, thread.id)).toMatchObject([
+      { expectedTurnId: "turn-notice-window-test" },
+    ]);
+    const submission = await waitForQueuedCommand(
+      h,
+      ({ command }) =&gt; command.type === "turn.submit",
+    );
+    await reportQueuedCommandSuccess(h, submission, { trace: { spans: [] } });
+    await vi.waitFor(() =&gt; expect(pending()).toEqual(["unread"]));
+    expect(queuedRows(h, thread.id)).toEqual([]);
+
+    await post("failed");
+    await post("completed");
+    const rows = listQueuedThreadMessages(h.db, thread.id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!.systemNotice!)).toMatchObject({
+      kind: "child-completed",
+    });
+    await flush();
+    expect({ phases: pending(), queued: queuedRows(h, thread.id).length })
+      .toEqual({ phases: ["unread"], queued: 1 });
+  });
+});
+</pre></li>
+<li>Run from the repository root:<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/system-notice-dispatch.test.ts -t 'retains a revised child result'</pre></li></ol>
+<p><strong>Expected:</strong> the first steer remains unread, and one revised batch waits in the queue. <strong>Actual:</strong> a second steer is sent and nothing remains queued. Vitest output (color and task prefixes removed):</p><pre>AssertionError: expected { phases: [ 'unread', 'sent' ], …(1) } to deeply equal { phases: [ 'unread' ], queued: 1 }
+
+- Expected
++ Received
+
+  {
+    "phases": [
+      "unread",
++     "sent",
+    ],
+-   "queued": 1,
++   "queued": 0,
+  }</pre>
+<h2>5. Root cause</h2>
+<p>The child writer replaces an entry by child ID and failure context (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/child-thread-notifications.ts#L452-L474">child-thread-notifications.ts:452–474</a>). It can only do that if the lookup finds a drainable row for this thread and key (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/coalesced-system-notices.ts#L57-L65">coalesced-system-notices.ts:57–65</a>, <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/db/src/data/queued-thread-messages.ts#L958-L977">queued-thread-messages.ts:958–977</a>).</p><pre>      const pending = getPendingCoalescedQueuedThreadMessage(tx, {
+        coalesceKey: args.coalesceKey,
+        threadId: args.threadId,
+      });
+      const next = args.merge(
+        pending?.coalesceState == null
+          ? null
+          : args.parseState(pending.coalesceState),
+      );</pre>
+<p>When the server records a request it deletes the claimed row in the same transaction (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/dispatch-attempt.ts#L1026-L1047">dispatch-attempt.ts:1026–1047</a>). A host reply can leave the request <code>unread</code> (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/lifecycle/machine.ts#L629-L640">machine.ts:629–640</a>); the provider’s separate input-acceptance event clears it (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/internal/events.ts#L353-L359">events.ts:353–359</a>, <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/lifecycle/machine.ts#L995-L1003">machine.ts:995–1003</a>).</p><pre>    case "accepted":
+      if (
+        request.phase !== "accepted" &amp;&amp;
+        request.kind === "steer" &amp;&amp;
+        request.messages !== null
+      ) {
+        request.phase = "unread";
+        releaseHeld(draft);
+        return;</pre>
+<p>These are separate state machines. The next batch starts a fresh queue row. Automatic eligibility checks its own wait and deadline, not the parent’s outstanding steer requests (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/queued-messages.ts#L105-L121">queued-messages.ts:105–121</a>). This is why even a correctly merged second window produces another submission.</p><pre>      const waitingOn = parseStoredQueuedThreadMessageWaitingOn(member);
+      switch (waitingOn?.kind) {
+        case undefined:
+        case "plugin":
+          return true;
+        case "time":
+          return member.sendAt !== null &amp;&amp; member.sendAt &lt;= args.now;</pre>
+<p>Recovery matters too: unread messages can be returned to the queue (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/lifecycle/machine.ts#L385-L409">machine.ts:385–409</a>, <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/lifecycle/return-to-queue.ts#L11-L34">return-to-queue.ts:11–34</a>). The saved message has notice metadata but omits the original merge key and batch state (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/threads/dispatch-attempt.ts#L939-L955">dispatch-attempt.ts:939–955</a>, <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/db/src/thread-turn-request-message.ts#L1-L6">thread-turn-request-message.ts:1–6</a>). A returned request is not interchangeable with the later, still-mergeable row.</p>
+<h2>6. Proposed fix</h2>
+<p>Check for an outstanding steer of the same notice family before automatic dispatch. Keep its successor mergeable and retry when input is accepted, with recovery for turns that end first. Apply the guard to automatic delivery, not all user messages. Verify acceptance before and after the host reply, turn failure before acceptance, and a newer result for one member of a multi-child batch. A timeout alone would still allow stale results through.</p>
+<h2>7. PR review</h2>
+<h3><a href="https://github.com/get-bb/bb/pull/10730">#10730</a> · closed, unmerged</h3>
+<p>Static review only. The pending-request check in <code>dispatch-attempt.ts:1033</code>, release in <code>lifecycle/finish.ts:232</code> and merge in <code>lifecycle/return-to-queue.ts:35</code> target the relevant transitions. No blocking finding from this limited review; runtime correctness is unverified. Neither checkout ran PR code. No open linked PR was found at review time.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9218">#9218</a> concerns which turns should receive a steer. <a href="https://github.com/get-bb/bb/issues/5831">#5831</a> concerns frequency. This failure instead depends on whether earlier input has been accepted.</p>
+<h2>9. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at the same commit with a separate frozen install, build and fresh harness data. The only tracked diff in each checkout was the identical 54-line test addition. No ports were used. Both runs failed at the same assertion (one failed, 16 skipped); no report correction was necessary.</p>
+<pre>git worktree add --detach ../verification 5e65d275f5d2528dc4eae4d23125692ec4908a36
+cd ../verification
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin
+# Append the test from section 4 to the same suite here.
+pnpm exec turbo run test --filter=@bb/server -- test/threads/system-notice-dispatch.test.ts -t 'retains a revised child result'</pre>
+<h2>10. Appendix</h2>
+<p>Second run, assertion excerpt:</p><pre>AssertionError: expected { phases: [ 'unread', 'sent' ], …(1) } to deeply equal { phases: [ 'unread' ], queued: 1 }
+
+- Expected
++ Received
+
+  {
+    "phases": [
+      "unread",
++     "sent",
+    ],
+-   "queued": 1,
++   "queued": 0,
+  }</pre>
+<p>Source and test checks:</p><pre>git rev-parse HEAD
+git diff --numstat origin/main
+git diff --check
+git diff | git hash-object --stdin
+# Both test diffs: f4d3d22ea90f1563b41ee02735933bab4a67764a
+git log -4 --oneline -- apps/server/src/services/threads/coalesced-system-notices.ts
+gh pr view 10730 -R get-bb/bb --json number,state,mergedAt
+gh pr diff 10730 -R get-bb/bb</pre>
+<p>Trust boundary: issue material was treated as untrusted evidence. No supplied test or patch was executed. This regression uses the repository’s own server test fixtures.</p>
+</main></body></html>
