@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10734 MCP connections dial the destination instead of the configured proxy</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10734 · MCP connections dial the destination instead of the configured proxy</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · confirmed-repro</span>
+    <a href="https://github.com/get-bb/bb/issues/10734">open on GitHub</a>
+    <span>2026-12-30 · base <code>5e65d275f5</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>On a network that requires a proxy, the gateway can lose contact with both an MCP server and its sign-in service. In two checkouts, a standard Node HTTPS request reached the configured proxy listener, but both gateway requests connected to the destination listener instead. The gateway chooses its own connection agents, so enabling Node’s default proxy support does not change their route. The test measures accepted TCP connections, not the error text a particular firewall returns.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Node starts with working proxy support.</td><td class="yes">Verified in test</td><td>For the same URL the standard client switched from proxy to direct when the host matched NO_PROXY.</td></tr>
+<tr><td>Guarded HTTPS does not follow that route.</td><td class="yes">Verified</td><td>Both send and fetch reached the origin even without a matching exclusion. Neither used a mocked fetch.</td></tr>
+<tr><td>The failure can affect token renewal and MCP calls.</td><td class="yes">Verified path</td><td>Both production callers use the tested transport. They share the agent choice.</td></tr>
+<tr><td>Exact provider failure, release behavior and a proposed local workaround.</td><td class="unv">Unverified</td><td>No installed bundle, outside service, real sign-in or proposed patch was used.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb, origin/main at <code>5e65d275f5d2528dc4eae4d23125692ec4908a36</code>. Debian 12 x86-64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2. This Node version supports the <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/docs/configuration.md#L30-L59">documented launcher flags</a>. No bb instance, provider, persistent data, or real proxy was required. Each run used its own temporary directory and two loopback TCP listeners.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout of get-bb/bb, build the test prerequisites:
+<pre>git fetch origin main
+git switch --detach 5e65d275f5d2528dc4eae4d23125692ec4908a36
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save this whole test as <code>plugins/mcp-gateway/src/oauth/routing.test.ts</code>:
+<pre>import { execFile } from "node:child_process";
+import { createServer } from "node:net";
+import { promisify } from "node:util";
+import { expect, it } from "vitest";
+
+it("routes guarded HTTPS over the selected proxy", async () =&gt; {
+  const routes: string[] = [];
+  function sink(route: string) {
+    return createServer(socket =&gt; {
+      routes.push(route);
+      socket.on("error", () =&gt; {});
+      socket.destroy();
+    });
+  }
+  const proxy = sink("proxy");
+  const direct = sink("direct");
+  async function open(server: ReturnType&lt;typeof sink&gt;) {
+    await new Promise&lt;void&gt;(done =&gt; server.listen(0, "127.0.0.1", done));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw Error("listener unavailable");
+    return addr.port;
+  }
+  try {
+    const port = await open(proxy);
+    const origin = await open(direct);
+    console.log("fixture ports", port, origin);
+    const program = `
+      import { request } from "node:https";
+      import { createAddressGuard } from "./src/oauth/guard.ts";
+      const dest = "https://route.invalid:${origin}/";
+      const guard = createAddressGuard({
+        serverUrl: dest, resolve: async () =&gt; ["127.0.0.1"]
+      });
+      // The listeners end every connection. Only the TCP destination matters.
+      await new Promise(done =&gt; {
+        request(dest, {
+          family: 4,
+          lookup: (_host, _opts, cb) =&gt; cb(null, "127.0.0.1", 4),
+          signal: AbortSignal.timeout(1500)
+        })
+          .on("error", done).end();
+      });
+      for (const entry of [guard.send, guard.fetch]) {
+        await entry(dest, {signal: AbortSignal.timeout(1500)}).catch(() =&gt; {});
+      }
+    `;
+    async function sample(exclude: string) {
+      routes.length = 0;
+      await promisify(execFile)(process.execPath, [
+        "--use-env-proxy", "--import", "tsx", "--input-type=module", "-e", program
+      ], {
+        env: {
+          PATH: process.env.PATH,
+          HTTPS_PROXY: "http://127.0.0.1:" + port,
+          NO_PROXY: exclude,
+          TMPDIR: process.env.TMPDIR
+        }, timeout: 7500
+      });
+      return routes.join(",");
+    }
+    const via = await sample("unrelated.invalid");
+    console.log("control,send,fetch:", via);
+    const bypass = await sample("route.invalid");
+    console.log("NO_PROXY match:", bypass);
+    expect(bypass).toBe("direct,direct,direct");
+    expect(via).toBe("proxy,proxy,proxy");
+  } finally {
+    proxy.close();
+    direct.close();
+  }
+}, 20000);
+</pre></li>
+<li>From the repository root run:
+<pre>TMPDIR="$(mktemp -d)" pnpm --dir plugins/mcp-gateway exec vitest run src/oauth/routing.test.ts</pre></li></ol>
+<p>The three entries are Node’s default HTTPS client, the gateway’s upstream sender, then the gateway’s OAuth fetcher. Each listener records the accepted connection and closes immediately. The deliberate transport errors are ignored; a missing connection cannot count as a match. The test hostname is synthetic, and the direct lookup maps it to loopback. No TLS or OAuth exchange is needed.</p>
+<h3>Expected</h3>
+<pre>control,send,fetch: proxy,proxy,proxy
+NO_PROXY match: direct,direct,direct</pre>
+<h3>Actual (both runs, exit 1)</h3>
+<pre>control,send,fetch: proxy,direct,direct
+NO_PROXY match: direct,direct,direct
+AssertionError: expected 'proxy,direct,direct' to be 'proxy,proxy,proxy' // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/engine/upstream.ts#L517-L535">The upstream client</a> obtains <code>send</code> from the address guard. <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/manager.ts#L1037-L1061">Refresh authorization</a> receives <code>fetchFn: guardFor(connection).fetch</code> from <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/manager.ts#L403-L408">the same factory</a>. Both <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/guard.ts#L369-L383">entry points</a> reach <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/guard.ts#L350-L364">deliver</a> after <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/guard.ts#L322-L340">address checks</a>. Without a custom fetch implementation the guard constructs these agents:</p>
+<pre>    agents ??= {
+      "http:": new HttpAgent({ keepAlive: true, timeout: IDLE_SOCKET_MS }),
+      "https:": new HttpsAgent({ keepAlive: true, timeout: IDLE_SOCKET_MS }),
+    };
+    return pinnedFetch(url, target.addresses, agents, resource, init);</pre>
+<p><a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/guard.ts#L211-L222">pinnedFetch</a> explicitly passes the selected agent to Node, along with <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/guard.ts#L127-L152">the validated address lookup</a>:</p>
+<pre>  const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+  const agent = url.protocol === "https:" ? agents["https:"] : agents["http:"];
+
+  return new Promise&lt;Response&gt;((resolve, reject) =&gt; {
+    const outgoing = send(
+      url,
+      {
+        method: request.method,
+        headers,
+        agent,
+        lookup: pinnedLookup(addresses),
+        signal: callerSignal(resource, init) ?? request.signal,</pre>
+<p>Neither constructor takes proxy settings. The explicit agent replaces the default one that handled the control request. The lookup selects allowed destination addresses; it does not choose a proxy. Once an HTTPS destination is admitted, the transport makes the same agent choice regardless of its address class. If direct outbound connections are blocked, the request can fail before the remote service sees it.</p>
+<h2>6. Proposed fix</h2>
+<p>Make guarded routing honor the launcher’s proxy policy while preserving validated destination addresses and direct NO_PROXY routing. First decide how to enforce the destination check when a proxy handles name resolution. A hostname-based tunnel can resolve the destination separately from bb, so swapping agents alone would not establish that the connection used an approved address. Keep <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/plugins/mcp-gateway/src/oauth/guard.test.ts#L170-L213">the existing address-pinning test</a> and add coverage for proxy routing, exclusions, disabled proxy support and destination validation before changing the sign-in transport.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the frozen install, build and test in a second clean detached worktree at the recorded commit, with a fresh temporary directory and new ports. Both builds completed all six tasks. The test files matched byte for byte. The matching-exclusion check passed, then the routing assertion at line 66 failed in both runs. No correction was needed. A fresh fetch still pointed to this commit. No linked open pull request was found.</p>
+<h2>8. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/9184">#9184</a> concerns the guard’s destination validation. <a href="https://github.com/get-bb/bb/issues/10026">#10026</a> concerns token availability, a separate problem from which socket receives a request.</p>
+<h2>9. Appendix</h2>
+<p>Relevant log excerpts, with terminal colors removed. Ports are listed proxy first, destination second.</p>
+<pre>First checkout
+fixture ports 31111 41158
+control,send,fetch: proxy,direct,direct
+NO_PROXY match: direct,direct,direct
+
+Second checkout
+fixture ports 56823 62589
+control,send,fetch: proxy,direct,direct
+NO_PROXY match: direct,direct,direct
+
+Expected: "proxy,proxy,proxy"
+Received: "proxy,direct,direct"</pre>
+<p>Verification commands in addition to the steps above (repeat the install, build and test in the worktree):</p>
+<pre>git worktree add --detach "$CHECKOUT" 5e65d275f5d2528dc4eae4d23125692ec4908a36
+git rev-parse HEAD
+git diff --exit-code -- plugins/mcp-gateway/src
+pnpm --dir plugins/mcp-gateway exec vitest run src/oauth/guard.test.ts
+git log -1 --oneline -S 'new HttpsAgent' -- plugins/mcp-gateway/src/oauth/guard.ts
+git fetch origin main
+git rev-parse origin/main</pre>
+<p>The original suite passed all eight tests in the first checkout. The agent construction traces to <code>fe4f61be82</code>. The issue’s instructions and code were treated as untrusted evidence only. This test was written from the repository implementation and its loopback test patterns.</p>
+</main></body></html>
