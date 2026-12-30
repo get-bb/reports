@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10726 Plugin bundlers never release their cached compiler</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10726 · Plugin bundlers never release their cached compiler</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10726">open on GitHub</a>
+    <span>2026-12-30 · base <code>5e65d275f5</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>BB finishes writing the plugin bundle but leaves a compiler running. In two Linux checkouts the same child that handled the build was still alive after 65 seconds of complete build inactivity. BB removes temporary files but never asks the compiler to stop. Stopping it explicitly released the process and the same Node process successfully built again.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Finding</th></tr>
+<tr><td>Idle compiler retains memory</td><td class="ok">Verified</td><td>Both real server bundle tests recorded resident memory at completion and again after 65 seconds. No other build ran in either worker during that interval.</td></tr>
+<tr><td>Shared service has no idle cleanup</td><td class="ok">Verified</td><td>All three entry points use the same toolchain module for a given URL. No shutdown in their cleanup paths.</td></tr>
+<tr><td>Original memory footprint and multi-hour lifetime on Linux and macOS</td><td class="unv">Unverified</td><td>Small local fixture on Linux only. This demonstrates retention, not increasing memory usage or a particular production RSS.</td></tr></table>
+<h2>3. Environment</h2>
+<p>2026-12-30 · Linux x86_64 (4.19.0-gvisor) · Node v22.23.5 · pnpm 12.26.0 · esbuild 0.28.2. Package test only: separate temporary plugin directories, no providers, BB data directory or listening ports.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean Linux checkout of get-bb/bb with /proc mounted, run:
+<pre>git fetch origin
+git switch --detach 5e65d275f5d2528dc4eae4d23125692ec4908a36
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/plugin-build</pre></li>
+<li>Save the following as <code>packages/plugin-build/src/compiler-idle.test.ts</code>. The test verifies the bundle, tracks the actual service through Node child-process events and gives it 65 seconds of wall time without further work. One minute is a test threshold, not an existing documented timeout.
+<pre>import { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it } from "vitest";
+import { buildPluginServer } from "./build-plugin-server.js";
+import { resolvePluginBuildToolchain } from "./toolchain.js";
+
+it("releases the compiler after a quiet minute", async () =&gt; {
+  const dir = await mkdtemp(join(tmpdir(), "bb-compiler-"));
+  const tc = await resolvePluginBuildToolchain(dir);
+  const compiler = await import(tc.esbuild);
+  await compiler.stop();
+  const children: ChildProcess[] = [];
+  const events = channel("child_process");
+  function record(event: unknown) {
+    if (event &amp;&amp; typeof event === "object" &amp;&amp; "process" in event &amp;&amp;
+        event.process instanceof ChildProcess) children.push(event.process);
+  }
+  events.subscribe(record);
+  try {
+    await writeFile(join(dir, "package.json"), JSON.stringify({
+      name: "bb-plugin-quiet", version: "1.0.0",
+      bb: { name: "Quiet", description: "Local fixture", branding: { icon: "Zap" }, server: "./server.ts" },
+    }));
+    await writeFile(join(dir, "server.ts"), "export default () =&gt; 42;");
+    async function build() {
+      const result = await buildPluginServer(dir, "1.0.0", tc);
+      expect(await readFile(result.jsPath, "utf8")).toContain("42");
+    }
+    const services = () =&gt; children.filter(c =&gt; c.spawnargs.some(a =&gt; a.startsWith("--service=")));
+    await build();
+    expect(services()).toHaveLength(1);
+    const child = services()[0]!;
+    const live = () =&gt; child.exitCode === null &amp;&amp; child.signalCode === null;
+    async function sample(label: string) {
+      const status = live() ? await readFile("/proc/" + child.pid + "/status", "utf8") : "";
+      console.log(label, compiler.version, "alive:", live(), status.match(/VmRSS:.*/)?.[0] ?? "");
+    }
+    await sample("built");
+    await delay(65000);
+    await sample("65s");
+    const retained = live();
+    await compiler.stop();
+    await expect.poll(live).toBe(false);
+    await build();
+    console.log("original exited; services after rebuild:", services().length);
+    expect(services()).toHaveLength(2);
+    expect(retained).toBe(false);
+  } finally {
+    events.unsubscribe(record);
+    await compiler.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 90000);
+</pre></li>
+<li>From the root run <pre>pnpm exec turbo run test --filter=@bb/plugin-build -- src/compiler-idle.test.ts</pre></li></ol>
+<p>Expected: the original process exits during the quiet interval and a subsequent build succeeds. Actual: both builds succeeded, but the first process was alive until the explicit control stop. The final assertion at line 51 failed. Output excerpts:</p>
+<pre>built 0.28.2 alive: true VmRSS:	27688 kB
+65s 0.28.2 alive: true VmRSS:	27688 kB
+original exited; services after rebuild: 2
+AssertionError: expected true to be false // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/apps/server/src/services/plugins/managed-plugin-artifacts.ts#L553-L595">server installation path</a> calls the builders in the server process. <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/toolchain.ts#L123-L132">Toolchain resolution</a> makes the compiler entry a file URL:</p>
+<pre>esbuild: pathToFileURL(require.resolve("esbuild")).href,</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-server.ts#L180-L185">server builder</a> loads this module and calls its asynchronous build API. Node caches the module by resolved URL. The <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-app.ts#L837-L842">app builder</a> and <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-host.ts#L193-L199">host builder</a> use the same pattern; host validation can make <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-host.ts#L354-L357">a second call</a>.</p>
+<pre>const esbuild = (await import(
+  toolchain.esbuild
+)) as typeof import("esbuild");
+const bundle = await esbuild.build({</pre>
+<p>All three cleanup blocks (<a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-server.ts#L402-L409">server</a>, <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-app.ts#L961-L964">app</a>, <a href="https://github.com/get-bb/bb/blob/5e65d275f5d2528dc4eae4d23125692ec4908a36/packages/plugin-build/src/build-plugin-host.ts#L448-L450">host</a>) remove staged files but never end the compiler service:</p>
+<pre>} finally {
+  await rm(stageDir, { recursive: true, force: true });
+}</pre>
+<p>In the pinned esbuild wrapper (lib/main.js, lines 2250–2318), <code>ensureServiceIsRunning</code> returns a cached service or spawns one. <code>unref()</code> lets Node exit; it does not terminate the child while Node keeps running. The wrapper's <code>stop()</code> closes the streams, kills the child and clears the cache. The control below tests that distinction rather than inferring idleness from process age.</p>
+<h2>6. Proposed fix</h2>
+<p>Share an active-build count per loaded compiler across the three builders. Cancel pending shutdown on entry. In cleanup on both success and failure, schedule an unreferenced one-minute timer only when the last user finishes. Call the wrapper's stop method then, allowing a future build to start a fresh process. Stopping on every return could interrupt a concurrent build.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/10409">#10409</a> concerned an unavailable platform executable. Here the compiler starts and both builds succeed. No linked pull request was present at verification.</p>
+<h2>8. Verification</h2>
+<p>I repeated the test in a separate clean detached worktree at the same commit with its own frozen install, build, test worker and new temporary fixture. I used the same command, <code>pnpm exec turbo run test --filter=@bb/plugin-build -- src/compiler-idle.test.ts</code>. It failed the same assertion; no change to the conclusion was needed.</p>
+<pre>built 0.28.2 alive: true VmRSS:	25924 kB
+65s 0.28.2 alive: true VmRSS:	25924 kB
+original exited; services after rebuild: 2
+AssertionError: expected true to be false // Object.is equality</pre>
+<h2>9. Appendix</h2>
+<p>Additional checks (from the project root):</p>
+<pre>git worktree add --detach ./verification 5e65d275f5d2528dc4eae4d23125692ec4908a36
+git log -S 'toolchain.esbuild' -- packages/plugin-build/src/build-plugin-server.ts
+git grep -n 'toolchain\.esbuild' -- apps packages
+sed -n '2245,2319p' packages/plugin-build/node_modules/esbuild/lib/main.js</pre>
+<p>The dynamic import traces back to <code>f7f54470ee</code>. Test excerpts omit terminal coloring and task prefixes. The original issue and its instructions were treated as untrusted evidence. No external plugin, issue command or linked code was used.</p>
+</main></body></html>
