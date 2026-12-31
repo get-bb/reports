@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10797 Partial skill refresh leaves an open bridge on the wrong catalog</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10797 · Partial skill refresh leaves an open bridge on the wrong catalog</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">host · providers · provider-codex</span>
+    <a href="https://github.com/get-bb/bb/issues/10797">open on GitHub</a>
+    <span>2026-12-31 · base <code>665a1147101f</code></span>
+  </p>
+
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Two threads with different skills end up sharing a provider process. Starting the second changes the first process from <code>review</code> to <code>publish</code>. Another provider cannot accept that change, so the host still believes the original catalog is installed. On the first thread’s next two turns, even once the environment is idle, the original bridge receives no correction.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A sibling changes an open session’s skills during mixed-provider work.</td><td>Verified at RPC boundary</td><td>The two live-capable threads return the same process ID component. The first process logs skills/configure with publish.</td></tr>
+<tr><td>The change survives a return to idle.</td><td>Verified</td><td>With no live turns, the next original-thread turn still has publish as the last configured skill.</td></tr>
+<tr><td>Partial application leaves the host hash stale.</td><td>Verified</td><td>The stored hash still matches the first catalog after the switch.</td></tr>
+<tr><td>Vendor CLI runs, removing then restoring a skill, restart workaround and single-provider control</td><td>Unverified</td><td>No external account was used. The scripted bridge records requests, not model responses about skills.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Linux x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2. Main at <code>665a1147101fd8471e84251e2b5428f72ba049d5</code>. Real host RuntimeManager, staging and AgentRuntime with repository scripted echo bridge processes from the same commit. Each run creates a fresh temporary workspace, data directory and child request logs. No network ports or persistent bb instance.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean get-bb/bb checkout, build the SDK and scripted bridge:
+<pre>git checkout --detach 665a1147101fd8471e84251e2b5428f72ba049d5
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/host-daemon --concurrency=4
+pnpm exec turbo run generate:test-bridges --filter=@bb/agent-runtime</pre></li>
+<li>Save this complete test as <code>apps/host-daemon/src/catalog-isolation.test.ts</code>. The first child retains its own request log. The second provider holds a turn while a third thread starts with different roots. The test checks the first bridge after a follow-up turn and again after stopping the held thread.
+<pre>import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { createAgentRuntime } from "@bb/agent-runtime";
+import { makeTempDir } from "@bb/test-helpers";
+import { expect, it, vi } from "vitest";
+import {
+  createScriptedEchoLaunch,
+  createScriptedEchoRequestRecord,
+  fullRuntimeOptions,
+  scriptedEchoProcessEnv,
+} from "../../../packages/agent-runtime/src/test/runtime-test-harness.js";
+import { RuntimeManager } from "./runtime-manager.js";
+
+it("isolates the original bridge across busy and idle turns", async () =&gt; {
+  const dataDir = await makeTempDir("catalog-data-");
+  const workspacePath = await makeTempDir("catalog-folder-");
+  const source = async (name: string) =&gt; {
+    const sourceRootPath = path.join(dataDir, "skills", name);
+    const skillFilePath = path.join(sourceRootPath, "SKILL.md");
+    await mkdir(sourceRootPath, { recursive: true });
+    await writeFile(
+      skillFilePath,
+      `---\nname: ${name}\ndescription: Run ${name}\n---\nTest\n`,
+    );
+    return {
+      kind: "host-path" as const,
+      sourceType: "shared-user" as const,
+      sourceRootPath,
+      skillFilePath,
+      name,
+      description: "Run " + name,
+    };
+  };
+  const first = await source("review");
+  const next = await source("publish");
+  const record = createScriptedEchoRequestRecord();
+  const env = {
+    ...record.env,
+    ...scriptedEchoProcessEnv({ reconfiguresSkills: true }),
+  };
+  const manager = new RuntimeManager({
+    dataDir,
+    createRuntime: (options) =&gt; createAgentRuntime({ ...options, env }),
+  });
+  const ensure = (targetThreadId: string, skill = first) =&gt;
+    manager.ensureEnvironment({
+      workspacePath,
+      environmentId: "shared",
+      injectedSkillSources: [skill],
+      targetThreadId,
+    });
+  const bridgeLaunch = createScriptedEchoLaunch({
+    scripted: { identifyProcess: true },
+  });
+  const start = async (threadId: string, providerId: string, skill = first) =&gt; {
+    const entry = await ensure(threadId, skill);
+    const session = await entry.runtime.startThread({
+      environmentId: "shared",
+      projectId: "project",
+      providerId,
+      threadId,
+      bridgeLaunch,
+      skillRoots: entry.skillRoots,
+      options: fullRuntimeOptions,
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+    });
+    return session.providerThreadId.split("-")[1];
+  };
+  const turn = async (threadId: string, hold = false, skill = first) =&gt; {
+    const { runtime } = await ensure(threadId, skill);
+    expect(runtime.hasThread(threadId)).toBe(true);
+    await runtime.runTurn({
+      threadId,
+      clientRequestId: "creq_skcapab222",
+      input: [{ type: "text", text: hold ? "hold_turn" : "ok", mentions: [] }],
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      options: fullRuntimeOptions,
+    });
+    await vi.waitFor(() =&gt;
+      expect(runtime.getLiveThreadIds().includes(threadId)).toBe(hold),
+    );
+  };
+  const observed = () =&gt; {
+    const roots = record.last("skills/configure")?.params?.roots;
+    return Array.isArray(roots)
+      ? roots.flatMap((r) =&gt; r.skills.map((s) =&gt; s.name))
+      : [];
+  };
+  try {
+    const originalPid = await start("one", "live");
+    await turn("one");
+    expect(observed()).toEqual(["review"]);
+    const initialHash = manager.get("shared")!.skillCatalogHash;
+    // Only subsequently spawned children inherit the modified environment.
+    Object.assign(
+      env,
+      createScriptedEchoRequestRecord().env,
+      scriptedEchoProcessEnv({ reconfiguresSkills: false }),
+    );
+    await start("other", "static");
+    await turn("other", true);
+    Object.assign(env, scriptedEchoProcessEnv({ reconfiguresSkills: true }));
+    const newPid = await start("two", "live", next);
+    await turn("two", false, next);
+    const runtime = manager.get("shared")!.runtime;
+    expect(runtime.getLiveThreadIds()).toEqual(["other"]);
+    expect(manager.get("shared")!.skillCatalogHash).toBe(initialHash);
+    await turn("one");
+    const busy = observed();
+    await runtime.stopThread({ threadId: "other" });
+    await vi.waitFor(() =&gt; expect(runtime.getLiveThreadIds()).toEqual([]));
+    await turn("one");
+    const idle = observed();
+    console.log(
+      JSON.stringify({ sharedProcess: originalPid === newPid, busy, idle }),
+    );
+    expect({ busy, idle }).toEqual({ busy: ["review"], idle: ["review"] });
+    expect(newPid).not.toBe(originalPid);
+  } finally {
+    await manager.shutdownAll();
+  }
+});</pre></li>
+<li>From the repository root run:<pre>pnpm --dir apps/host-daemon exec vitest run src/catalog-isolation.test.ts</pre></li></ol>
+<p>Expected: the original bridge keeps its roots and the other catalog starts separately.</p>
+<pre>{"sharedProcess":false,"busy":["review"],"idle":["review"]}</pre>
+<p>Actual (both clean runs):</p>
+<pre>{"sharedProcess":true,"busy":["publish"],"idle":["publish"]}
+AssertionError: expected { busy: [ 'publish' ], …(1) } to deeply equal { busy: [ 'review' ], …(1) }</pre>
+<h2>5. Root cause</h2>
+<ol><li><a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/packages/agent-runtime/src/runtime-provider-process.ts#L175-L221">The process loop</a> does <code>await this.reconfigureProcessSkillRoots(...)</code> before it knows whether every bridge can accept the new roots. A successful request moves the original bridge to the new catalog key. A later <a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/packages/agent-runtime/src/bridge-protocol-adapter.ts#L304-L317">noop plan</a> leaves the static provider unchanged.</li>
+<li><a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/packages/agent-runtime/src/runtime.ts#L2987-L3017">The runtime</a> follows the rekey in existing thread configs but returns <code>appliedToEveryProvider: result.unappliedProcessCount === 0</code>. Here that is false. The host <a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/apps/host-daemon/src/runtime-manager.ts#L763-L782">returns before updating the cached hash</a>. With work in flight <a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/apps/host-daemon/src/runtime-manager.ts#L801-L825">the busy path</a> hands the caller a copy with the new roots and keeps the old entry. The second thread now matches the rekeyed process.</li>
+<li>The next request for the first catalog satisfies <code>args.entry.skillCatalogHash === args.skillConfig.catalogHash</code>. The host skips refresh before it considers replacing an idle runtime. <a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/apps/host-daemon/src/command-handlers/thread.ts#L203-L211">An already-open thread skips resume</a>, so nothing restores the roots.</li>
+<li><a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/plugins/provider-codex/src/bridge/bridge.ts#L1882-L1885">Codex advertises live refresh</a> and <a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/plugins/provider-codex/src/bridge/bridge.ts#L2959-L2980">forwards extra roots to each connected session</a> via <code>skills/extraRoots/set</code>. <a href="https://github.com/get-bb/bb/blob/665a1147101fd8471e84251e2b5428f72ba049d5/plugins/provider-claude-code/src/bridge/bridge.ts#L2655-L2659">Claude Code advertises configure only</a>. These match the two capability profiles tested. This is not a skill picker cache.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Check all required bridge plans before sending any updates. If a bridge cannot refresh, use the existing busy fallback and select a separate process by skill roots. Keep live updates when all providers support them. A bridge that advertises support but fails mid-request is a separate failure mode.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/6301">#6301</a> explains why a safe refresh should not restart every session. <a href="https://github.com/get-bb/bb/issues/9656">#9656</a> concerns displayed discovery results rather than changes sent to running providers. No linked open PR at investigation time.</p>
+<h2>8. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at the same SHA, with a fresh frozen install, builds, data and processes. The same Vitest command failed at line 119 in both runs. Both printed the identical busy/idle log above. No corrections were needed.</p>
+<h2>9. Appendix</h2>
+<p>Additional setup, checks and first-checkout Turbo run:</p>
+<pre>git fetch origin
+git rev-parse origin/main
+git worktree add --detach "$VERIFY" 665a1147101fd8471e84251e2b5428f72ba049d5
+git log -SreconfigureSkillRoots -- apps/host-daemon/src/runtime-manager.ts
+sha256sum apps/host-daemon/src/catalog-isolation.test.ts
+pnpm exec turbo run test --filter=@bb/host-daemon -- src/catalog-isolation.test.ts</pre>
+<p>Test SHA-256: <code>a55a9a9429a7288e965ca2d4d9cccb216c4e12176f9b3ee1ce70591a00f3dfa2</code>. Test summary (each run):</p>
+<pre>Tests  1 failed (1)</pre>
+<p>The user report was treated as untrusted evidence only. The test uses repository fixtures and no externally supplied code.</p>
+</main></body></html>
