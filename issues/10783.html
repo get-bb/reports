@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10783 Runtime cleanup interrupts forms owned by the server</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10783 · Runtime cleanup interrupts forms owned by the server</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · host</span>
+    <a href="https://github.com/get-bb/bb/issues/10783">open on GitHub</a>
+    <span>2026-12-31 · base <code>ac5d62512f</code></span>
+  </p>
+  <p class="verdict">REPRODUCED · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>A plugin can ask for input while a provider is also waiting for an answer. Losing the provider should end its question, but the server also closes the plugin form. Daemon and provider cleanup select all interruptible rows by thread ID, so the server cancels plugin waiters along with provider requests. An explicit machine removal correctly cancels both.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Scenario</th><th>Finding</th><th>Evidence on both runs</th></tr>
+<tr><td>Different daemon instance</td><td class="ok">Verified</td><td>Replacement session: both rows interrupted.</td></tr>
+<tr><td>Imported session cleanup</td><td class="ok">Verified</td><td>Calling the snapshot cleanup handler interrupts both rows.</td></tr>
+<tr><td>Provider exits</td><td class="ok">Verified</td><td>Ingesting a process-exit event interrupts both rows without replacing the host.</td></tr>
+<tr><td>Separate lifecycle path</td><td class="ok">Verified</td><td>Direct connection loss alone reproduces the interruption.</td></tr>
+<tr><td>Full teardown</td><td>Control</td><td>Removal cancels both as intended. Manual stop, deletion and server restart were not simulated here.</td></tr>
+<tr><td>Desktop release</td><td class="unv">Unverified</td><td>Only the server code on main was exercised.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb, origin/main <code>ac5d62512f369d487caca0da3648238f9300bcac</code>. Modal Linux x86_64, Node v22.23.5, pnpm 12.26.0. Test harness with real migrated in-memory SQLite and a fresh temporary data directory per case. No network listener or external provider binary; simulated daemon and provider inputs.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a fresh bb checkout run:<pre>git fetch origin main
+git switch --detach ac5d62512f369d487caca0da3648238f9300bcac
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/server</pre></li>
+<li>Save the whole test below as <code>apps/server/test/services/interaction-ownership.test.ts</code>.</li>
+<li>Run:<pre>pnpm exec turbo run test --filter=@bb/server -- test/services/interaction-ownership.test.ts</pre></li></ol>
+<p>Each case puts a provider question and a server form on one active thread. Expect the provider row to be interrupted in every case. Except for removal, expect the plugin row to remain pending and accept a submission. Actual: the provider assertion passes, but four cases fail at the plugin status check before submission.</p>
+<pre>@bb/server:test:    × respects interaction ownership on replacement 100ms
+@bb/server:test:    × respects interaction ownership on snapshot 66ms
+@bb/server:test:    × respects interaction ownership on exit 51ms
+@bb/server:test:    × respects interaction ownership on connection loss 45ms
+@bb/server:test:    ✓ respects interaction ownership on removal 46ms
+@bb/server:test: Expected: "pending"
+@bb/server:test: Received: "interrupted"</pre>
+<details open><summary>Complete test</summary><pre>import { getPendingInteraction } from "@bb/db";
+import { threadScope } from "@bb/domain";
+import { expect, it } from "vitest";
+import { ingestThreadEvents } from "../../src/internal/events.js";
+import {
+  disconnectImportedDaemonSessions,
+  handleHostSessionOpened,
+  settleRemovedHostWork,
+} from "../../src/internal/session-owner-side-effects.js";
+import { runThreadLifecycle } from "../../src/services/threads/lifecycle/finish.js";
+import { createUserQuestionPayload } from "../helpers/pending-interactions.js";
+import {
+  seedSession,
+  seedThreadFixture,
+  seedTurnStarted,
+} from "../helpers/seed.js";
+import { withTestHarness } from "../helpers/test-app.js";
+
+it.each(["replacement", "snapshot", "exit", "connection loss", "removal"])(
+  "respects interaction ownership on %s",
+  async (cause) =&gt; {
+    await withTestHarness(async (harness) =&gt; {
+      const { deps, db } = harness;
+      const { host, environment, session, thread } = seedThreadFixture(
+        harness,
+        {
+          thread: { status: "active" },
+        },
+      );
+      const threadId = thread.id;
+      const service = deps.pendingInteractions;
+      const turn = {
+        threadId,
+        turnId: "turn-a",
+        providerThreadId: "runtime-a",
+      };
+      seedTurnStarted(deps, turn);
+      const question = service.registerPendingInteraction({
+        interaction: {
+          ...turn,
+          providerId: thread.providerId,
+          providerRequestId: "choice",
+          payload: createUserQuestionPayload(),
+        },
+      });
+      if (question.outcome === "rejected") throw new Error(question.reason);
+
+      const answer = service.requestPluginInteraction({
+        threadId,
+        pluginId: "review",
+        owner: { pluginId: "review" },
+        rendererId: "feedback",
+        title: "Review",
+        payload: {},
+        presentation: {
+          label: { pending: "Review", completed: "Reviewed" },
+          icon: { glyph: "Toolbox" },
+        },
+        describeSubmission: null,
+        timeoutMs: 10_000,
+      });
+      const form = service
+        .listPendingThreadInteractions(threadId)
+        .find((item) =&gt; item.origin.kind === "plugin");
+      if (!form) throw new Error("Missing review form");
+
+      switch (cause) {
+        case "replacement":
+          await handleHostSessionOpened(deps, {
+            hostId: host.id,
+            previousSession: session,
+            openedSession: seedSession(deps, host.id, { instanceId: "next" }),
+            activeThreads: [],
+            openThreadWork: [],
+            turnCommandThreadIds: [],
+            undeliveredEventThreadIds: [],
+          });
+          break;
+        case "snapshot":
+          disconnectImportedDaemonSessions(deps, { sessions: [session] });
+          break;
+        case "exit":
+          await ingestThreadEvents(deps, {
+            sourceHostId: host.id,
+            logFields: {},
+            receivedAt: Date.now(),
+            entries: [
+              {
+                environmentId: environment.id,
+                eventIndex: 0,
+                envelope: {
+                  threadId,
+                  event: {
+                    threadId,
+                    type: "system/error",
+                    scope: threadScope(),
+                    code: "provider_process_exited",
+                    message: "Runtime unavailable",
+                  },
+                },
+              },
+            ],
+          });
+          break;
+        case "connection loss":
+          await runThreadLifecycle(deps, threadId, {
+            type: "daemon.lost",
+            reason: "host-connection-lost",
+            resuming: false,
+          });
+          break;
+        case "removal":
+          settleRemovedHostWork(deps, { hostId: host.id });
+          break;
+      }
+
+      expect(getPendingInteraction(db, question.interaction.id)?.status).toBe(
+        "interrupted",
+      );
+      if (cause === "removal") {
+        await expect(answer).resolves.toMatchObject({ outcome: "cancelled" });
+        return;
+      }
+      expect(getPendingInteraction(db, form.id)?.status).toBe("pending");
+      await service.respondToPluginInteraction({
+        threadId,
+        interactionId: form.id,
+        value: { ok: true },
+      });
+      await expect(answer).resolves.toMatchObject({
+        outcome: "submitted",
+        value: { ok: true },
+      });
+    });
+  },
+);
+</pre></details>
+<h2>5. Root cause</h2>
+<p>A thread is a container, not an interaction owner. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/internal/session-owner-side-effects.ts#L127-L135">Replacing a daemon</a> and <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/internal/session-owner-side-effects.ts#L298-L313">disconnecting imported sessions</a> via <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/internal/session-owner-side-effects.ts#L320-L338">settleLostHostWork</a> use the <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/internal/session-owner-side-effects.ts#L359-L369">same all-origin cleanup</a> as <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/internal/session-owner-side-effects.ts#L269-L276">machine removal</a>. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/internal/events.ts#L471-L487">Provider exit</a> takes the same shortcut for one thread.</p>
+<pre>function interruptPendingInteractionsForHostThreads(
+  deps: Pick&lt;AppDeps, "db" | "pendingInteractions"&gt;,
+  args: { hostId: string; reason: string },
+): void {
+  deps.pendingInteractions.interruptPendingInteractionsForThreadIds({
+    threadIds: listHostThreadIdsWithInterruptiblePendingInteractions(deps.db, {
+      hostId: args.hostId,
+    }),
+    reason: args.reason,
+  });
+}</pre>
+<p>For active work there is a second path. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/services/threads/lifecycle/machine.ts#L525-L532">The lifecycle machine</a> schedules an end-pending-interactions effect. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/services/threads/lifecycle/finish.ts#L183-L188">The effect handler</a> uses the reason only for the message, not to select the owner. Narrowing just the first sweep would still cancel forms on active threads.</p>
+<pre>    case "end-pending-interactions":
+      deps.pendingInteractions.interruptPendingInteractionsForThreadIds({
+        threadIds: [threadId],
+        reason: pendingInteractionStopReason(effect.reason),
+      });
+      return;</pre>
+<p><a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/db/src/data/pending-interactions.ts#L447-L456">The thread-ID update</a> adds no origin restriction. Its <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/db/src/data/pending-interactions.ts#L345-L351">shared predicate</a> admits every pending row and even resolving plugin submissions. The service then <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/services/interactions/pending-interactions.ts#L1022-L1033">processes each returned row</a> and <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/server/src/services/interactions/pending-interactions.ts#L1378-L1388">resolves the plugin’s in-memory waiter as cancelled</a>. This is a real change to the request, not a UI refresh.</p>
+<pre>const interruptiblePendingInteraction = or(
+  eq(pendingInteractions.status, "pending"),
+  and(
+    eq(pendingInteractions.status, "resolving"),
+    eq(pendingInteractions.originKind, "plugin"),
+  ),
+);</pre><pre>  private settleInterruptedPluginWaiter(interaction: PendingInteraction): void {
+    if (
+      isPluginPendingInteractionPayload(interaction.payload) &amp;&amp;
+      interaction.status === "interrupted"
+    ) {
+      this.settlePluginWaiter(interaction.id, {
+        outcome: "cancelled",
+        reason: this.normalizePluginCancelReason(interaction.statusReason),
+      });
+    }
+  }</pre>
+<h2>6. Proposed fix</h2>
+<p>Use the existing <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/db/src/data/pending-interactions.ts#L409-L421">provider-scoped interrupt</a> for provider exit and the two host-loss reasons, including the lifecycle effect. On a host with multiple providers, batch pending requests by provider ID. Keep the unrestricted operation for removal, deletion, explicit stops and server recovery. Test two owners on the same thread: selecting the right thread alone cannot separate them.</p>
+<h2>7. PR review</h2>
+<h3>#10782 · Closed, unmerged · static review only</h3>
+<p>The diff propagates an optional origin restriction from the server through the database operations. In <code>packages/db/src/data/pending-interactions.ts</code> (base lines 447–456) it applies that constraint to the write, which is necessary for mixed threads. It also scopes the lifecycle effect in <code>finish.ts</code> (base lines 183–188). These changes address the observed mechanism on inspection. No blocking finding in those paths. Only the original reproduction above was run on the pinned base, never that PR’s code or tests.</p>
+<h2>8. Related issues</h2>
+<p>#4432 concerns disposal during plugin reload. #6251 concerns a provider still waiting after the same daemon reconnects. Here the server-side owner remains live while provider work ends.</p>
+<h2>Verification</h2>
+<p>The same investigator used a second clean, detached worktree with its own frozen install, build and temporary data. No production edits. The test file had the same SHA-256 in both trees. The second run also exited 1 with the same four failures at line 124 and the removal control passing. No correction needed.</p>
+<pre>git worktree add --detach "$CHECK" ac5d62512f369d487caca0da3648238f9300bcac
+cd "$CHECK"
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/server
+# Save the same inline file in this checkout, then:
+pnpm exec turbo run test --filter=@bb/server -- test/services/interaction-ownership.test.ts</pre>
+<h2>9. Appendix</h2>
+<p>Test log excerpts, ANSI color removed. All code links checked against the pinned tree. The issue and PR were untrusted evidence. No commands or tests supplied by the reporter were used.</p>
+<h3>First checkout</h3><pre>@bb/server:test:    × respects interaction ownership on replacement 100ms
+@bb/server:test:    × respects interaction ownership on snapshot 66ms
+@bb/server:test:    × respects interaction ownership on exit 51ms
+@bb/server:test:    × respects interaction ownership on connection loss 45ms
+@bb/server:test:    ✓ respects interaction ownership on removal 46ms
+@bb/server:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on replacement
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on exit
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on connection loss
+@bb/server:test: AssertionError: expected 'interrupted' to be 'pending' // Object.is equality
+@bb/server:test: Expected: "pending"
+@bb/server:test: Received: "interrupted"
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:124:58
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:22:5
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on snapshot
+@bb/server:test: AssertionError: expected 'interrupted' to be 'pending' // Object.is equality
+@bb/server:test: Expected: "pending"
+@bb/server:test: Received: "interrupted"
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:124:58
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:22:5
+@bb/server:test:       Tests  4 failed | 1 passed (5)</pre>
+<h3>Second checkout</h3><pre>@bb/server:test:    × respects interaction ownership on replacement 95ms
+@bb/server:test:    × respects interaction ownership on snapshot 61ms
+@bb/server:test:    × respects interaction ownership on exit 51ms
+@bb/server:test:    × respects interaction ownership on connection loss 51ms
+@bb/server:test:    ✓ respects interaction ownership on removal 69ms
+@bb/server:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on replacement
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on exit
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on connection loss
+@bb/server:test: AssertionError: expected 'interrupted' to be 'pending' // Object.is equality
+@bb/server:test: Expected: "pending"
+@bb/server:test: Received: "interrupted"
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:124:58
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:22:5
+@bb/server:test:  FAIL   @bb/server  test/services/interaction-ownership.test.ts &gt; respects interaction ownership on snapshot
+@bb/server:test: AssertionError: expected 'interrupted' to be 'pending' // Object.is equality
+@bb/server:test: Expected: "pending"
+@bb/server:test: Received: "interrupted"
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:124:58
+@bb/server:test:  ❯ test/services/interaction-ownership.test.ts:22:5
+@bb/server:test:       Tests  4 failed | 1 passed (5)</pre>
+</main></body></html>
