@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10802 Plugin startup repeats identity reads and stalls the next plugin</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10802 · Plugin startup repeats identity reads and stalls the next plugin</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10802">open on GitHub</a>
+    <span>2026-12-31 · base <code>a1bcfa86a7</code></span>
+  </p>
+  <p><strong>Verdict: REPRODUCED</strong> · Root-cause confidence: high</p>
+<h2>1. Summary</h2>
+<p>Startup waits for one plugin to finish before it starts reading the next. It also reads the same metadata and icon twice for each healthy enabled plugin. Two clean runs with eight installations each produced 16 manifest calls and 16 branding calls, with a peak of one manifest read in flight. This confirms redundant work on the startup path, not a particular wall-clock improvement.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Repeated metadata and asset work</td><td>Verified</td><td>Both loaders saw each ID twice, including an on-disk SVG per plugin.</td></tr>
+<tr><td>No overlap between installed plugins</td><td>Verified</td><td>Peak pending manifest calls: 1. The loop awaits even the previous factory before advancing.</td></tr>
+<tr><td>Large workspace speedup</td><td>Unverified</td><td>No matching workspace. Estimated savings are not measured results.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>a1bcfa86a7d6ca30123a4a186fea06b4a857cd26</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0. Real migrated test SQLite and a fresh temporary directory per run. In-process plugin service; no provider, network listener, or live bb data.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout run:
+<pre>git checkout --detach a1bcfa86a7d6ca30123a4a186fea06b4a857cd26
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save this test as <code>apps/server/test/services/plugins/plugin-startup-io.test.ts</code>. The spies call through to the real loaders. Each factory writes its ID to a local trace.
+<pre>import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { upsertInstalledPlugin } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
+import * as bundles from "../../../src/services/plugins/app-bundle.js";
+import * as manifests from "../../../src/services/plugins/manifest.js";
+import { createPluginService } from "../../../src/services/plugins/plugin-service.js";
+import { createNoopTelemetryService } from "../../../src/services/system/telemetry.js";
+import { testLogger } from "../../helpers/test-app.js";
+
+it("overlaps a bounded number of startup reads, reads each identity once and activates in order", async () =&gt; {
+  const db = createMigratedConnection();
+  const dir = await mkdtemp(join(tmpdir(), "bb-startup-"));
+  const trace = join(dir, "activations");
+  const ids = Array.from({ length: 8 }, (_, i) =&gt; "probe-" + i);
+  const service = createPluginService({
+    aiServices: createAiServices({ changed: () =&gt; {} }),
+    telemetry: createNoopTelemetryService(),
+    db,
+    hub: {
+      getDaemonSessionIdForHost: () =&gt; null,
+      notifyPluginChanged: () =&gt; {},
+      onWatchedTargets: () =&gt; () =&gt; {},
+      notifyPluginSignal: () =&gt; 0,
+      notifySystem: () =&gt; {},
+    },
+    logger: testLogger,
+    dataDir: join(dir, "data"),
+    appVersion: "0.9.0",
+    bundledPlugins: [],
+  });
+  try {
+    for (const id of [...ids].reverse()) {
+      const rootDir = join(dir, id);
+      await mkdir(rootDir);
+      await writeFile(
+        join(rootDir, "package.json"),
+        JSON.stringify({
+          name: "bb-plugin-" + id,
+          version: "0.1.0",
+          type: "module",
+          bb: {
+            name: id,
+            description: "Startup fixture",
+            branding: { icon: "./icon.svg" },
+            server: "./server.js",
+          },
+        }),
+      );
+      await writeFile(
+        join(rootDir, "icon.svg"),
+        '&lt;svg xmlns="http://www.w3.org/2000/svg"&gt;&lt;rect width="4" height="4"/&gt;&lt;/svg&gt;',
+      );
+      await writeFile(
+        join(rootDir, "server.js"),
+        `
+        import { appendFileSync } from "node:fs";
+        export default function plugin() {
+          appendFileSync(${JSON.stringify(trace)}, "${id}\\n");
+        }
+      `,
+      );
+      upsertInstalledPlugin(db, {
+        id,
+        source: "path:" + rootDir,
+        provenance: { kind: "direct" },
+        sourceIntent: { kind: "path", canonicalPath: rootDir },
+        exactResolution: { kind: "path" },
+        updateState: {
+          lastCheckAt: null,
+          availableCompatibleVersion: null,
+          newestIncompatibleVersion: null,
+          statusDetail: null,
+        },
+        activeArtifactId: null,
+        rootDir,
+        version: "0.1.0",
+        enabled: true,
+      });
+    }
+    let active = 0;
+    let peak = 0;
+    const read = manifests.readPluginManifest;
+    const manifest = vi
+      .spyOn(manifests, "readPluginManifest")
+      .mockImplementation(async (root) =&gt; {
+        peak = Math.max(peak, ++active);
+        try {
+          return await read(root);
+        } finally {
+          active--;
+        }
+      });
+    const branding = vi.spyOn(bundles, "loadPluginBrandingAssets");
+    await service.start();
+    expect((await readFile(trace, "utf8")).trim().split("\n")).toEqual(ids);
+    expect
+      .soft(manifest.mock.calls.map(([root]) =&gt; basename(root)).sort())
+      .toEqual(ids);
+    expect.soft(branding.mock.calls.map(([id]) =&gt; id).sort()).toEqual(ids);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThan(ids.length);
+  } finally {
+    vi.restoreAllMocks();
+    await service.stop();
+    db.$client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+</pre></li>
+<li>Run from the repository root:<pre>pnpm exec turbo run test --filter=@bb/server -- test/services/plugins/plugin-startup-io.test.ts</pre></li></ol>
+<p><b>Expected:</b> each loader sees probe-0 through probe-7 once; more than one but fewer than eight concurrent manifest reads. Factories run in sorted order despite reverse insertion.</p>
+<p><b>Actual:</b> factory order passes. Both arrays have two occurrences per ID and the overlap assertion fails. Vitest output (color and task prefixes removed):</p><pre>@bb/server  test/services/plugins/plugin-startup-io.test.ts &gt; overlaps a bounded number of startup reads, reads each identity once and activates in order
+AssertionError: expected [ 'probe-0', 'probe-0', …(14) ] to deeply equal [ 'probe-0', 'probe-1', …(6) ]
+
+- Expected
++ Received
+
+  [
+    "probe-0",
++   "probe-0",
++   "probe-1",
+    "probe-1",
++   "probe-2",
+    "probe-2",
++   "probe-3",
+    "probe-3",
++   "probe-4",
+    "probe-4",
+    "probe-5",
++   "probe-5",
+    "probe-6",
++   "probe-6",
++   "probe-7",
+    "probe-7",
+  ]
+
+ ❯ test/services/plugins/plugin-startup-io.test.ts:102:8
+    100|     expect
+    101|       .soft(manifest.mock.calls.map(([root]) =&gt; basename(root)).sort())
+    102|       .toEqual(ids);
+       |        ^
+    103|     expect.soft(branding.mock.calls.map(([id]) =&gt; id).sort()).toEqual(…
+    104|     expect(peak).toBeGreaterThan(1);
+AssertionError: expected 1 to be greater than 1</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-service.ts#L1909-L1925">Service startup</a> calls <code>await loadAll()</code> after reconciliation. Its <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-runtime.ts#L2995-L3011">sorted loop</a> awaits each keyed lock callback, including <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-runtime.ts#L2602-L2610">activation</a>. This serializes unrelated IDs even though the locks themselves are per ID.</p>
+<p><a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-runtime.ts#L2466-L2472">The enabled path</a> calls <code>await populateIdentity(row, attempt)</code>. <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-runtime.ts#L1863-L1878">That helper</a> stores the manifest and assets for display but returns no result. Preparation calls <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-runtime.ts#L2496-L2504">readPluginManifest</a> and <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/plugin-runtime.ts#L2535-L2537">loadPluginBrandingAssets</a> again. The <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/src/services/plugins/app-bundle.ts#L169-L185">asset loader</a> reads and hashes real bytes when an icon path exists; a built-in icon name alone would not demonstrate that file read.</p>
+<h2>6. Proposed fix</h2>
+<p>Reuse the current attempt’s identity and overlap bounded file preparation. Keep module evaluation and activation ordered, rechecking registration after any wait. Do not use an identity from a previous attempt after a failed read. Retain separate missing-directory and invalid-manifest errors. Do not hold later lifecycle locks while an earlier factory runs: <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/apps/server/test/services/plugins/plugin-graph.test.ts#L566-L604">the startup mutation test</a> requires removal and disabling to complete before that factory resumes. Exclude queue wait from file deadlines and keep the existing cancellation path.</p>
+<h2>7. Verification</h2>
+<p>I repeated the install, build and <code>pnpm exec turbo run test --filter=@bb/server -- test/services/plugins/plugin-startup-io.test.ts</code> in a second clean detached worktree at the same commit with the identical test and fresh data. Both runs failed one test with the same three assertion differences. No correction to the mechanism was needed. No linked open PR was found at verification.</p>
+<h2>8. Related issues</h2><p>No other issue was needed for this reproduction.</p>
+<h2>9. Appendix</h2><p>Second checkout: <code>git worktree add --detach &lt;fresh-directory&gt; a1bcfa86a7d6ca30123a4a186fea06b4a857cd26</code>. The issue and its suggested commands were treated as untrusted evidence. The test was written from repository fixtures.</p>
+<details><summary>All assertion failures, identical across runs</summary><pre> FAIL   @bb/server  test/services/plugins/plugin-startup-io.test.ts &gt; overlaps a bounded number of startup reads, reads each identity once and activates in order
+AssertionError: expected [ 'probe-0', 'probe-0', …(14) ] to deeply equal [ 'probe-0', 'probe-1', …(6) ]
+
+- Expected
++ Received
+
+  [
+    "probe-0",
++   "probe-0",
++   "probe-1",
+    "probe-1",
++   "probe-2",
+    "probe-2",
++   "probe-3",
+    "probe-3",
++   "probe-4",
+    "probe-4",
+    "probe-5",
++   "probe-5",
+    "probe-6",
++   "probe-6",
++   "probe-7",
+    "probe-7",
+  ]
+
+ ❯ test/services/plugins/plugin-startup-io.test.ts:102:8
+    100|     expect
+    101|       .soft(manifest.mock.calls.map(([root]) =&gt; basename(root)).sort())
+    102|       .toEqual(ids);
+       |        ^
+    103|     expect.soft(branding.mock.calls.map(([id]) =&gt; id).sort()).toEqual(…
+    104|     expect(peak).toBeGreaterThan(1);
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+ FAIL   @bb/server  test/services/plugins/plugin-startup-io.test.ts &gt; overlaps a bounded number of startup reads, reads each identity once and activates in order
+AssertionError: expected [ 'probe-0', 'probe-0', …(14) ] to deeply equal [ 'probe-0', 'probe-1', …(6) ]
+
+- Expected
++ Received
+
+  [
+    "probe-0",
++   "probe-0",
++   "probe-1",
+    "probe-1",
++   "probe-2",
+    "probe-2",
++   "probe-3",
+    "probe-3",
++   "probe-4",
+    "probe-4",
+    "probe-5",
++   "probe-5",
+    "probe-6",
++   "probe-6",
++   "probe-7",
+    "probe-7",
+  ]
+
+ ❯ test/services/plugins/plugin-startup-io.test.ts:103:63
+    101|       .soft(manifest.mock.calls.map(([root]) =&gt; basename(root)).sort())
+    102|       .toEqual(ids);
+    103|     expect.soft(branding.mock.calls.map(([id]) =&gt; id).sort()).toEqual(…
+       |                                                               ^
+    104|     expect(peak).toBeGreaterThan(1);
+    105|     expect(peak).toBeLessThan(ids.length);
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+ FAIL   @bb/server  test/services/plugins/plugin-startup-io.test.ts &gt; overlaps a bounded number of startup reads, reads each identity once and activates in order
+AssertionError: expected 1 to be greater than 1
+ ❯ test/services/plugins/plugin-startup-io.test.ts:104:18
+    102|       .toEqual(ids);
+    103|     expect.soft(branding.mock.calls.map(([id]) =&gt; id).sort()).toEqual(…
+    104|     expect(peak).toBeGreaterThan(1);
+       |                  ^
+    105|     expect(peak).toBeLessThan(ids.length);
+    106|   } finally {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+
+
+ </pre></details>
+</main></body></html>
