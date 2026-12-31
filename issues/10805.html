@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10805 An incompatible pnpm pin is discovered only after the source launcher stops</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10805 · An incompatible pnpm pin is discovered only after the source launcher stops</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Medium</span> <span class="pill">host</span>
+    <a href="https://github.com/get-bb/bb/issues/10805">open on GitHub</a>
+    <span>2026-12-31 · base <code>a1bcfa86a7</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>The updater told the server it was ready to restart even though the installed pnpm could not use the next revision. It stopped the launcher and moved the checkout forward before running the first command that exposed the mismatch. The supervising process then exited instead of launching bb again. The state file still showed an update in progress.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>A pnpm change can interrupt service.</td><td class="ok">Verified</td><td>Two runs: ready → shutdown → pnpm version error. One launch total; no build.</td></tr>
+<tr><td>The checkout advances and the result goes stale.</td><td class="ok">Verified</td><td>HEAD matched the new commit. Pending was set; the initially empty result remained empty. No previous success was seeded.</td></tr>
+<tr><td>Install uses the starting pnpm.</td><td class="ok">Verified in code</td><td>When npm_execpath identifies pnpm, the shim uses that entry point. Otherwise it resolves pnpm on PATH. A working version handoff may still succeed.</td></tr>
+<tr><td>The historical failure involved an older JS entry point and a newer binary layout; users saw a gateway error.</td><td class="unv">Unverified</td><td>A real offline pnpm version rejection exercised the failure path, not the historical Corepack cache or a live remote connection. Not every pin change fails.</td></tr>
+<tr><td>A Node change can also prevent restart.</td><td class="unv">Unverified</td><td>The <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/shim-support.ts#L67-L77">child launcher</a> uses process.execPath. No Node change was tested.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main, <code>a1bcfa86a7d6ca30123a4a186fea06b4a857cd26</code>. Isolated Modal Linux x86_64, Node v22.23.5, pnpm 12.26.0 (native), Turbo 2.11.13, Vitest 5.1.2. No provider or server ports. Each run used a new local Git remote, working copy and fixture data directory, deleted after the test.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout at the commit above, use the stated pnpm version and build prerequisites:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save the complete test below as <code>packages/bb-app/test/app-update-pin.test.ts</code>. The fixture confirms pnpm can run at the starting pin, then publishes a synthetic future pin locally. Offline mode and strict mismatch handling make the error deterministic without fetching another toolchain.</li>
+<li>Run from the repository root:<pre>pnpm exec turbo run test --filter=bb-app -- test/app-update-pin.test.ts</pre></li></ol>
+<p>The test substitutes an in-process server port, launcher lifecycle and install callback. It uses the production controller, shim, state file, Git operations and command runner with real pnpm. A second launcher would exit normally so the test cannot loop.</p>
+<pre>Expected: no shutdown; old HEAD; no pending update; failed preparation recorded.
+Actual:
+{"trace":["ready","shutdown","install","Error: ERR_PNPM_BAD_PM_VERSION","error"],"code":1,"launches":1,"atTarget":true,"pending":true,"result":null}
+AssertionError: expected [ Array(5) ] to not include 'shutdown'</pre>
+<details><summary>Complete regression test</summary><pre>import { EventEmitter } from "node:events";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { readAppUpdateState } from "@bb/config/app-update";
+import { createLauncherAppUpdateController } from "../src/app-update/launcher-controller.js";
+import { runCheckedCommand, runCommand } from "../src/app-update/run-command.js";
+import { runSourceShim } from "../src/app-update/source-shim.js";
+import { createGitCheckout, git, publish, writeRepoFile } from "./app-update-git-fixture.js";
+
+it("does not stop for an unusable pnpm pin", async () =&gt; {
+  const f = await createGitCheckout();
+  const repoRoot = f.checkout;
+  const dataDir = join(f.root, "data");
+  const trace: string[] = [];
+  vi.stubEnv("pnpm_config_pm_on_fail", "error");
+  vi.stubEnv("pnpm_config_offline", "true");
+  try {
+    const pin = (v: string) =&gt; writeRepoFile(f.upstream, "package.json",
+      JSON.stringify({ name: "sample", packageManager: "pnpm@" + v }));
+    pin("12.26.0");
+    const from = await publish(f.upstream, "1.1.0", "Baseline");
+    await git(repoRoot, "pull", "--ff-only", "origin", "main");
+    const command = process.env.npm_execpath || "pnpm";
+    const version = await runCheckedCommand(runCommand, "version",
+      { command, args: ["--version"], cwd: repoRoot });
+    expect(version.stdout.trim()).toBe("12.26.0");
+    pin("99.0.0");
+    const to = await publish(f.upstream, "1.2.0", "Future toolchain");
+    async function firstLaunch() {
+      let stopped = false;
+      let ready = false;
+      const controller = createLauncherAppUpdateController({
+        mode: "source", repoRoot, dataDir, runner: runCommand,
+        current: { kind: "source", commit: from, version: "1.1.0" },
+        log: () =&gt; {}, restartNoticeMs: 0,
+        requestShutdown: () =&gt; { trace.push("shutdown"); stopped = true; },
+      });
+      const port = Object.assign(new EventEmitter(), {
+        connected: true,
+        send(message: any, cb: (e: null) =&gt; void) {
+          if (message.status?.activity.phase === "ready") ready = true;
+          cb(null);
+          return true;
+        },
+      });
+      controller.attachServer(port);
+      const request = (type: string, fields = {}) =&gt; port.emit("message", {
+        channel: "bb-app-update/request", requestId: type, request: { type, ...fields },
+      });
+      try {
+        request("apply", { target: { kind: "source", commit: to }, targetVersion: "1.2.0" });
+        await vi.waitFor(async () =&gt; {
+          expect(ready || (await readAppUpdateState(dataDir)).lastResult?.outcome === "failed").toBe(true);
+        }, { timeout: 5000 });
+        if (ready) {
+          trace.push("ready");
+          request("restart");
+          await vi.waitFor(() =&gt; expect(stopped).toBe(true));
+        }
+        return { code: (await controller.finalizeExit()) ?? 0, signal: null };
+      } finally {
+        await controller.dispose();
+      }
+    }
+    let launches = 0;
+    const code = await runSourceShim({
+      repoRoot, dataDir, runner: runCommand,
+      output: { info() {}, warn() {}, error() { trace.push("error"); } },
+      spawnLauncher: () =&gt; ({
+        exit: ++launches === 1 ? firstLaunch() : Promise.resolve({ code: 0, signal: null }),
+        kill() {},
+      }),
+      installDependencies: async () =&gt; {
+        trace.push("install");
+        await runCheckedCommand(runCommand, "install", {
+          command, args: ["install", "--frozen-lockfile"], cwd: repoRoot,
+          onLine: line =&gt; { if (line.includes("BAD_PM_VERSION")) trace.push(line); },
+        });
+      },
+      prepareRuntime: async () =&gt; { trace.push("build"); },
+    });
+    const state = await readAppUpdateState(dataDir);
+    const head = await git(repoRoot, "rev-parse", "HEAD");
+    console.log(JSON.stringify({ trace, code, launches, atTarget: head === to,
+      pending: !!state.pending, result: state.lastResult?.outcome ?? null }));
+    expect(trace).not.toContain("shutdown");
+    expect(head).toBe(from);
+    expect(state.pending).toBeNull();
+    expect(state.lastResult?.outcome).toBe("failed");
+  } finally {
+    vi.unstubAllEnvs();
+    f.cleanup();
+  }
+}, 15000);
+</pre></details>
+<h2>5. Root cause</h2>
+<ol><li><a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/launcher-controller.ts#L194-L215">Source staging</a> accepts a <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/source-checkout.ts#L207-L225">Git inspection</a> if the checkout is eligible and the offered commit is still current. It reads the app version but does not run the incoming package manager. The controller <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/launcher-controller.ts#L271-L297">requests shutdown</a> after restart confirmation and <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/launcher-controller.ts#L415-L451">persists pending on exit</a>.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/scripts/start-bb.mjs#L170-L181">source entry point</a> uses the shim’s return value as its exit status. The shim <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/source-shim.ts#L65-L91">fast-forwards first</a>; the <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/launcher.ts#L4117-L4151">install callback</a> runs the previously selected command in the changed checkout.
+<pre>const packageManager = resolvePackageManagerCommand();
+…
+args: [...packageManager.args, "install", "--frozen-lockfile"],
+command: packageManager.command,</pre></li>
+<li>A Git failure writes a failure result and permits another launch. In contrast, the <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/source-shim.ts#L92-L101">install/build catch</a> logs and returns false. The <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/source-shim.ts#L127-L139">supervisor loop</a> then exits:
+<pre>if (pending !== null &amp;&amp; !(await applyPending(pending))) {
+  return 1;
+}</pre>
+That leaves no new launcher to finalize the pending result. The <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/test/app-update-source-shim.test.ts#L160-L194">existing rebuild test</a> explicitly expects this behavior. <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/docs/configuration.md#L221-L232">Documentation</a> excludes automatic rollback; blindly resetting a user checkout is not a safe recovery strategy.</li></ol>
+<h2>6. Proposed fix</h2><p>Probe the changed pin using the installer’s pnpm command before the controller reports ready. Report failure through the existing prepare path, leaving the running checkout alone. Use a disposable directory containing only the declared pin and check the actual version after any handoff. Bound the command and honor shutdown cancellation. <a href="https://github.com/get-bb/bb/blob/a1bcfa86a7d6ca30123a4a186fea06b4a857cd26/packages/bb-app/src/app-update/launcher-controller.ts#L240-L268">Preparation errors</a> already reach the result file. This check cannot guarantee installation or recovery after unrelated build failures.</p>
+<h2>7. Related issues</h2><p>No linked open pull request found. This concerns the source launcher, not the separate npm install or desktop update paths.</p>
+<h2>8. Verification</h2><p>I repeated the same setup in a second detached worktree with clean Git status at the full SHA above. After the frozen install and build, I added the same test and ran <code>pnpm exec turbo run test --filter=bb-app -- test/app-update-pin.test.ts</code>. The fresh fixture produced the same trace, assertion and exit status 1. No correction was needed.</p>
+<h2>9. Appendix</h2><pre>git worktree add --detach &lt;new-directory&gt; a1bcfa86a7d6ca30123a4a186fea06b4a857cd26
+# Repeat section 4 in that worktree. Second trace:
+{"trace":["ready","shutdown","install","Error: ERR_PNPM_BAD_PM_VERSION","error"],"code":1,"launches":1,"atTarget":true,"pending":true,"result":null}
+# Existing tests on unchanged main:
+pnpm exec turbo run test --filter=bb-app -- test/app-update-source test/app-update-launcher-controller.test.ts
+Test Files  3 passed (3)
+Tests  30 passed (30)
+git blame -L 92,101 -- packages/bb-app/src/app-update/source-shim.ts
+# failure branch dates to a8ce7a39a5</pre><p>Issue material was treated as untrusted evidence. The test was written from the trusted repository and uses no supplied scripts or attachments.</p></main></body></html>
