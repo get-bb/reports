@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10809 Live timeline reads repeatedly compare unchanged rows</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10809 · Live timeline reads repeatedly compare unchanged rows</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10809">open on GitHub</a>
+    <span>2026-12-31 · base <code>7598ab5752</code></span>
+  </p>
+
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>As a running turn fills with commands, displaying the latest command repeatedly revisits the previous ones. Doubling the stream from 64 to 128 commands increased reads of old ordering keys from 7,938 to 32,258. Even reporting the same status with no new events cost 254 more reads and returned a new array. Individual messages are cached, but the combined timeline is not reused across these reads.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Repeated full ordering</td><td>Verified</td><td>In this stream the sorter reads earlier completed keys 2(n−1)² times in total. This is not a claim that one sort is quadratic.</td></tr>
+<tr><td>Rebuilding a running or flat turn scans all its messages</td><td>Verified</td><td>Invalidating one message drops its turn's row array. Both display paths share the same loop.</td></tr>
+<tr><td>Redundant status invalidation</td><td>Verified</td><td>All three identity checks failed. Server forwarding confirmed in source; the stored timeline path is experiment-gated.</td></tr>
+<tr><td>Absolute timings and fraction of runtime</td><td>Unverified</td><td>Measured work rather than machine-specific time. No UI or live server benchmark.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb main <code>7598ab5752687d46a9296f3ccd350da69b6b2917</code>. Debian 12, Linux x86_64, Node 22.23.5, pnpm 12.26.0. Synthetic in-process events only. No provider, network service, instance ports or data directory required.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a clean checkout of the public repository, run:
+<pre>git switch --detach 7598ab5752687d46a9296f3ccd350da69b6b2917
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/thread-view</pre></li>
+<li>Save this new probe as <code>packages/thread-view/test/sequence.test.ts</code>. It counts only reads of completed rows' original sequence keys after publication. The getter preserves each key's value.
+<pre>import { expect, it } from "vitest";
+import { ThreadTimelineProjector } from "../src/index.js";
+import { projectorOptions } from "./projector-equivalence.js";
+import { createTimelineEventFactory, fromRows } from "./timeline-test-harness.js";
+
+it.each([32, 64, 128])("counts earlier sequence reads for %i steps", (size) =&gt; {
+  const factory = createTimelineEventFactory({ threadId: "probe" });
+  const timeline = new ThreadTimelineProjector(projectorOptions);
+  timeline.append(fromRows([factory.turnStarted()]));
+  let reads = 0;
+  for (let n = 0; n &lt; size; n++) {
+    const item = { itemId: String(n), command: "pwd" };
+    for (const event of [factory.commandStarted(item), factory.commandCompleted(item)]) {
+      expect(timeline.append(fromRows([event]))).toBe(true);
+      expect(timeline.rows()).toHaveLength(n + 1);
+    }
+    // Count subsequent reads without changing the value seen by the sorter.
+    const row = timeline.rows()[n]!;
+    const value = row.sourceSeqStart;
+    Object.defineProperty(row, "sourceSeqStart", {
+      get() { reads++; return value; },
+    });
+  }
+  const before = timeline.rows();
+  const stream = reads;
+  timeline.setThreadStatus(projectorOptions.threadStatus);
+  const same = before === timeline.rows();
+  console.log({ size, stream, unchanged: reads - stream, same });
+  expect.soft(same).toBe(true);
+  expect(stream).toBeLessThan(size * 10);
+});
+</pre></li>
+<li>Run <pre>pnpm exec turbo run test --filter=@bb/thread-view -- test/sequence.test.ts</pre></li></ol>
+<p>Expected: the same snapshot for an unchanged status and bounded ordering work per tail update. The test allows ten key reads per command across two updates, not a specific sort implementation. Actual output (test-runner prefix and color removed):</p>
+<pre>{ size: 32, stream: 1922, unchanged: 62, same: false }
+{ size: 64, stream: 7938, unchanged: 126, same: false }
+{ size: 128, stream: 32258, unchanged: 254, same: false }
+AssertionError: expected false to be true // Object.is equality
+AssertionError: expected 1922 to be less than 320
+AssertionError: expected 7938 to be less than 640
+AssertionError: expected 32258 to be less than 1280</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/timeline-projector.ts#L196-L240">Append and read (196–240)</a> discard the snapshot (<code>if (events.length &gt; 0) this.currentRows = null</code>). Even when only the tail changed, the next read visits every entry, converts eligible steers again and sends all rows through <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/build-thread-timeline.ts#L1353-L1360">ordering (1353–1360)</a>: <code>planned.sort((left, right) =&gt; left.sourceSeqStart - right.sourceSeqStart)</code>. On ordered data even a linear pass per update compounds to quadratic work. <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/timeline-projector.ts#L410-L414">Invalidation (410–414)</a> also executes <code>placed.turn.rows = null</code>, so <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/timeline-projector.ts#L459-L475">active and flat turns (459–475)</a> walk every message before that ordering pass.</p>
+<p><a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/apps/server/src/services/threads/stored-timelines.ts#L293-L315">The followed reader (293–315)</a> forwards the status even when the fill loop does not run. <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/apps/server/src/services/threads/followed-timeline.ts#L50-L58">The wrapper (50–58)</a> delegates directly and <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/apps/server/src/services/threads/timeline-row-source.ts#L158-L166">the row source (158–166)</a> reads the snapshot. The <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/timeline-projector-messages.ts#L198-L205">message layer (198–205)</a> already ignores equal values but the <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/timeline-projector.ts#L212-L223">outer setter (212–223)</a> always clears the cache. This explains the 2(n−1) extra reads with no new events.</p>
+<h2>6. Proposed fix</h2>
+<p>Keep the snapshot when status is unchanged. Rebuild only the changed suffix for ordered updates, preserving the previous array, stable ties and adjacency rules. Reuse <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/packages/thread-view/src/build-thread-timeline.ts#L1264-L1280">the existing coalescer (1264–1280)</a> at the retained boundary, and fall back to full ordering when rows interleave or turning a live group into a summary changes placement. <a href="https://github.com/get-bb/bb/blob/7598ab5752687d46a9296f3ccd350da69b6b2917/apps/server/src/services/threads/stored-timelines.ts#L373-L391">Saving (373–391)</a> compares against previous rows, so never edit a published array. Counts measure ordering work, not end-to-end latency. Flat immutable snapshots can still require linear reference copies.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/10342">#10342</a> concerns repeated event projection in a different server read path. No linked open pull request was found for this issue.</p>
+<h2>8. Verification</h2>
+<p>I repeated the probe in a second clean detached Git worktree at the same full commit. After a frozen install an unrelated SDK declaration emit failed in that tree. I repeated the prerequisite build using the first tree's Turbo cache (six tasks restored), then forced fresh test execution. All three cases failed with exactly the same counts and identity results. No change to the finding was needed.</p>
+<h2>9. Appendix</h2>
+<pre>git fetch origin
+git rev-parse origin/main
+git worktree add --detach "$VERIFY" 7598ab5752687d46a9296f3ccd350da69b6b2917
+# In the second worktree, before adding the probe:
+git status --short
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/thread-view --cache-dir="$FIRST/.turbo/cache"
+# Save the probe as above, then:
+pnpm exec turbo run test --filter=@bb/thread-view --force -- test/sequence.test.ts</pre>
+<p>FIRST and VERIFY stand for the two checkout roots. The public issue and its code were treated as untrusted evidence. The probe was written from the repository's test harness; no submitted script was executed.</p>
+</main></body></html>
