@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10780 Claude Code loses task starts across a failed turn boundary</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10780 · Claude Code loses task starts across a failed turn boundary</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill high">High</span> <span class="pill">Effort: Low</span> <span class="pill">providers · provider-claude-code</span>
+    <a href="https://github.com/get-bb/bb/issues/10780">open on GitHub</a>
+    <span>2026-12-31 · base <code>ac5d62512f</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for task loss</p>
+<h2>1. TL;DR</h2>
+<p>After a failed turn, bb can show an idle thread even when Claude starts another agent. The post-failure guard drops the spawning tool call and also rejects a new generation of a settled task. Neither path registers open work with the runtime. Once older tasks finish, the session can therefore qualify for idle shutdown. This reproduces the missing protection, not the original upstream error or a live process kill.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Failure hides new work until another input arrives.</td><td class="ok">Verified for the tested sequence</td><td>The same tool and task yield two item starts after success and none after failure. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/delta-translation.ts#L1504-L1512">Accepted input clears suppression</a>.</td></tr>
+<tr><td>A resumed task can go missing too.</td><td class="ok">Verified</td><td>The old task closes correctly. A restart under a different tool ID never reaches the tracker.</td></tr>
+<tr><td>The reaper can see no open work.</td><td class="ok">Verified</td><td>The exact per-thread check returns false in both failure cases. Other eligibility checks still apply.</td></tr>
+<tr><td>A permission denial caused an incorrect SDK result and a live agent was killed.</td><td class="unv">Unverified</td><td>No raw live SDK result or provider process in this test. Failure is an input, not a conclusion about Claude.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>ac5d62512f369d487caca0da3648238f9300bcac</code>. Linux 4.19.0-gvisor x86_64, Node 22.23.5, pnpm 12.26.0, Vitest 5.1.2, bb-plugin-provider-claude-code 0.1.0, installed Claude Agent SDK 0.3.337. Repository fixtures only; no Claude binary, server, ports, data directory or external account needed.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>From a fresh repository checkout, prepare the pinned code:
+<pre>git fetch origin
+git checkout --detach ac5d62512f369d487caca0da3648238f9300bcac
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save this full test as <code>plugins/provider-claude-code/src/tracking.test.ts</code>. It uses the real assembler and <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/agent-runtime/src/runtime-thread-identity.ts#L193-L212">thread stamping helper</a>. It observes the task separately so a pending tool cannot mask the missing task.
+<pre>import { expect, it } from "vitest";
+import { stampThreadEventScope } from "../../../packages/agent-runtime/src/runtime-thread-identity.js";
+import { RuntimeBackgroundWorkState } from "../../../packages/agent-runtime/src/runtime-background-work-state.js";
+import {
+  createClaudeDeltaHarness,
+  loadFixture,
+  spawningToolUseFor,
+} from "./delta-test-harness.js";
+
+it.each(["control", "new", "restart"])("tracks a task: %s", (mode) =&gt; {
+  const context = { threadId: "tracking" };
+  const client = createClaudeDeltaHarness();
+  const work = new RuntimeBackgroundWorkState();
+  const start = loadFixture("task-started-subagent.json");
+  const done = loadFixture("task-notification-subagent.json");
+  const emit = (input: unknown) =&gt; client.translate(input, context)
+    .map(event =&gt; stampThreadEventScope({ ...context, event, providerThreadId: "test" }));
+  client.acceptInput("creq_23456789af", context.threadId);
+  if (mode === "restart") {
+    emit(spawningToolUseFor(start));
+    emit(start).forEach(event =&gt; work.observe(event));
+    expect(work.hasOpenThreadWork(context.threadId)).toBe(true);
+  }
+
+  const failed = mode !== "control";
+  const boundary = emit({ type: "result", subtype: "success", is_error: failed });
+  expect(boundary.find(event =&gt; event.type === "turn/completed")?.status)
+    .toBe(failed ? "failed" : "completed");
+
+  if (mode === "restart") emit(done).forEach(event =&gt; work.observe(event));
+  expect(work.hasOpenThreadWork(context.threadId)).toBe(false);
+
+  const next = mode === "restart"
+    ? emit({ ...start, tool_use_id: "resume" })
+    : [ ...emit(spawningToolUseFor(start)), ...emit(start) ];
+  // Measure the task itself, not an in-flight delegation.
+  next.forEach(event =&gt; {
+    if (event.type === "item/started" &amp;&amp; event.item.type === "backgroundTask") {
+      work.observe(event);
+    }
+  });
+  console.log(mode, next.map(event =&gt; event.type).join(","), work.hasOpenThreadWork(context.threadId));
+  expect(work.hasOpenThreadWork(context.threadId)).toBe(true);
+  emit(done).forEach(event =&gt; work.observe(event));
+  expect(work.hasOpenThreadWork(context.threadId)).toBe(false);
+});
+</pre></li>
+<li>Run <pre>pnpm --filter bb-plugin-provider-claude-code exec vitest run src/tracking.test.ts --silent=false</pre></li></ol>
+<p>Expected: all three checks see pending work and then clear it on completion. Actual console lines (mode, events, open work):</p>
+<pre>control turn/started,item/started,item/started true
+new  false
+restart  false
+
+AssertionError: expected false to be true // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/delta-translation.ts#L376-L383">An error flag alone suffices</a> even on a success subtype. With no queued prompt, <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/delta-translation.ts#L1265-L1311">result handling</a> sets a flag as it closes the turn:</p>
+<pre>state.suppressUnacceptedTurnStart = failed;</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/delta-translation.ts#L600-L602">guard</a> protects against late output opening phantom turns (see commit 1222451ad4). It also drops <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/delta-translation.ts#L872-L887">the next assistant tool use</a> before <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/delta-translation.ts#L974-L984">registering its ID</a>. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/plugins/provider-claude-code/src/task-translation.ts#L280-L303">Task admission</a> rejects a first task with an unforwarded parent. A known terminal task bypasses that check but hits a second gate:</p>
+<pre>if (args.turnStartSuppressed) {
+  return [];
+}</pre>
+<p>There is no pending task for <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/agent-runtime/src/runtime-background-work-state.ts#L94-L120">the runtime observer</a> to <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/agent-runtime/src/runtime-background-work-state.ts#L136-L143">register</a>. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/agent-runtime/src/runtime.ts#L934-L960">The idle clock</a> starts on terminal errors or turn completion and is cleared on turn start, not on arbitrary messages. With no new turn, a restorable session can <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/agent-runtime/src/runtime.ts#L962-L999">pass the time and activity checks</a>. The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/agent-runtime/src/runtime.ts#L2934-L2940">last check before stopThread</a> only protects tracked work:</p>
+<pre>if (backgroundWorkState.hasOpenThreadWork(candidate.threadId)) {
+  return null;
+}</pre>
+<h2>6. Proposed fix</h2><p>Recognize top-level tool calls and validated task restarts as new work, while still ignoring late child output, unknown child tasks and bridge errors. Keep the timeout unchanged: moving the timer would still leave a task invisible and would not protect a long quiet run.</p>
+<h2>7. Verification</h2>
+<p>I repeated the test in a second clean detached worktree at the same SHA after a separate frozen install. The nested worktree initially hit a Zod declaration emit error. The SDK and plugin build completed using the matching Turbo build cache; Vitest ran directly in each checkout, not from a cached test result. Both gave one pass and two failures at line 43. An earlier harness omitted runtime thread stamping and failed the control too; the corrected test above passed the control in both runs. No change to the final finding.</p>
+<h2>8. Related issues</h2>
+<p>#3063 concerns timeout configuration and #5536 concerns a surviving process after release. Neither explains missing task events. No linked open pull request at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>Second checkout commands (use the same test file and the first checkout’s build cache):</p>
+<pre>cache="$PWD/.turbo/cache"
+git worktree add --detach ../verify ac5d62512f369d487caca0da3648238f9300bcac
+cd ../verify
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --cache-dir="$cache" --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin
+# Save the test as in step 2.
+pnpm --filter bb-plugin-provider-claude-code exec vitest run src/tracking.test.ts --silent=false
+
+Tests  2 failed | 1 passed (3)</pre>
+<p>Additional checks: <code>git rev-parse HEAD</code>, <code>git status --short</code>, <code>git log -S'suppressUnacceptedTurnStart' -- plugins/provider-claude-code</code>, <code>pnpm exec turbo run test --filter=bb-plugin-provider-claude-code -- src/tracking.test.ts</code> (initial harness). Issue content was untrusted evidence only. No supplied script, patch, linked code or private logs were run or published.</p>
+</main></body></html>
