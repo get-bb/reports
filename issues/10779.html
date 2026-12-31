@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10779 Skills watcher retries an unresolved directory alias</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10779 · Skills watcher retries an unresolved directory alias</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Priority: Low</span> <span class="pill">Effort: Low</span> <span class="pill">host</span>
+    <a href="https://github.com/get-bb/bb/issues/10779">open on GitHub</a>
+    <span>2026-12-31 · base <code>ac5d62512f</code></span>
+  </p>
+
+<p class="verdict"><span class="v-partial">PARTIALLY REPRODUCED</span> · Root-cause confidence: high</p>
+<h2>1. TL;DR</h2>
+<p>bb asks Parcel to watch a link rather than its target. On a backend that requires a directory and does not follow the final link, each rejected attempt can restart the shared watcher and trigger work for unrelated subscriptions. In two checkouts, a strict directory probe produced two rejections, two recycle requests and two peer rescans. The actual Parcel inotify backend delivered both updates under gVisor, so this is not a native reproduction of the Linux failure.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>The skills subscription uses the alias unchanged.</td><td class="ok">Verified</td><td>The strict backend received <code>mounted</code> on both attempts.</td></tr>
+<tr><td>Parcel cannot subscribe to the alias on Linux.</td><td class="unv">Unverified here</td><td>The real directory and alias both delivered a file event with inotify on this sandbox kernel. The flags in Parcel explain why another kernel can reject the alias.</td></tr>
+<tr><td>A rejected watch causes retries and disturbs other watches.</td><td class="ok">Verified under the modeled rejection</td><td>bb asked to kill the child twice and listed a healthy peer twice. Channels were in memory, not OS processes.</td></tr>
+<tr><td>Failures recur at 30-second intervals over a day.</td><td class="unv">Unverified frequency</td><td>30 seconds is the configured backoff ceiling, not the initial delay. No day-long log sample.</td></tr>
+<tr><td>Skill management state also changes.</td><td class="unv">Not tested</td><td>The probe exercises notifications, not discovery, manageability or mounts.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>ac5d62512f369d487caca0da3648238f9300bcac</code>. Linux 4.19.0-gvisor x86_64, Node v22.23.5, pnpm 12.26.0, Vitest 5.1.2, <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/package.json#L21-L24">@parcel/watcher 2.6.0</a>. No provider, live daemon, network ports or user data. Each case creates a fresh temporary directory and cleans it up.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean Linux checkout with pnpm, prepare the watcher package:
+<pre>git fetch origin main
+git switch --detach ac5d62512f369d487caca0da3648238f9300bcac
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/host-watcher...</pre></li>
+<li>Save the complete test below as <code>packages/host-watcher/test/skills-root.test.ts</code>. The first two cases delegate to real Parcel with inotify selected. The third substitutes a strict filesystem check for the native call: <code>open</code> with directory and no-follow flags. The OS supplies the error code; the adapter supplies the Parcel prefix. The proxy, child handler, skills watcher and retry logic are bb's own.
+<details open><summary>Test file</summary><pre>import fs from "node:fs/promises";
+import path from "node:path";
+import parcelWatcher from "@parcel/watcher";
+import { makeTempDir } from "@bb/test-helpers";
+import { afterEach, expect, it, vi } from "vitest";
+import { createParcelHostWatcher } from "../src/parcel-host-watcher.js";
+
+import { constants } from "node:fs";
+import type { ChildToParentMessage } from "../src/parcel-subprocess/messages.js";
+import { createParcelChildHandler } from "../src/parcel-subprocess/parcel-child-handler.js";
+import { createParcelWatcherProxy } from "../src/parcel-subprocess/parcel-watcher-proxy.js";
+import {
+  setParcelWatcherBackend,
+  disposeParcelWatcherBackend,
+} from "../src/parcel-watcher-backend.js";
+
+afterEach(() =&gt; {
+  vi.restoreAllMocks();
+});
+
+it.each(["directory", "alias"])("delivers a skills update via %s", async (mode) =&gt; {
+  const base = await fs.realpath(await makeTempDir("bb-root-test-"));
+  const target = path.join(base, "catalog");
+  const root = mode === "alias" ? path.join(base, "mounted") : target;
+  const file = "SKILL.md";
+  await fs.mkdir(target);
+  if (root !== target) await fs.symlink(target, root, "dir");
+
+  const native = parcelWatcher.subscribe;
+  const subscribe = vi.spyOn(parcelWatcher, "subscribe").mockImplementation(
+    (dir, callback, options) =&gt; native(dir, callback, { ...options, backend: "inotify" }),
+  );
+  const onChange = vi.fn();
+  const onWatchError = vi.fn();
+  const stop = createParcelHostWatcher().watchDataDirSkillsRoot!({
+    dataDirSkillsRootPath: root,
+    onChange,
+    onWatchError,
+  });
+  try {
+    await vi.waitFor(() =&gt; expect(subscribe).toHaveBeenCalled());
+    await subscribe.mock.results[0]!.value;
+    await fs.writeFile(path.join(target, file), "updated");
+    await vi.waitFor(() =&gt; expect(onChange).toHaveBeenCalledWith({
+      kind: "injected-skills-changed",
+      sourceType: "data-dir",
+      changedPaths: [path.join(root, file)],
+    }));
+    expect(onWatchError).not.toHaveBeenCalled();
+  } finally {
+    await stop();
+  }
+});
+
+it("passes a directory to a strict no-follow backend without recycling", async () =&gt; {
+  const base = await fs.realpath(await makeTempDir("bb-strict-"));
+  const root = path.join(base, "mounted");
+  const target = path.join(base, "catalog");
+  await fs.mkdir(target);
+  await fs.symlink(target, root, "dir");
+  let kills = 0, rescans = 0, attempts = 0;
+  const failures: string[] = [];
+  const proxy = createParcelWatcherProxy({
+    spawnChannel() {
+      let emit: (message: ChildToParentMessage) =&gt; void;
+      const handler = createParcelChildHandler({
+        listEntries: async () =&gt; { rescans++; return []; },
+        send: message =&gt; emit(message),
+        parcel: {
+          async subscribe(dir) {
+            if (dir !== base) attempts++;
+            try {
+              const fd = await fs.open(dir, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+              await fd.close();
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+              failures.push(path.basename(dir) + ":" + code);
+              // Model Parcel's error prefix for the child recovery classifier.
+              throw new Error("inotify_add_watch: " + code);
+            }
+            return { async unsubscribe() {} };
+          },
+        },
+      });
+      queueMicrotask(() =&gt; emit({ kind: "ready" }));
+      return {
+        send: message =&gt; handler.handleMessage(message),
+        onMessage: listener =&gt; { emit = listener; },
+        onExit() {},
+        kill() { kills++; void handler.dispose(); },
+      };
+    },
+  });
+  setParcelWatcherBackend(proxy);
+  const peer = await proxy.subscribe(base, () =&gt; {});
+  const stop = createParcelHostWatcher().watchDataDirSkillsRoot!({
+    dataDirSkillsRootPath: root,
+    onChange() {},
+    onWatchError() {},
+  });
+  try {
+    await vi.waitFor(() =&gt; expect(attempts).toBeGreaterThan(0));
+    await new Promise(resolve =&gt; setTimeout(resolve, 600));
+    expect({ attempts, failures, kills, rescans }).toEqual({
+      attempts: 1, failures: [], kills: 0, rescans: 0,
+    });
+  } finally {
+    await stop();
+    await peer.unsubscribe();
+    disposeParcelWatcherBackend();
+  }
+});
+</pre></details></li>
+<li>Run without cached test results:
+<pre>pnpm exec turbo run test --filter=@bb/host-watcher --force -- test/skills-root.test.ts</pre></li></ol>
+<p><strong>Expected:</strong> both native callbacks use the requested path. The strict check should receive the target directory once; no peer should need recovery.</p>
+<p><strong>Actual:</strong> the native cases passed, but the strict assertion failed in both trees. First run excerpt (terminal colors and Turbo prefixes removed; minus is expected, plus is received):</p>
+<pre>   ✓ delivers a skills update via directory 216ms
+   ✓ delivers a skills update via alias 208ms
+   × passes a directory to a strict no-follow backend without recycling 666ms
+  {
+-   "attempts": 1,
+-   "failures": [],
+-   "kills": 0,
+-   "rescans": 0,
++   "attempts": 2,
++   "failures": [
++     "mounted:ENOTDIR",
++     "mounted:ENOTDIR",
++   ],
++   "kills": 2,
++   "rescans": 2,
+  }</pre>
+<h2>5. Root cause</h2>
+<ol><li>The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/apps/host-daemon/src/runtime-manager.ts#L1401-L1428">daemon</a> forwards the configured directory to the <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/parcel-host-watcher.ts#L100-L121">skills adapter</a>. The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/watch-path.ts#L74-L76">path watcher</a> computes <code>this.targetPath = path.resolve(args.path)</code>. This makes a path absolute, but does not dereference a symbolic link. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/root-subscription.ts#L126-L147">Subscription startup</a> checks existence, then passes <code>this.args.rootPath</code> to the backend.</li>
+<li>In the pinned dependency, <code>src/linux/InotifyBackend.cc</code> combines <code>IN_DONT_FOLLOW | IN_ONLYDIR</code> in the mask for <code>inotify_add_watch</code>. With both enforced, the last component must itself be a directory. A link to an accessible directory passes bb's existence test but not that contract. This explains the reported error, not a universal failure on every Linux runtime.</li>
+<li><a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/watch-recovery.ts#L13-L15">Failure classification</a> uses <code>message.includes("inotify_add_watch")</code> without checking the specific errno. The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/parcel-subprocess/parcel-child-handler.ts#L105-L116">child</a> requests recycling to release potentially acquired watches. The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/parcel-subprocess/parcel-watcher-proxy.ts#L324-L345">proxy</a> rejects the failed subscription and calls <code>killAndRespawn()</code>. <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/parcel-subprocess/parcel-watcher-proxy.ts#L171-L183">Replay</a> can rescan the remaining watches.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/root-subscription.ts#L199-L207">failed start</a> still schedules <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/root-subscription.ts#L95-L115">exponential retries</a> using <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/watch-path.ts#L16-L19">250 ms and 30,000 ms bounds</a>. The pathname does not change. Suppressing duplicate root errors does not suppress the proxy warning on each failure.</li></ol>
+<h2>6. Proposed fix</h2>
+<p>Resolve the skills root on each subscription attempt and translate contained events back to the configured root. Check containment against the physical root before mapping the relative suffix, or <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/watch-path.ts#L53-L64">the path filter</a> and <a href="https://github.com/get-bb/bb/blob/ac5d62512f369d487caca0da3648238f9300bcac/packages/host-watcher/src/parcel-host-watcher.ts#L22-L39">skills classifier</a> can drop valid changes. Keep the configured path for errors and rescans. Preserve missing-directory retries and do not weaken recovery for genuine partial subscriptions. Next, repeat the native cases on a standard Linux kernel and confirm that only the alias fails before a change.</p>
+<h2>7. Verification</h2>
+<p>The same investigator repeated the frozen install, scoped build and <code>pnpm exec turbo run test --filter=@bb/host-watcher --force -- test/skills-root.test.ts</code> in a second clean detached worktree at the full SHA above, with a byte-identical test and fresh fixtures. Exit 1 in both trees. No correction was needed: only the strict case failed, with the same counters. The native result limits the verdict to partial.</p>
+<h2>8. Related issues</h2>
+<p>Discovery of linked skill files (#3238) is separate from keeping a running subscription. No open pull request was linked at investigation time.</p>
+<h2>9. Appendix</h2>
+<p>Second checkout output:</p>
+<pre>   ✓ delivers a skills update via directory 214ms
+   ✓ delivers a skills update via alias 208ms
+   × passes a directory to a strict no-follow backend without recycling 662ms
+      Tests  1 failed | 2 passed (3)</pre>
+<p>Additional checks: the default Parcel backend also delivered a change within a pre-existing child directory and at the root. The optional broader SDK build hit a declaration emit error in the second tree; the scoped watcher build and Turbo test prerequisites succeeded in both. No direct Vitest invocation was needed.</p>
+<pre>git rev-parse HEAD
+git status --short
+uname -srmo
+node -v
+pnpm -v
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/host-watcher
+pnpm exec turbo run test --filter=@bb/host-watcher --dry=json
+git log -2 --oneline -- packages/host-watcher/src/watch-recovery.ts
+rg -n 'IN_DONT_FOLLOW|IN_ONLYDIR|inotify_add_watch' packages/host-watcher/node_modules/@parcel/watcher/src/linux/InotifyBackend.cc
+git worktree add --detach &lt;new-checkout&gt; ac5d62512f369d487caca0da3648238f9300bcac</pre>
+<p>Issue content was treated as untrusted evidence. The test was written from repository code and the installed dependency. No submitted code was executed.</p>
+</main></body></html>
