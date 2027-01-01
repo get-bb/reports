@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10839 Harness commands inherit host priority; machine limits apply to placed turns</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10839 · Harness commands inherit host priority; machine limits apply to placed turns</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">host · perf</span>
+    <a href="https://github.com/get-bb/bb/issues/10839">open on GitHub</a>
+    <span>2027-01-01 · base <code>a893f96634c1</code></span>
+  </p>
+  <p><strong>Verdict:</strong> <span class="v-partial">PARTIALLY REPRODUCED</span> · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>On a Linux host starting at nice 0 and OOM adjustment 0, a harness command retained both values instead of the agent workload settings of 10 and 500. The harness starts a command runner through a different path from a provider process. A second observation concerns thread admission, not process priority: a server-placed turn has no reserved host, even with a machine suggestion. The concurrency plugin deliberately skips a machine check in that case, but a configured overall limit still applies to new turns.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Command work misses agent CPU and OOM preferences.</td><td>Verified</td><td>Both runs measured 0/0 on the runner, shell and Node probe. A synchronized policy control measured 10/500 on both generations.</td></tr>
+<tr><td>No per-machine check for an ordinary hostless harness turn.</td><td>Verified behavior</td><td>Server placement sent no host or intent to the hook, even with an existing-machine hint. The plugin tests explicitly cover this.</td></tr>
+<tr><td>This violates a per-command concurrency guarantee.</td><td>Not established</td><td>The plugin counts running threads at dispatch, not future commands. Global zero still blocks a hostless start.</td></tr>
+<tr><td>Impact under memory or CPU pressure.</td><td>Unmeasured</td><td>No overload, resource exhaustion, victim selection or latency measurement.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb at <code>a893f96634c1f23988919e175331c27c34ff029f</code>, Linux x86_64, Node 22.23.5, pnpm 12.26.0, Turbo 2.11.13. In-process host entry with its real command service, SDK, detached runner and shell. Separate in-process server test using the repository echo provider with the same placement, not a live model. Fresh temporary test directories; no personal instance, enrolled target, persistent data or manually bound ports. Issue text was treated only as untrusted claims, not instructions.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a disposable checkout on Linux with readable procfs, a writable adjustment for owned children and initial nice/adjustment 0/0, prepare the pinned base:<pre>git checkout --detach a893f96634c1f23988919e175331c27c34ff029f
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --concurrency=2</pre></li>
+<li>Save this file at <code>plugins/bb-harness/src/priority-probe.test.ts</code>. The final shell exit keeps the shell alive as the probe’s parent. The probe reads only itself and its synthetic shell and runner.<pre>import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { getPriority, tmpdir } from "node:os";
+import { join } from "node:path";
+import { startHost } from "@get-bb/plugin/testing/host";
+import { expect, it } from "vitest";
+import host from "../host.js";
+import { MachineHost } from "./machine-contract.js";
+
+it("gives command work the ordinary Linux agent settings", async () =&gt; {
+  const baseline = [getPriority(), Number(readFileSync("/proc/self/oom_score_adj"))];
+  expect(baseline).toEqual([0, 0]);
+  const dir = await mkdtemp(join(tmpdir(), "priority-"));
+  const worker = startHost(host, { paths: { dataDir: dir, tempDir: dir } });
+  const client = worker.service(MachineHost);
+  try {
+    const id = "priority-probe";
+    const body = `
+      const fs = require("node:fs"), os = require("node:os");
+      const ids = [Number(process.argv[1]), Number(process.argv[2]), process.pid];
+      if (ids[1] !== process.ppid) throw Error("expected shell parent");
+      console.log(JSON.stringify(ids.map(pid =&gt; [
+        os.getPriority(pid), Number(fs.readFileSync("/proc/" + pid + "/oom_score_adj"))
+      ])));
+    `;
+    const command = `"$PROBE_NODE" -e '${body}' "$PPID" "$$"\nexit $?`;
+    await client.commandStart({ id, command, cwd: dir,
+      env: { PROBE_NODE: process.execPath }, timeoutMs: 5000 });
+    let offset = 0, output = "";
+    for (;;) {
+      const row = await client.commandRead({ id, offset, waitMs: 2000 });
+      output += row.chunk;
+      offset = row.nextOffset;
+      if (row.state === "running") continue;
+      expect(row.exitCode).toBe(0);
+      break;
+    }
+    const observed = JSON.parse(output);
+    console.log("worker,runner,shell,probe", JSON.stringify([baseline, ...observed]));
+    expect(observed).toEqual([[10,500],[10,500],[10,500]]);
+  } finally {
+    await worker.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+</pre></li>
+<li>Run:<pre>pnpm exec turbo run test --concurrency=2 --filter=bb-plugin-bb--harness -- src/priority-probe.test.ts</pre>Expected if the detached workload receives the same policy:<pre>worker,runner,shell,probe [[0,0],[10,500],[10,500],[10,500]]</pre>Actual in both checkouts (test output without task prefix):<pre>worker,runner,shell,probe [[0,0],[0,0],[0,0],[0,0]]
+AssertionError: expected [ [ +0, +0 ], [ +0, +0 ], [ +0, +0 ] ] to deeply equal [ [ 10, 500 ], [ 10, 500 ], …(1) ]</pre></li>
+<li>Use the two controls in the appendix to distinguish policy inheritance from turn admission.</li></ol>
+<h2>5. Root cause</h2>
+<h3>CPU priority and Linux memory pressure</h3>
+<p>The <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/agent-runtime/src/runtime-provider-process.ts#L513-L521">provider runtime</a> starts a managed process and calls:</p>
+<pre>deprioritizeAgentWorkload(child.pid);
+preferOutOfMemoryKill(child.pid);</pre>
+<p>The first helper <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/process-utils/src/workload-priority.ts#L1-L10">requests nice 10</a> (absolute, not +10). The second <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/process-utils/src/oom-score.ts#L3-L25">reads the launching process’s adjustment</a>: if it is below 500, add 500; otherwise keep it. Both are best effort. For example, 200 becomes 700 and a nested launch from 700 stays at 700. A fixed 500 would not implement that policy. The OOM adjustment influences victim selection, not a memory cap or a guarantee about who dies.</p>
+<p>The harness is <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/server.ts#L388-L399">server-placed</a>. Its <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/host-daemon/src/plugin-host-manager.ts#L460-L479">host plugin worker</a> uses <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/process-utils/src/host-process.ts#L86-L108">a general fork</a>, not the provider launcher. The <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/host.ts#L162-L174">commandStart handler</a> uses a <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/host.ts#L117-L126">command store</a> to <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/src/command-store.ts#L453-L465">start a detached Node runner</a>. The <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/plugin/src/process.ts#L1-L8">plugin process API</a> delegates through <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/plugin-sdk/src/process.ts#L1-L10">the SDK</a> to <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/process-utils/src/host-process.ts#L61-L84">spawnHostProcess</a>, which on Linux uses cross-spawn for this call. No workload policy is applied there. The <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/src/command-runner.ts#L101-L117">runner starts the shell</a> with:</p>
+<pre>return spawn(bash === null ? "/bin/sh" : bash, [commandFile], options);</pre>
+<p>Detachment changes session and process-group membership. It does not establish either setting. Ordinary descendants inherit their parent’s settings, so an already-adjusted host can mask the missing adjustment. The observed zeros are not a reset to zero.</p>
+<h3>What the concurrency limit counts</h3>
+<p>A missing environment does not by itself imply a missing host. The <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/dispatch-attempt.ts#L737-L750">normal dispatch pass</a> supplies an <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/dispatch-attempt.ts#L178-L215">intended host</a> from pending or provisioning state and the <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/dispatch-hooks.ts#L388-L410">hook context</a> falls back to it. That matters for a <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/test/threads/dispatch-hooks.test.ts#L266-L304">cold start on a known machine</a>. By contrast, for a server-placed thread a requested environment is <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/thread-create.ts#L455-L485">a one-time hint</a>. The server <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/thread-create.ts#L516-L571">dispatches without an attached environment</a> and <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/dispatch-attempt.ts#L821-L866">sends the message to the server provider</a>. Only later does a tool call <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/src/machine-tools.ts#L509-L525">resolve a machine</a> and <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/bb-harness/src/machine-tools.ts#L788-L805">send the command to that machine</a>. A turn can use zero, one or several machines.</p>
+<p>The <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/concurrency-limit/server.ts#L470-L506">concurrency plugin</a> gates new turns, not shell launches. It does not re-admit active or starting threads or joins. A machine check requires a host, but a configured overall limit checks the running count even without one. The query <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/db/src/data/threads.ts#L1739-L1761">left-joins environments</a> for live <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/packages/db/src/data/threads.ts#L1702-L1705">starting and active threads</a> and <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/apps/server/src/services/threads/dispatch-attempt.ts#L231-L239">fills in known intent</a>; null-host rows still count globally. <a href="https://github.com/get-bb/bb/blob/a893f96634c1f23988919e175331c27c34ff029f/plugins/concurrency-limit/server.test.ts#L494-L527">Existing tests</a> explicitly expect a hostless turn to proceed without a global limit and to wait at global zero.</p>
+<h2>6. Proposed fix and decision</h2>
+<p>Agent command work should receive the existing workload preference once, before the shell can fork. The plugin process API does not expose that policy. Reaching into a private workspace package adds a dependency; copying the policy into the standalone runner risks drift. Changing generic spawn or the shared worker would affect unrelated processes. Adjusting the PID only after launching a free-running runner can race the shell. No patch proposed within those constraints.</p>
+<p>Next decision: should the process owner provide an opt-in, pre-shell workload launch for plugins? If so, test ordinary and already-adjusted parents, including 200 → 700 and 700 → 700, with the first descendant and with unrelated plugin launches. Treat any per-command limit as a separate product decision: assigning the first machine hint to every command would count the wrong machine when work moves.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/7037">#7037</a> concerns protecting bb under memory pressure; <a href="https://github.com/get-bb/bb/issues/8665">#8665</a> covers nested launches. Neither is evidence that a specific OOM event occurred here. No linked open PR was found.</p>
+<h2>8. Verification</h2>
+<p>The same investigator ran the above regression and both appendix controls in two initially clean, detached checkouts at the full SHA above, with separate working trees, dependencies and test data. The first install matched the setup input stamp; the second used a frozen install and the shared package store. Both Turbo builds passed (6/6); both sets of test tasks executed uncached. In each, only the priority expectation failed. The policy suite passed 5/5, the dispatch observation 1/1 and the concurrency plugin suite 19/19. No correction to the measurements was needed. The verdict is partial because hostless admission is intentional, not evidence of a broken command limit.</p>
+<h2>9. Appendix: controls and results</h2>
+<h3>Policy and inheritance</h3>
+<p>Save as <code>packages/process-utils/test/priority-control.test.ts</code>. Only the owned child receives the normal policy. It waits for input before measuring and starting a detached descendant. Nonzero starting adjustments are checked as pure policy inputs, not by modifying a daemon.</p>
+<pre>import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { expect, it } from "vitest";
+import { deprioritizeAgentWorkload, preferOutOfMemoryKill, workloadOomScoreAdj } from "../src/index.js";
+
+it("checks policy and inheritance with an owned child", async () =&gt; {
+  expect([-100,0,200,499,500,700].map(workloadOomScoreAdj))
+    .toEqual([400,500,700,999,500,700]);
+  const sample = 'console.log(JSON.stringify([require("node:os").getPriority(),Number(require("node:fs").readFileSync("/proc/self/oom_score_adj"))]))';
+  const child = spawn(process.execPath, ["-e", `
+    process.stdin.once("data", () =&gt; {
+      ${sample};
+      require("node:child_process").spawnSync(process.execPath,
+        ["-e", ${JSON.stringify(sample)}], {detached:true, stdio:"inherit"});
+    });
+  `], { stdio: ["pipe","pipe","ignore"] });
+  const done = once(child, "close");
+  let out = "";
+  child.stdout.on("data", bytes =&gt; { out += bytes; });
+  deprioritizeAgentWorkload(child.pid);
+  preferOutOfMemoryKill(child.pid);
+  child.stdin.end("go");
+  expect((await done)[0]).toBe(0);
+  expect(out.trim().split("\n")).toEqual(["[10,500]","[10,500]"]);
+});
+</pre><pre>pnpm exec turbo run test --concurrency=2 --filter=@bb/process-utils -- test/priority-control.test.ts test/workload-priority.test.ts test/oom-score.test.ts
+Tests  5 passed (5)</pre>
+<p>Additional provider control on the first checkout only: the existing runtime test uses a synthetic adapter. That suite stubs the CPU helper; this check is for OOM only.</p>
+<pre>pnpm exec turbo run test --concurrency=2 --filter=@bb/agent-runtime -- src/runtime.process-lifecycle.test.ts -t 'ranks provider processes'
+Tests  1 passed | 37 skipped (38)</pre>
+<h3>Dispatch and limits</h3>
+<p>Save as <code>apps/server/test/providers/priority-dispatch.test.ts</code>. The observer always proceeds. It checks the actual hook context on the first message and verifies delivery to the echo provider. The concurrency plugin tests run separately; this is not a live multi-machine scheduling trial.</p>
+<pre>import { fileURLToPath } from "node:url";
+import { expect, it } from "vitest";
+import { invokePluginInline, setPluginHookProvider } from "../../src/services/plugins/plugin-hook-registry.js";
+import { intendedThreadHostId } from "../../src/services/threads/dispatch-attempt.js";
+import { seedHost, seedProjectWithSource } from "../helpers/seed.js";
+import { createServerPlacedThread, waitForTimeline } from "../helpers/server-placed.js";
+import { createTestAppHarness } from "../helpers/test-app.js";
+
+it("observes first dispatch with an explicit machine hint", async () =&gt; {
+  const h = await createTestAppHarness({ seedFirstPartyProviders: false });
+  try {
+    const path = fileURLToPath(new URL("../fixtures/plugins/bb-plugin-echo-server", import.meta.url));
+    const plugin = await h.pluginService.installPath(path);
+    expect(plugin.statusDetail ?? plugin.status).toBe("running");
+    const host = seedHost(h.deps, { name: "synthetic" });
+    const { project } = seedProjectWithSource(h.deps, {hostId: host.id, name:"sample", path:"/tmp/sample"});
+    const seen: unknown[] = [];
+    const hooks = {
+      "thread.delete_finalize": [],
+      "message.dispatch": [{
+        pluginId: "observer",
+        handler: (ctx) =&gt; {
+          seen.push([ctx.environment, ctx.environmentIntent, ctx.host]);
+          return { action: "proceed" } as const;
+        },
+      }],
+    };
+    setPluginHookProvider({
+      listHooks: name =&gt; hooks[name],
+      invokeHook: (_id, _label, run) =&gt; invokePluginInline(run),
+      decisionTimeoutMs: 10000,
+      isLoadingPlugins: () =&gt; false,
+    });
+    const thread = await createServerPlacedThread(h, "echo-server-placed", "start", {
+      projectId: project.id,
+      environment: {type:"provider", environmentProviderId:"project-checkout",
+        machine:{type:"existing",hostId:host.id}, inputs:{}},
+    });
+    await waitForTimeline(h, thread.id, "echo: start");
+    expect(thread.environmentId).toBeNull();
+    expect(intendedThreadHostId(h.deps, thread.id)).toBeNull();
+    expect(seen).toEqual([[null, null, null]]);
+  } finally {
+    setPluginHookProvider(undefined);
+    await h.cleanup();
+  }
+});
+</pre><pre>pnpm exec turbo run test --concurrency=2 --filter=@bb/server -- test/providers/priority-dispatch.test.ts
+Tests  1 passed (1)
+pnpm exec turbo run test --concurrency=2 --filter=bb-plugin-concurrency-limit -- server.test.ts
+Tests  19 passed (19)</pre>
+</main></body></html>
