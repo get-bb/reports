@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10879 Provider discovery in a plugin factory delays cold startup</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10879 · Provider discovery in a plugin factory delays cold startup</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">plugins · providers</span>
+    <a href="https://github.com/get-bb/bb/issues/10879">open on GitHub</a>
+    <span>2027-01-02 · base <code>847235442a7e</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>An installed plugin that waits for the provider directory inside its startup factory can fail even though the same code works at install time. The server is already listening. The directory normally waits for plugin startup to finish, but startup is waiting for that factory. In the test the factory timed out and the next plugin started about 30 seconds late. The delay is bounded, not a permanent server deadlock.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>Factory awaits provider listing and fails on cold startup</td><td class="ok">Verified</td><td>Actual loopback GET entered the registry wait. Initial install with readiness already settled passed; cold start recorded an error at the default limit.</td></tr>
+<tr><td>Later plugins are delayed</td><td class="ok">Verified in sequence</td><td>The next factory entered after ~30 s. This is one shared delay behind the reader, not a separate timeout per follower. Built-ins were excluded, so their individual delays are inferred, not measured.</td></tr>
+<tr><td>Startup cannot finish</td><td>Only until timeout</td><td>The plugin pass finished, the witness ran and handled a subsequent SDK call. No process exit or indefinite stall.</td></tr>
+<tr><td>Catalog and other gated calls</td><td>Catalog verified</td><td>Separate restart with catalog reproduced the delay. No general claim about all other routes.</td></tr>
+<tr><td>Common trigger for environment contributors</td><td>Frequency unknown</td><td>Per-ID matching is real. No evidence measuring how often plugins enumerate providers in factories.</td></tr></table>
+<h2>3. Environment</h2>
+<p>get-bb/bb <code>847235442a7e9b74685cd1d3a9deafe012a101b0</code>, Debian 12 x86-64, Node 22.23.5, pnpm 12.26.0, Turbo 2.11.13, Vitest 5.1.2. Server integration harness, temporary SQLite and data directory per case, ephemeral loopback ports. No installed user plugins, provider binaries, accounts or external services. Built-in enumeration stubbed empty, first-party seeding off. Registry spies delegate to real methods. No overridden product timers, fake clock or mock SDK.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout at the commit above, install and build:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server --filter=@get-bb/plugin --filter=@get-bb/plugin-sdk --concurrency=3</pre></li>
+<li>Save the following as <code>apps/server/test/cold.test.ts</code>. The first local test server creates two installed fixture records with normal readiness, then stops. A new server reuses only that synthetic state with cold registration semantics. Each case tests one method. The 75 s test budget allows the real 30 s timeouts to fire.</li></ol>
+<pre>import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { channel } from "node:diagnostics_channel";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import * as builtins from "../src/services/plugins/builtin-registry.js";
+import { startServerPlugins } from "../src/start-server.js";
+import { startTestServer, testLogger } from "./helpers/test-app.js";
+
+it.each(["list", "catalog"])("cold provider %s", async (method) =&gt; {
+  vi.spyOn(builtins, "listBundledPluginRegistrations").mockReturnValue([]);
+  const opts = { seedFirstPartyProviders: false, rememberPrompts: false };
+  const first = await startTestServer(opts);
+  const dataDir = first.config.dataDir;
+  const log = join(dataDir, "marks");
+  first.pluginService.bindSdk({ baseUrl: first.baseUrl });
+  for (const id of ["early-reader", "next-witness"]) {
+    const dir = join(dataDir, id);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "package.json"), JSON.stringify({
+      name: "bb-plugin-" + id, version: "1.0.0",
+      bb: { name: id, description: "Cold start probe", branding: { icon: "Zap" },
+        server: "./entry.ts" },
+    }));
+    const body = id === "early-reader"
+      ? 'mark("enter"); await bb.sdk.providers.' + method + '(); mark("returned");'
+      : 'mark("witness");';
+    writeFileSync(join(dir, "entry.ts"), [
+      'import { appendFileSync } from "node:fs";',
+      'const mark = event =&gt; appendFileSync(' + JSON.stringify(log) +
+        ', event + ":" + Date.now() + "\\n");',
+      'export default async function (bb) { ' + body + ' }',
+    ].join("\n"));
+    expect((await first.pluginService.installPath(dir)).status).toBe("running");
+  }
+  await first.stop();
+  const server = await startTestServer({
+    ...opts, restartOn: { dataDir, db: first.db }, deferProviderRegistrations: true,
+  });
+  const { pluginService, baseUrl } = server;
+  const registry = server.deps.providerRegistry;
+  const mark = (event: string) =&gt; appendFileSync(log, event + ":" + Date.now() + "\n");
+  const wait = registry.whenRegistrationsSettled.bind(registry);
+  const settle = registry.markRegistrationsSettled.bind(registry);
+  vi.spyOn(registry, "whenRegistrationsSettled").mockImplementation(async () =&gt; {
+    mark("wait"); await wait(); mark("released");
+  });
+  vi.spyOn(registry, "markRegistrationsSettled").mockImplementation(() =&gt; {
+    mark("settle"); settle();
+  });
+  const requests = channel("undici:request:create");
+  function trace(value: unknown) {
+    const { request } = value as { request: { origin: string; path: string; method: string } };
+    if (request.origin === baseUrl &amp;&amp; request.path.startsWith("/api/v1/system/providers"))
+      mark(request.method + " " + request.path.split("?")[0]);
+  }
+  requests.subscribe(trace);
+  try {
+    writeFileSync(log, "");
+    pluginService.bindSdk({ baseUrl });
+    await startServerPlugins({ dataDir, logger: testLogger, pluginService, providerRegistry: registry });
+    mark("finished");
+    const rows = pluginService.list();
+    const reader = rows.find(p =&gt; p.id === "early-reader");
+    const witness = rows.find(p =&gt; p.id === "next-witness");
+    await pluginService.getApi("next-witness")!.sdk.providers.list();
+    mark("control");
+    const events = readFileSync(log, "utf8").trim().split("\n").map(line =&gt; line.split(":"));
+    const zero = Number(events[0]![1]);
+    console.log(method, events.map(([e,t]) =&gt; e + "@" + (Number(t) - zero)).join(" "));
+    console.log(method, reader?.status, reader?.statusDetail, witness?.status);
+    expect(witness?.status).toBe("running");
+    expect(reader?.status).toBe("running");
+  } finally {
+    requests.unsubscribe(trace);
+    await server.close();
+    vi.restoreAllMocks();
+  }
+}, 75000);
+</pre>
+<p>Run from the repository root:</p>
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/cold.test.ts</pre>
+<p>Expected if this call is supported: both plugins should run without a timeout. Actual output below (test runner prefixes removed; milliseconds relative to reader entry). The last column of each status line is the witness status. “returned” records the SDK Promise resuming, not successful plugin activation. “control” records a fresh list through the running witness.</p>
+<pre>list enter@0 GET /api/v1/system/providers@1 wait@5 released@30004 returned@30008 witness@30012 settle@30016 finished@30017 GET /api/v1/system/providers@30020 wait@30022 released@30022 control@30024
+list error load timed out after 30000ms running
+catalog enter@0 GET /api/v1/system/providers/catalog@1 wait@4 released@30003 returned@30007 witness@30011 settle@30012 finished@30013 GET /api/v1/system/providers@30015 wait@30015 released@30015 control@30017
+catalog error load timed out after 30000ms running
+AssertionError: expected 'error' to be 'running' // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<p><strong>Binding and readiness are separate.</strong> The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/plugin-sdk/src/backend-contract.ts#L2715-L2726">V1 contract</a> and <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-sdk.md#L3-L10">authoring guide</a> explicitly allow access to the SDK in real server factories. They recommend handlers, services or timers for portability, but do not promise that every call can complete during loading. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/start-server.ts#L622-L645">already listening server</a> binds loopback before starting plugins in the background. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-runtime.ts#L3046-L3049">runtime binding</a> enables a <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-api.ts#L691-L704">per-plugin SDK</a> that uses <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-rpc-caller.ts#L59-L80">HTTP with caller identity</a> and a <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/sdk/src/response.ts#L4-L4">75 s request timeout</a>. This is not a missing binding or a stalled connection.</p>
+<ol>
+<li>The server <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/start-server.ts#L237-L245">defers provider readiness</a>. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-service.ts#L1909-L1926">plugin service</a> awaits <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-runtime.ts#L2995-L3012">one installed ID at a time in sorted order</a>. A provider's <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/plugin-sdk/src/backend-contract.ts#L2183-L2197">registration commits after its factory</a>; later providers are not yet known.</li>
+<li>The factory awaits an <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/sdk/src/areas/providers.ts#L49-L75">SDK GET</a>. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/routes/system.ts#L659-L666">catalog route</a> and <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/system/execution-options.ts#L332-L338">provider list implementation</a> wait on that same registry.</li>
+<li>Normal <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/start-server.ts#L139-L153">settlement</a> follows the whole startup pass. The factory is part of the pass it is waiting for.</li>
+</ol>
+<pre>// Provider listing
+await deps.providerRegistry.whenRegistrationsSettled();
+// Startup finalizer
+args.providerRegistry.markRegistrationsSettled();</pre>
+<p>The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-runtime.ts#L1402-L1411">factory race</a> has a <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-runtime.ts#L385-L385">30,000 ms limit</a>. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/providers/provider-registry.ts#L190-L205">registry wait</a> has its own <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/providers/provider-registry.ts#L106-L106">30,000 ms fallback</a> measured from entry to the wait; that timer resolves the individual wait, not global readiness. The factory timer normally starts first because the GET must reach the route. A <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-runtime.ts#L2612-L2625">failed initial candidate</a> gets an error, unlike a failed reload with a prior instance. Neither timer is a guarantee of millisecond ordering. A late response does not revive a rejected candidate.</p>
+<h2>6. Decision and workaround</h2>
+<p><strong>Invariant:</strong> startup should not make a factory wait for its own completion, and full listings must not silently omit later registrations. Returning early with the current registry, moving the settlement point or reordering providers would change those guarantees. Rejecting every request during startup would also break unrelated callers, including early background work that can safely wait.</p>
+<p>Decide whether an awaited factory-time discovery call should be unsupported with a targeted diagnostic, or whether a separate post-registration phase is required. Rejecting a call is a contract change, not a way to deliver the full provider set. Before shipping a guard, distinguish the blocking factory from nonblocking reads and verify concurrent normal callers still wait for the complete registry. No product change tested.</p>
+<p>Today, query on demand in a handler after loading. For provider environment contributions use <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/plugins/bb-guide/skills/bb-plugin-authoring/references/providers.md#L164-L177">one resolver per known ID</a> as in <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/plugins/account-pool/src/server.ts#L472-L496">Account Pool</a>; <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/plugins/plugin-service.ts#L3110-L3118">lookup is exact</a>, not a wildcard. This does not solve dynamic all-provider registration. In stock code I found <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/plugins/provider-usage/server.ts#L296-L307">usage requests</a>, <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/plugins/tasks/api/index.ts#L410-L425">task badges</a> and <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/plugins/workflows/src/service.ts#L753-L768">workflow selection</a> reading the directory, not a direct factory await. No estimate of affected installations.</p>
+<h2>7. Related issues</h2>
+<p>No linked PR found. #4862 concerned an exit before listen, #3207 a read that did not wait for readiness, and #10881 a settings reload from a handler. PR #10650 concerns self-request transport, not the ordering of this registration wait. No PR branch was run.</p>
+<h2>8. Verification</h2>
+<p>I repeated the same Turbo build and test commands in a second clean detached worktree at the same commit after a separate frozen install. The same test file ran with fresh temporary data and new loopback listeners. Both cases again failed only at the reader status assertion; the next factory ran at 30,012 ms for list and 30,013 ms for catalog. Each post-start control completed within 7 ms of the finish marker. No correction was needed. The tests do not exercise an actual user instance or every bundled plugin.</p>
+<pre>list enter@0 GET /api/v1/system/providers@1 wait@5 released@30004 returned@30007 witness@30012 settle@30015 finished@30016 GET /api/v1/system/providers@30019 wait@30020 released@30020 control@30023
+list error load timed out after 30000ms running
+catalog enter@0 GET /api/v1/system/providers/catalog@1 wait@4 released@30004 returned@30008 witness@30013 settle@30014 finished@30016 GET /api/v1/system/providers@30018 wait@30019 released@30019 control@30021
+catalog error load timed out after 30000ms running</pre>
+<h2>9. Appendix</h2>
+<p>Both traces use the same in-test timing markers. In the first run the list wait released before the mark-settled call, consistent with the per-wait fallback. The throwing assertion intentionally captures the requested success behavior, not a claim that today's contract ensures complete discovery in a factory. Only trusted base sources and original fixtures were used; issue text, linked material and proposed changes were treated as untrusted claims.</p>
+</main></body></html>
