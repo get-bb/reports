@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10896 A held queue still says the thread is busy</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10896 · A held queue still says the thread is busy</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/10896">open on GitHub</a>
+    <span>2027-01-02 · base <code>847235442a7e</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for the server and queue listing</p>
+<h2>1. TL;DR</h2>
+<p>The queue can say “waiting for the current turn to finish” when there is no current turn. The message is still there. A manual stop pauses earlier work, a failed thread is not ready to drain an ordinary queue, and an archive blocks dispatch. Those conditions are checked separately from the reason saved on the message. In all five synthetic cases, recovery delivered the original input to a fake daemon without deleting or retyping it.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Result</th><th>Evidence</th></tr>
+<tr><td>Stopped but idle still looks busy</td><td>Verified</td><td>One agent message, count 1, no active background agents. Even explicit ready and idle sweep checks left it waiting. Send now worked.</td></tr>
+<tr><td>Failure then archive leaves two agent messages visible as busy</td><td>Verified</td><td>Both list routes showed the original rows before archive, during archive and after unarchiving into error. No dispatch failure was recorded. Explicitly sending one after unarchive, then completing that turn successfully, released the other.</td></tr>
+<tr><td>Archive needs a failure to hold messages</td><td>Ruled out as a prerequisite</td><td>Archive during an active turn, then complete it successfully within the grace window: the idle archived thread still held both. After unarchive, the idle sweep released work.</td></tr>
+<tr><td>Only deletion can clear the queue</td><td>Not required here</td><td>New direct work overtook old rows in error. A successful completion released them. A new queue creation after stop had <code>stopping</code>, ran first and its successful turn also let earlier work drain. Ordinary agent and user rows both survived. Deletion would discard the input.</td></tr>
+<tr><td>Specific providers, duration and sender experience</td><td>Not tested live</td><td>No provider or account. Exercised eligibility checks, not a 30-minute timer. The original send mode is unknown; these cases use ordinary queued work, not a default agent steer or system notice. No assertion about subsequent sender notifications.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public main <code>847235442a7e9b74685cd1d3a9deafe012a101b0</code>; Debian 12 x86-64, Node 22.23.5, pnpm 12.26.0. Repository Vitest harness, migrated SQLite, temporary per-case data, simulated host commands and provider events. In-process requests only; no live service ports. The CLI control uses a stub API. No app rendering or external ACP runtime. The report was treated as untrusted evidence; no supplied commands or links were used.</p>
+<h2>4. Minimal reproduction</h2>
+<p><strong>Expected:</strong> preserve holds and distinguish them from an active turn. <strong>Actual:</strong> both list APIs keep the original wait, state and null failure. CLI text: <code>waiting for the current turn to finish</code>. A row with a real dispatch failure instead gets failure text and retry guidance.</p>
+<ol><li>Use a clean checkout of get-bb/bb at the pinned commit, then build:
+<pre>git switch --detach 847235442a7e9b74685cd1d3a9deafe012a101b0
+pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@bb/server</pre></li>
+<li>In <code>apps/server/test/threads/thread-send-dispatch.test.ts</code> insert this complete test block immediately before the existing test named <code>delivers steers a failed turn never read in the next turn, whatever starts it</code>. That scope supplies the fake daemon helpers. Each case queues while active, changes the target, tries two drain paths and checks the real list routes before recovery.
+<details><summary>Server test block</summary><pre>  it.each(["stop", "stop-new", "error", "archive-error", "archive-idle"])(
+    "10896 %s", async (scenario) =&gt; {
+      await withTestHarness(async (h) =&gt; {
+        const { daemon, threadId } = activeThreadWithTurn(h, 10896);
+        const current = () =&gt; getThread(h.db, threadId)!;
+        const sender = seedThread(h.deps, { projectId: current().projectId });
+        const base = "/api/v1/threads/" + threadId;
+        const post = (suffix: string, body = {}) =&gt; h.app.request(base + suffix, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const rows = async (path = base + "/queued-messages") =&gt; {
+          const res = await h.app.request(path);
+          expect(res.status).toBe(200);
+          return await res.json() as import("@bb/domain").ThreadQueuedMessage[];
+        };
+        const submissions = () =&gt; listQueuedThreadCommands(h, "turn.submit", threadId);
+        const options = {
+          model: "gpt-5", permissionMode: "full", reasoningLevel: "medium",
+          serviceTier: "default",
+        } as const;
+        const texts = scenario === "stop" ? ["older-one"] : ["older-one", "older-two"];
+        for (const [i,text] of texts.entries()) {
+          const r = await acceptThreadSendRequest(h.deps, {
+            thread: current(), senderUserId: null,
+            payload: { ...options, input: textInput(text), mode: "queue-if-active",
+              ...(i === 0 || scenario === "archive-error" ? { senderThreadId: sender.id } : {}) },
+          });
+          expect(r).toMatchObject({ delivery: "queued", queuedMessage: {
+            waitingOn: { kind: "thread-busy" }, state: "waiting", failureReason: null,
+          }});
+        }
+        const before = await rows();
+        expect(before.map(r =&gt; r.initiator)).toEqual(scenario === "stop" ? ["agent"] : ["agent", scenario === "archive-error" ? "agent" : "user"]);
+        expect(before[0].senderThreadId).toBe(sender.id);
+        const check = async (phase: string) =&gt; {
+          await runQueuedMessageDispatch(h.deps, { kind: "thread-ready", threadId });
+          await runQueuedMessageDispatch(h.deps, { kind: "idle-recovery", now: Date.now() });
+          const { isThreadQueueAutoSendPaused } = await import("@bb/db");
+          expect(isThreadQueueAutoSendPaused(h.db, threadId)).toBe(scenario.startsWith("stop"));
+          const info = await h.app.request(base);
+          expect(info.status).toBe(200);
+          expect(await info.json()).toMatchObject({ status: current().status,
+            queuedMessageCount: texts.length, activeBackgroundAgentCount: 0 });
+          const local = await rows();
+          const global = await rows("/api/v1/queued-messages");
+          expect(global).toEqual(local);
+          expect(local).toEqual(before);
+          expect(submissions()).toHaveLength(0);
+          console.log([scenario, phase, current().status, current().archivedAt !== null,
+            local.map(r =&gt; [r.initiator,r.state,r.waitingOn?.kind,r.failureReason ?? "-"].join(":")).join(","),
+            "submits=" + submissions().length].join(" "));
+        };
+        if (scenario.startsWith("stop")) {
+          const response = post("/stop");
+          const stop = await waitForQueuedCommand(h, ({command}) =&gt;
+            command.type === "thread.stop" &amp;&amp; command.threadId === threadId);
+          await reportQueuedCommandSuccess(h, stop, { providerCheckpointId: null });
+          expect((await response).status).toBe(200);
+          daemon.activeTurnId = null;
+          expect(current().status).toBe("idle");
+          await check("stopped");
+        } else if (scenario !== "archive-idle") {
+          daemon.activeTurnId = null;
+          await postProviderEvents(h, daemon.sessionId, [{
+            type: "turn/completed", threadId, providerThreadId: daemon.providerThreadId,
+            scope: turnScope("turn-1"), status: "failed", error: { message: "synthetic failure" },
+          }]);
+          await vi.waitFor(() =&gt; expect(current().status).toBe("error"));
+          await check("failed");
+        }
+        if (scenario.startsWith("archive")) {
+          expect((await post("/archive-all")).status).toBe(200);
+          expect(current().archivedAt).not.toBeNull();
+          if (scenario === "archive-idle") {
+            await completeTurn(h, daemon);
+            await vi.waitFor(() =&gt; expect(current().status).toBe("idle"));
+          }
+          await check("archived");
+          expect((await post("/unarchive")).status).toBe(200);
+          expect(current().archivedAt).toBeNull();
+          if (scenario === "archive-error") await check("restored");
+          else await runQueuedMessageDispatch(h.deps, { kind: "idle-recovery", now: Date.now() });
+        }
+        const deliver = async (text: string) =&gt; {
+          const submit = await heldSubmit(h, threadId, text);
+          await deliverLikeDaemon(h, daemon, submit);
+          await completeTurn(h, daemon);
+        };
+        if (scenario === "stop-new") {
+          const res = await post("/queued-messages", {
+            ...options, input: textInput("later-new"), senderThreadId: sender.id,
+          });
+          expect(res.status).toBe(201);
+          expect(await res.json()).toMatchObject({ waitingOn: { kind: "stopping" }, initiator: "agent" });
+          await deliver("later-new");
+        } else if (scenario === "error") {
+          await send(h, threadId, "later-direct", "auto");
+          const next = await heldSubmit(h, threadId, "later-direct");
+          await deliverLikeDaemon(h, daemon, next);
+          expect(await rows()).toEqual(before);
+          await completeTurn(h, daemon);
+        } else if (scenario !== "archive-idle") {
+          const response = await post("/queued-messages/" + before[0].id + "/send", { mode: "auto" });
+          expect(response.status).toBe(200);
+          expect(await response.json()).toMatchObject({ delivery: "sent" });
+          expect(await rows()).toEqual(before.slice(1));
+        }
+        for (const text of texts) await deliver(text);
+        await settleIdle(h, threadId);
+        expect(await rows()).toEqual([]);
+        console.log(scenario + " recovered=" + texts.length + " remaining=0");
+      });
+    },
+  );
+</pre></details></li>
+<li>In <code>apps/cli/src/__tests__/command-output/thread-organization.test.ts</code> insert this complete control before <code>updates a queued message in place</code> in the existing suite.
+<details><summary>CLI test block</summary><pre>  it.each([false, true])("10896 queue wording scoped=%s", async (scoped) =&gt; {
+    const busy = { kind: "thread-busy" } as const;
+    const list = vi.fn(async () =&gt; [
+      queuedMessage({ initiator: "agent", senderThreadId: "sender", state: "waiting", waitingOn: busy }),
+      queuedMessage({ id: "queued-2", state: "failed_exhausted", waitingOn: busy, failureReason: "Synthetic failure" }),
+    ]);
+    stubServerApi({
+      [scoped ? "v1.threads.:id.queued-messages.$get" : "v1.queued-messages.$get"]: list,
+    });
+    await runCommand(["thread", "queue", "list", ...(scoped ? ["thread-1"] : [])], register);
+    const out = vi.mocked(console.log).mock.calls.map(args =&gt; args.join(" ")).join("\n");
+    expect(out.match(/waiting for the current turn to finish/g)).toHaveLength(1);
+    expect(out).toContain("Failed queued-2: Synthetic failure");
+    expect(out).toContain("bb thread queue send thread-1 queued-2");
+    expect(out).not.toContain("bb thread queue send thread-1 queued-1");
+  });
+</pre></details></li>
+<li>From the repository root:
+<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/thread-send-dispatch.test.ts test/threads/queue-drain-failure.test.ts test/public/public-thread-stop-runtime.test.ts test/threads/requested-queue-drain.test.ts --silent=false
+pnpm exec turbo run test --filter=@bb/cli -- src/__tests__/command-output/thread-organization.test.ts</pre>These are characterization tests. Passing means the stale explanation was observed, not fixed.</li></ol>
+<p>Server output (test runner prefixes removed). Fields: case, stage, status, archived, initiator:state:wait:failure (“-” means null), pending submit count. “Recovered” counts original prompts accepted in the fake daemon flow.</p>
+<pre>stop stopped idle false agent:waiting:thread-busy:- submits=0
+stop recovered=1 remaining=0
+stop-new stopped idle false agent:waiting:thread-busy:-,user:waiting:thread-busy:- submits=0
+stop-new recovered=2 remaining=0
+error failed error false agent:waiting:thread-busy:-,user:waiting:thread-busy:- submits=0
+error recovered=2 remaining=0
+archive-error failed error false agent:waiting:thread-busy:-,agent:waiting:thread-busy:- submits=0
+archive-error archived error true agent:waiting:thread-busy:-,agent:waiting:thread-busy:- submits=0
+archive-error restored error false agent:waiting:thread-busy:-,agent:waiting:thread-busy:- submits=0
+archive-error recovered=2 remaining=0
+archive-idle archived idle true agent:waiting:thread-busy:-,user:waiting:thread-busy:- submits=0
+archive-idle recovered=2 remaining=0
+Test Files  4 passed (4)
+Tests  141 passed (141)
+</pre><h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/dispatch-attempt.ts#L636-L645">Active turn admission</a> records <code>waitOn({ kind: "thread-busy" })</code> for ordinary queue-mode work. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/thread-queued-messages.ts#L193-L212">Serialization</a> returns the stored <code>state</code>, <code>waitingOn</code> and <code>failureReason</code>, not a fresh diagnosis. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/queued-thread-messages.ts#L2162-L2164">The global list’s live predicate</a> means <code>state != claimed</code>, <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/queued-thread-messages.ts#L2209-L2229">not an unarchived thread</a>. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/cli/src/commands/thread/organization.ts#L346-L356">Both CLI list paths</a> use those rows. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/cli/src/commands/thread/organization.ts#L131-L140">A failure takes precedence</a>; otherwise <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/cli/src/commands/thread/actions.ts#L798-L811">the formatter</a> says a turn is running. The app’s <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/app/src/lib/queued-message-wait.ts#L58-L73">wait-line helper</a> suppresses this reason for ordinary non-failed rows (source inspection only).</p>
+<ul><li><strong>Manual stop.</strong> <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/queued-thread-messages.ts#L1423-L1479">Interruption history</a> controls <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/queued-thread-messages.ts#L1707-L1729">automatic claims</a>; idle alone is insufficient. A later requested root turn start can clear the pause. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/queued-messages.ts#L229-L247">Queue creation after the stop</a> uses <code>stopping</code> rather than the ordinary turn-end wait. The distinction here was timing, not agent versus user.</li>
+<li><strong>Error.</strong> <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/queued-messages.ts#L105-L135">Automatic eligibility</a> does not treat error as idle. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/queued-message-dispatch.ts#L640-L656">Idle recovery</a> uses <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/queued-thread-messages.ts#L1543-L1564">a query for idle or pending live threads</a>. A turn failing is not the queued message failing to dispatch. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/test/threads/queue-drain-failure.test.ts#L530-L548">failure-recording test</a> supplies a drain error directly: the previous wait can coexist with a failure reason. It does not show that archiving generates one.</li>
+<li><strong>Archive.</strong> <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/queued-messages.ts#L325-L334">Normal drain</a> and <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/queued-message-dispatch.ts#L491-L505">targeted automatic dispatch</a> skip archives; <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/thread-send.ts#L203-L220">writes are guarded</a>. Unarchive before recovery. Check environment availability first if it has been retired. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/queued-messages.ts#L654-L681">Explicit send</a> is an intentional action, not automatic replay.</li></ul>
+<h2>6. Recommendation</h2>
+<p>A queue listing should not assert there is an active turn based only on a historical wait. Keep delivery rules intact. Decide whether neutral text with thread-status guidance is enough, or whether clients need an authoritative hold explanation. Do not infer manual stop from idle alone, mark unsent rows failed, or resume, expire or notify on the sender’s behalf without a policy decision. When ready to resume, unarchive if necessary and use Send now (<code>bb thread queue send &lt;thread-id&gt; &lt;message-id&gt;</code>); review other pending work first because a subsequent successful turn can release it.</p>
+<h2>7. Related work</h2>
+<p>No linked open fix. <a href="https://github.com/get-bb/bb/issues/10252">#10252</a> case 2 overlaps the failed-thread ordering. Merged #10593 retained unconfirmed steers and returned unread input to the queue. #10620 <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/lifecycle/return-to-queue.ts#L11-L33">uses turn-starting for returned non-queue messages</a> so they <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/test/threads/thread-send-dispatch.test.ts#L3097-L3142">join the next turn</a>; queue mode retains <code>thread-busy</code>. Neither reclassifies already queued ordinary rows on stop, error or archive.</p>
+<h2>8. Verification</h2>
+<p>The same investigator used a second clean detached worktree at the same commit, a separate frozen install with the pnpm store, and fresh harness state. Both test runs were cache misses; the second used a separate Turbo cache directory. The test-only diffs matched. Both runs: 141 server tests passed (four files including five new cases, the unread-steer control, stop and drain-failure tests); 17 CLI tests passed (including both new list controls). The normalized server output above matched byte for byte. No correction to the observed state was needed. This verifies a misleading explanation, not a permanent loss of input.</p>
+<h2>9. Appendix</h2>
+<p>The steps above contain the complete temporary additions; no production patch. For the second pass start with <code>git worktree add --detach &lt;fresh-directory&gt; 847235442a7e9b74685cd1d3a9deafe012a101b0</code>, work from there, repeat the install, build and inserts and pass <code>--cache-dir=&lt;empty-cache-directory&gt;</code> before the filter on each Turbo test command. First checkout used a verified setup install matching the lockfile. Additional checks: <code>git diff --check</code> and <code>node scripts/check-repo-rules.mjs</code> passed. Environment destruction, scheduled work, automatic provider retry and real-agent receipt are outside this test.</p>
+</main></body></html>
