@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10906 Workflow agent schema compilation before scheduling</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10906 · Workflow agent schema compilation before scheduling</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">perf · plugins · workflows</span>
+    <a href="https://github.com/get-bb/bb/issues/10906">open on GitHub</a>
+    <span>2027-01-02 · base <code>a7b6bcdbf1</code></span>
+  </p>
+<p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high for the synchronous work, not a fixed latency estimate</p>
+<h2>1. TL;DR</h2>
+<p>A workflow submitting 50 structured tasks can keep the server busy validating their schemas before any worker starts. In two fake-host runs the repeated-schema submission loop spent at least 258 ms in one synchronous span, with eight active slots and 42 queued. Changing the schema for every call cost about the same. Awaiting groups of five reduced the largest observed span to 26–27 ms, but still compiled 50 times. Result handling pays a separate cost when replies arrive.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence, first / clean run</th></tr>
+<tr><td>A direct loop predicts the exact stall</td><td>Not established</td><td>50 direct assertions took 323.2 / 305.6 ms. Neither the reported 493 ms nor a universal per-call cost follows from that loop.</td></tr>
+<tr><td>Real execution repeats compilation synchronously</td><td>Verified</td><td>One 30-property schema: 50 compiles spanning 264.5 / 258.5 ms before first spawn. Inside compile: 236.1 / 230.8 ms total.</td></tr>
+<tr><td>50 simultaneous workers</td><td>Not required</td><td>Peak outstanding workers: eight. Varying one field limit per call gave 50 distinct schemas and 263.3 / 254.4 ms. Ten groups of five repeated schemas peaked at 26.4 / 27.1 ms.</td></tr>
+<tr><td>Results compile once or twice</td><td>Verified</td><td>50 object submissions: 50 compiles, 215.8 / 216.9 ms cumulative, 5.8 / 5.2 ms peak compile, not one pause. Eight encoded objects: 16 compiles, worst pair 9.2 / 9.3 ms. Eight idle JSON responses: eight compiles. Without schemas: none.</td></tr>
+<tr><td>A global cache gets the burst below 1 ms</td><td>Unverified</td><td>No cache tested. Different schemas still need validation and compilation. The measured spans include work beyond the compiler.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf</code>. Debian 12 in a Modal sandbox, Node 22.23.5 (repo minimum 22.19.0), pnpm 12.26.0, Turbo 2.11.13, Ajv 8.20.0. Real plugin, QuickJS, workflow scheduler and service, isolated fake plugin host with test storage. Fake provider catalog and fake threads only. No running app, ports, persistent user data, model calls or HTTP latency measurements. Issue content was treated as untrusted evidence; the test below was independently written against main.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a clean checkout of the commit above, install and build:
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save the full Vitest fixture in the appendix as <code>plugins/workflows/src/timing.test.ts</code>. Run from the repository root:
+<pre>pnpm exec turbo run test --filter=bb-plugin-workflows -- src/timing.test.ts</pre></li>
+<li>Compare compile counts and contiguous spans, not a fixed millisecond threshold. Expected: repeating a checked schema should not impose roughly the same compiler cost as 50 different schemas. Actual: 50 compilations in both cases before any spawn. All workflows return the expected values. The test asserts correctness and logs performance; it does not fail on a slow machine.</li></ol>
+<p>Read each TRACE row as: mode, [active slots, queued calls after first submission group, total calls at finish], invocation compiles before first spawn, peak outstanding fake workers, invocation metrics, result metrics. Each metrics array is <strong>[compile count, total ms inside compile, maximum group size, longest group span ms]</strong>. The loop line is just the wall time of 50 direct checks after one warm-up.</p>
+<p>A queued microtask resets each group. The span starts on entering the first compile and ends on leaving the last before the reset. This captures the synchronous segment of the VM submission loop, including intervening work, not the entire event-loop turn. Compile totals exclude construction outside compile; spans exclude work before and after the endpoints and can include GC or scheduling noise. Results arrive one fake reply per setImmediate iteration by design; this is not a bound on real reply clustering. No-schema zeros mean no Ajv compile, not zero cost for the workflow.</p>
+<h3>First run</h3><pre>TRACE loop50 323.2
+TRACE plain [8,42,50] 0 8 [0,0,0,0] [0,0,0,0]
+TRACE same [8,42,50] 50 8 [50,236.1,50,264.5] [50,215.8,1,5.8]
+TRACE distinct [8,42,50] 50 8 [50,235.9,50,263.3] [50,208.5,1,5.2]
+TRACE batches [5,0,50] 5 5 [50,217.5,5,26.4] [50,208,1,5.4]
+TRACE wrapped [8,0,8] 8 8 [8,39.6,8,44.1] [16,65.9,2,9.2]
+TRACE idle [8,0,8] 8 8 [8,35.5,8,38.8] [8,32.2,1,4.1]</pre>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/apps/server/src/services/plugins/plugin-runtime.ts#L762-L774">server starts a service</a> using <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/apps/server/src/services/system/event-loop-work.ts#L299-L319">an in-process callback</a>. The <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/server.ts#L288-L290">workflow worker</a> <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/service.ts#L1797-L1810">claims and executes runs</a>. The <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/service.ts#L1639-L1650">service passes run limits</a> to QuickJS, but the limits on active work do not limit option validation per turn.</p>
+<ol>
+<li><a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/runtime.ts#L432-L452">The VM agent bridge</a> dumps each options object and runs <code>parseAgentOptions</code> before <code>scheduler.schedule</code>. <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/validation.ts#L401-L418">The output schema check</a> calls <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/validation.ts#L283-L295">assertValidJsonSchema</a>:
+<pre>assertSafeJsonSchema(schema, path);
+try {
+  new Ajv({ strict: false, allErrors: true }).compile(schema);</pre>
+The compiler result is discarded. Even the same guest object becomes a fresh host input. The fixture uses a variable, not a <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/parser.ts#L176-L194">literal schema the source parser could also compile</a>.</li>
+<li>The <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/runtime.ts#L291-L307">scheduler</a> increments active slots but defers execution with <code>Promise.resolve().then(call.run)</code>. The <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/settings.ts#L75-L90">defaults</a> are eight active agents and 100 calls per run. Thus 50 synchronous requests can precede the first spawn without 50 simultaneous workers. Awaiting groups separately breaks up this phase.</li>
+<li><a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/service.ts#L1319-L1342">Result tool submissions</a> and <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/service.ts#L1204-L1216">idle JSON fallback</a> reach <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/service.ts#L306-L330">resolveStructuredValue</a>. <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/validation.ts#L146-L152">Reading stored options</a> checks safety, not compilation. <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/service.ts#L273-L292">validateValue</a> does compile:
+<pre>assertBoundedJson(schema, "JSON Schema", SCHEMA_LIMITS);
+assertBoundedJson(value, "JSON value", VALUE_LIMITS);
+const ajv = new Ajv({ strict: false, allErrors: true });
+const validate = ajv.compile(schema);</pre>
+If the original string fails validation and parses as JSON, the second validation compiles the same schema again. There is no second attempt for an already valid object.</li></ol>
+<h2>6. Proposed next step</h2>
+<p>Keep validation failures at the same boundary and in the same order. Do not defer invalid options until a worker starts. For the main pause, compare a single per-execution record of the last successful exact schema after all safety checks against the distinct-input and batched controls. Such reuse only targets repeats; establish how often those repeats occur before adding state. A shared validator cache introduces lifetime, isolation and memory questions, and <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/cache.ts#L131-L159">sorting keys</a> can conflate schemas whose error order differs. No cache speedup was measured.</p>
+<p>The smaller independent opportunity is to reuse a successful compilation only within one result decode, still checking both candidate values and preserving the two diagnostics. It would save one compile on the encoded-string path only, not the launch burst or ordinary returns. No production change proposed for that alone. Batching is a measured mitigation where workflow ordering allows it, not a transparent scheduler change.</p>
+<h2>7. Related issues</h2>
+<p><a href="https://github.com/get-bb/bb/issues/8214">#8214</a> concerned refetching stored views. <a href="https://github.com/get-bb/bb/pull/8215">#8215</a> is on this base; its <a href="https://github.com/get-bb/bb/blob/a7b6bcdbf1cd956ee30986bd4dfb9590b80f56bf/plugins/workflows/src/server-harness.test.ts#L160-L169">zero-compile assertion for both view RPCs</a> passed separately. No views were fetched in the timing fixture. No linked open PR for this execution path was found.</p>
+<h2>8. Verification</h2>
+<p>The same investigator used a second clean detached worktree at the same SHA with a fresh dependency tree, frozen install, same Turbo build and byte-identical fixture. The first checkout had a matching setup stamp and installed dependencies. Each mode creates a fresh test host. Forced task execution on the second checkout reproduced every group size, compile count, worker peak and successful result. No correction to the mechanism was needed; the figures are individual samples, not production percentiles.</p>
+<pre>pnpm exec turbo run test --force --filter=bb-plugin-workflows -- src/timing.test.ts
+TRACE loop50 305.6
+TRACE plain [8,42,50] 0 8 [0,0,0,0] [0,0,0,0]
+TRACE same [8,42,50] 50 8 [50,230.8,50,258.5] [50,216.9,1,5.2]
+TRACE distinct [8,42,50] 50 8 [50,229.1,50,254.4] [50,204.5,1,4.5]
+TRACE batches [5,0,50] 5 5 [50,213.4,5,27.1] [50,205.5,1,4.9]
+TRACE wrapped [8,0,8] 8 8 [8,42,8,46.4] [16,68.2,2,9.3]
+TRACE idle [8,0,8] 8 8 [8,35.1,8,38.6] [8,37.6,1,5]</pre>
+<h2>9. Appendix</h2>
+<p>Separate existing-suite check: 41 tests passed across both files, including the stored-view regression.</p>
+<pre>pnpm exec turbo run test --filter=bb-plugin-workflows -- src/server-harness.test.ts src/validation.test.ts</pre>
+<h3>Timing fixture (Vitest)</h3><pre>import { createFakePluginHost, startPlugin } from "@get-bb/plugin/bb-only/testing";
+import { setImmediate as turn, setTimeout as sleep } from "node:timers/promises";
+import Ajv from "ajv";
+import { it, expect } from "vitest";
+import plugin from "./server.js";
+import { getRunRequired } from "./data.js";
+import { assertValidJsonSchema } from "./validation.js";
+
+const now = () =&gt; performance.now();
+const ms = (t: number) =&gt; +t.toFixed(1);
+const form = {
+  type: "object", required: ["name"], additionalProperties: false,
+  properties: Object.fromEntries(["name", ...Array.from({length:29}, (_,i)=&gt;"note"+i)]
+    .map(k=&gt;[k,{type:"string", maxLength:80}]))
+};
+const answer = {name:"Ada"};
+function meter() {
+  let group, count=0, time=0, peak=0, width=0;
+  return {
+    record(start,end) {
+      if (!group) {
+        group={start,n:0};
+        queueMicrotask(()=&gt;{group=undefined});
+      }
+      count++; time+=end-start;
+      peak=Math.max(peak,end-group.start);
+      width=Math.max(width,++group.n);
+    },
+    stats:()=&gt;[count,ms(time),width,ms(peak)]
+  };
+}
+it("compilation trace", async () =&gt; {
+  assertValidJsonSchema(form,"form");
+  const begin=now();
+  for(let i=0;i&lt;50;i++) assertValidJsonSchema(form,"form");
+  console.log("TRACE loop50",ms(now()-begin));
+  for (const [mode,n,batch] of [
+    ["plain",50,50],["same",50,50],["distinct",50,50],["batches",50,5],
+    ["wrapped",8,8],["idle",8,8]
+  ] as const) {
+    let spawned=0, submitted=0, maxLive=0, atFirstSpawn=-1;
+    const invocation=meter(), results=meter();
+    let meterNow=invocation;
+    const {bb,harness}=createFakePluginHost({
+      pluginId:"workflows", agentSkillIds:["workflows"],
+      sdk:{
+        threads:{
+          get:async()=&gt;({id:"thread-test",environmentId:"environment-1",providerId:"codex"}),
+          defaultExecutionOptions:async()=&gt;({model:"gpt-test",reasoningLevel:"medium",
+            permissionMode:"full",serviceTier:"default",source:"default"}),
+          spawn:async()=&gt;{
+            if(!spawned) atFirstSpawn=invocation.stats()[0];
+            spawned++; maxLive=Math.max(maxLive,spawned-submitted);
+            return {id:"worker-"+spawned};
+          },
+          stop:async()=&gt;({ok:true}),send:async()=&gt;({ok:true}),
+        },
+        providers:{
+          list:async()=&gt;[{id:"codex",displayName:"Fake",available:true,logoUrl:null,
+            capabilities:{permissionModes:["full"]},composerActions:[]}],
+          models:async()=&gt;({providers:[],selectedOnlyModels:[],modelLoadError:null,
+            models:[{id:"gpt-test",model:"gpt-test",displayName:"Test",description:"test",
+              supportedReasoningEfforts:[{reasoningEffort:"medium",description:"test"}],
+              defaultReasoningEffort:"medium",isDefault:true}]})
+        }
+      }
+    });
+    const original=Ajv.prototype.compile;
+    let worker;
+    try {
+      await startPlugin(plugin,{bb});
+      const db=bb.storage.database();
+      const source=`export const meta={name:"timing",description:"Forms",phases:[{title:"Fill"}]};
+        phase("Fill");
+        const form=${JSON.stringify(form)};
+        let first;
+        for(let offset=0;offset&lt;${n};offset+=${batch}){
+          const pending=Array.from({length:${batch}},(_,i)=&gt;{
+            ${mode==="distinct"?"form.properties.name.maxLength=80+offset+i;":""}
+            return agent("Fill "+(offset+i), ${mode==="plain"?"{}":"{outputSchema:form}"});
+          });
+          if(!first) first=budget();
+          const replies=await Promise.all(pending);
+          if(!replies.every(x=&gt;${mode==="plain"?'x==="done"':'x.name==="Ada"'}))
+            throw Error("unexpected reply");
+        }
+        return [first.activeAgents,first.queuedAgents,budget().agentCalls];`;
+      const started=await harness.callAgentTool("bb_workflow_run",{source});
+      expect(typeof started,JSON.stringify(started)).toBe("string");
+      const {runId}=JSON.parse(started);
+      Ajv.prototype.compile=function(...args) {
+        const start=now();
+        try {return original.apply(this,args)}
+        finally {meterNow.record(start,now())}
+      };
+      worker=harness.runService("workflow-worker");
+      const deadline=now()+15000;
+      for(;;) {
+        await turn();
+        const run=getRunRequired(db,runId);
+        if(run.status==="succeeded"){
+          console.log("TRACE",mode,run.resultJson,atFirstSpawn,maxLive,
+            JSON.stringify(invocation.stats()),JSON.stringify(results.stats()));
+          expect(submitted).toBe(n);
+          break;
+        }
+        if(run.error || now()&gt;deadline) throw Error(run.error || "timeout");
+        if(submitted===spawned){await sleep(2); continue}
+        const threadId="worker-"+(++submitted);
+        meterNow=results;
+        if(mode==="plain" || mode==="idle"){
+          await harness.emitThreadEvent("experimental_thread.settled",{
+            outcome:"completed",thread:{id:threadId},
+            lastAssistantText:mode==="plain"?"done":JSON.stringify(answer)
+          });
+        }else{
+          const value=mode==="wrapped"?JSON.stringify(answer):answer;
+          const reply=await harness.callAgentTool("bb_workflow_result",{value},
+            {threadId,projectId:"project-test"});
+          expect(JSON.parse(reply)).toEqual({accepted:true});
+        }
+        meterNow=invocation;
+      }
+    } finally {
+      Ajv.prototype.compile=original;
+      worker?.controller.abort();
+      await worker?.done;
+      await harness.dispose();
+    }
+  }
+},90000);
+</pre>
+</main></body></html>
