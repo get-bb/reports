@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10864 Long mixed-text messages can stall thread search</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10864 · Long mixed-text messages can stall thread search</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Medium</span> <span class="pill">perf · threads</span>
+    <a href="https://github.com/{{REPO}}/issues/10864">open on GitHub</a>
+    <span>2027-01-02 · base <code>847235442a7e</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>Thread search can pause even when the first word of a long message matches. Before cropping each matching message, search builds UTF-16 offset maps for mixed text and collects and sorts matches across the entire message. With 40 results of 2,048 characters each, early matches spent about 3 ms in snippet construction. With 100 results of 52,000 characters each, snippets alone took over 700 ms in both runs. That stress case is possible through normal database writes but does not represent every search.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+<tr><td>Work scales with the unseen suffix.</td><td>Verified</td><td>Repeated early match: 40 mixed 8,192-character results took 10–12 ms in snippets versus about 1 ms for the ASCII control.</td></tr>
+<tr><td>Hundreds of milliseconds on a large page.</td><td>Verified in scale</td><td>100 matched threads, three long messages per thread. The one-word early query took 842 and 752 ms total. Different Node version, text, hardware and queries; not a verification of an exact number.</td></tr>
+<tr><td>All matching messages need snippets.</td><td>Limited</td><td>Only one message per returned thread; 300 indexed, 100 hydrated. Titles can also match but did not here.</td></tr>
+<tr><td>Typical latency or prevalence of 40–200 KB messages.</td><td>Unverified</td><td>No production data. Ten short matches spent less than 1 ms in snippets. Non-ASCII text also takes the mapping path for short messages.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main <code>847235442a7e9b74685cd1d3a9deafe012a101b0</code>, Debian 12, Node 22.23.5, pnpm 12.26.0. Migrated in-memory SQLite, no ports, persistent data, live providers, or client. The report's inputs were untrusted; this benchmark was written from repository code, not run from the issue.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>Use a clean checkout at the pinned commit. Install and build:</li></ol>
+<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin --filter=@bb/db</pre>
+<p>2. Save the following as <code>packages/db/test/bench10864.ts</code>. It creates a temporary sibling module with timers around two unchanged functions. No SQL or query plan changes.</p>
+<pre>import assert from "node:assert/strict";
+import {readFileSync,writeFileSync,unlinkSync} from "node:fs";
+import {turnScope} from "@bb/domain";
+import {createMigratedConnection} from "../src/testing.js";
+import {noopNotifier as n} from "../src/notifier.js";
+import {appendStoredThreadEvent} from "../src/data/events.js";
+import {createProject} from "../src/data/projects.js";
+import {upsertHost} from "../src/data/hosts.js";
+import {getOwnerUserId} from "../src/data/users.js";
+import {createThread,archiveThread} from "../src/data/threads.js";
+
+const path = new URL("../src/data/threads.ts",import.meta.url);
+const probe = new URL("./timed10864.ts",path);
+let src = readFileSync(path,"utf8")+"\nexport const ms=[0,0];\n";
+for (const [i,f] of ["listThreadSearchMatchRows","buildThreadSearchSnippet"].entries()) {
+  assert(src.includes("function "+f+"("));
+  src=src.replace("function "+f+"(","function original"+f+"(")
+    +"\nfunction "+f+"(...a){const t=performance.now();try{return original"
+    +f+"(...a)}finally{ms["+i+"]+=performance.now()-t}}\n";
+}
+writeFileSync(probe,src,{flag:"wx"});
+const {ms,searchThreadsWithPendingInteractionState:search}=await import(probe.href);
+unlinkSync(probe);
+console.log("kind units group copies query | matches total rows snippets (ms)");
+for (const [kind,size,count,copies] of [
+  ["mixed",512,5,1], ["mixed",2048,20,1], ["mixed",8192,20,1],
+  ["ascii",8192,20,1], ["mixed",52000,50,3]
+] as const) {
+  const db=createMigratedConnection();
+  const host=upsertHost(db,n,{name:"bench"});
+  const {project}=createProject(db,n,{name:"bench",source:{
+    type:"local_path",hostId:host.id,path:"/tmp/synthetic"}});
+  const createdByUserId=getOwnerUserId(db);
+  const line=kind==="ascii"?
+    "Check the cache -- tests pass. Notes: review build logs and verify changes. ":
+    "Check the cache — tests pass. Notes: review build logs and verify changes. ";
+  for(let i=0;i&lt;count*2;i++){
+    const {id}=createThread(db,n,{createdByUserId,projectId:project.id,
+      providerId:"codex",title:"Trial "+i});
+    for(let j=0;j&lt;copies;j++){
+      const text=line.repeat(Math.ceil(size/line.length)).slice(0,size-7)+" zircon";
+      appendStoredThreadEvent(db,n,{threadId:id,type:"item/completed",
+        scope:turnScope("turn"+j),providerThreadId:id,
+        data:{providerThreadId:id,item:{id:"a"+j,type:"agentMessage",text}}});
+    }
+    if(i%2) archiveThread(db,n,id);
+  }
+  assert.deepEqual(db.$client.prepare(
+    "select count(*),min(length(text)),max(length(text)) from thread_search_segments where source_kind='assistant_message'"
+  ).raw().get(),[count*2*copies,size,size]);
+  for(const query of ["cache","zircon","tests cache zircon"]){
+    const samples=[];
+    for(let trial=0;trial&lt;8;trial++){
+      ms.fill(0);
+      const t=performance.now();
+      const {active,archived}=search(db,{query,limitPerGroup:count});
+      const elapsed=performance.now()-t;
+      for(const group of [active,archived]){
+        assert.equal(group.results.length,count);
+        for(const {matches} of group.results){
+          assert.equal(matches.length,1);
+          assert(matches[0].highlightRanges.length);
+          assert(matches[0].text.includes(query==="zircon"?"zircon":"cache"));
+        }
+      }
+      if(trial) samples.push([elapsed,...ms]);
+    }
+    const med=[0,1,2].map(i=&gt;samples.map(x=&gt;x[i]).sort((a,b)=&gt;a-b)[3].toFixed(2));
+    console.log(kind,size,count,copies,query,"|",count*2,...med);
+  }
+  db.$client.close();
+}
+</pre>
+<p>3. From the repository root run:</p><pre>pnpm exec tsx --conditions=source packages/db/test/bench10864.ts</pre>
+<p><strong>Expected:</strong> For an early match with an unambiguous window, adding unseen words should not require scanning and mapping them all to show the same 160 characters. A late-only match may require a full scan.</p>
+<p><strong>Actual:</strong> Independent column medians of seven calls after one warmup. “group” is both the limit and the number of threads per group. “copies” counts stored messages per thread. “rows” includes SQL construction, matching, ranking and fetching rows; “snippets” is accumulated message snippet time. Total also includes other hydration. The query <code>cache</code> hits early and repeatedly, <code>zircon</code> only at the end. Time excludes setup and ingestion.</p>
+<pre>kind units group copies query | matches total rows snippets (ms)
+mixed 512 5 1 cache | 10 5.92 3.31 0.55
+mixed 512 5 1 zircon | 10 7.02 4.96 0.29
+mixed 512 5 1 tests cache zircon | 10 10.33 7.79 0.44
+mixed 2048 20 1 cache | 40 9.53 3.94 3.31
+mixed 2048 20 1 zircon | 40 7.96 3.68 2.58
+mixed 2048 20 1 tests cache zircon | 40 11.45 5.86 3.60
+mixed 8192 20 1 cache | 40 18.30 4.65 11.48
+mixed 8192 20 1 zircon | 40 18.40 4.41 11.92
+mixed 8192 20 1 tests cache zircon | 40 20.24 6.37 11.41
+ascii 8192 20 1 cache | 40 7.22 3.84 1.00
+ascii 8192 20 1 zircon | 40 7.10 4.35 0.48
+ascii 8192 20 1 tests cache zircon | 40 9.64 6.04 1.48
+mixed 52000 50 3 cache | 100 841.78 38.20 797.32
+mixed 52000 50 3 zircon | 100 770.55 36.70 719.89
+mixed 52000 50 3 tests cache zircon | 100 745.18 31.93 701.81
+</pre>
+<h2>5. Root cause</h2>
+<p><a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/events.ts#L717-L760">Event indexing</a> trims but does not cap completed assistant messages. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/domain/src/provider-event.ts#L417-L423">message schema</a> accepts string text; <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/retained-event-output.ts#L1-L34">tool output limits</a> do not truncate this field. The benchmark verifies stored lengths. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/routes/threads/base.ts#L175-L194">Route validation</a> and <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L61-L71">DB constants</a> allow 50 per group; <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/app/src/hooks/queries/thread-search-queries.ts#L9-L9">ordinary UI searches</a> use 20. The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/routes/threads/base.ts#L387-L406">route</a> calls <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L1488-L1518">search</a> synchronously.</p>
+<p><a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L1410-L1456">One message per result</a> goes through <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L1090-L1147">snippet construction</a>. The order is important:</p>
+<pre>const highlightRanges = findHighlightRanges(args);
+const text = args.text;
+if (text.length &lt;= THREAD_SEARCH_SNIPPET_MAX_CHARS) {
+  return { highlightRanges, text };
+}</pre>
+<p><a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L1023-L1071">Mixed-text normalization</a> lowercases ASCII runs together, but still pushes start and end offsets for each normalized UTF-16 unit. <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L961-L1014">Range selection</a> calls <code>normalizedText.text.indexOf(token, offset)</code> repeatedly and sorts all hits before merging and limiting to eight. Even a single late hit incurs the mapping cost. The timers isolate the whole snippet path, not individual allocations or garbage collection.</p>
+<h2>6. Proposed fix</h2>
+<p>Use an early prefix only when a space separates it from the remainder and it covers the complete snippet. Otherwise use the existing full search. A literal space survives normalization and cannot be part of a query word. A cut there does not split a token, surrogate pair, or overlapping run of matches. Require the prefix to extend at least 160 UTF-16 units from the first match start. Reuse the existing normalization, clipping and ellipsis logic; keep title handling and SQL unchanged. Compare output against the pinned version, including long words and late anchors.</p>
+<h2>7. Related work</h2>
+<p>No linked PR at investigation time. #9548 already batches ASCII runs; #10674 concerns row selection, not snippet generation. #4413 tracks broader typeahead performance.</p>
+<h2>8. Verification</h2>
+<p>The same investigator repeated the experiment in a second clean detached worktree at the same SHA, with a fresh frozen install sharing only the package store, the same Turbo build and command above, and new in-memory databases. Both runs passed the result and length assertions. The timing varied, but the conclusion did not change; no correction required.</p>
+<h2>9. Appendix · second run</h2><pre>kind units group copies query | matches total rows snippets (ms)
+mixed 512 5 1 cache | 10 6.03 3.31 0.58
+mixed 512 5 1 zircon | 10 6.88 4.82 0.22
+mixed 512 5 1 tests cache zircon | 10 8.86 6.93 0.33
+mixed 2048 20 1 cache | 40 9.20 3.88 3.11
+mixed 2048 20 1 zircon | 40 7.91 3.63 2.39
+mixed 2048 20 1 tests cache zircon | 40 10.39 5.70 2.94
+mixed 8192 20 1 cache | 40 16.11 4.18 10.07
+mixed 8192 20 1 zircon | 40 15.28 4.22 9.11
+mixed 8192 20 1 tests cache zircon | 40 18.45 6.23 10.04
+ascii 8192 20 1 cache | 40 6.60 3.81 0.91
+ascii 8192 20 1 zircon | 40 6.70 3.75 0.35
+ascii 8192 20 1 tests cache zircon | 40 11.95 6.51 2.73
+mixed 52000 50 3 cache | 100 752.22 34.46 713.58
+mixed 52000 50 3 zircon | 100 734.92 34.46 696.44
+mixed 52000 50 3 tests cache zircon | 100 785.93 33.99 740.45
+</pre>
+</main></body></html>
