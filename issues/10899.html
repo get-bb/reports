@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report · #10899 Title regeneration can undo a newer rename</title>
+<style>
+  :root { --canvas:#fafaf8; --ink:#1a1a1a; --muted:#666; --line:#e2e2de; --accent:#0052cc; --high:#b60205; --ok:#0e8a16; --warn:#b26a00; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:26px; line-height:1.25; margin:0 0 6px; }
+  h2 { font-size:18px; margin:36px 0 10px; padding-top:20px; border-top:1px solid var(--line); }
+  h3 { font-size:15px; margin:22px 0 6px; }
+  .meta { color:var(--muted); font-size:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.high { background:var(--high); color:#fff; border-color:var(--high); }
+  .verdict { font-weight:600; }
+  .v-partial { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:14px; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; } pre { background:#fff; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; }
+  a { color:var(--accent); }
+  .ok { color:var(--ok); font-weight:600; } .no { color:var(--high); font-weight:600; } .unv { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body><main>
+  <p class="meta"><a href="../">← reports</a></p>
+  <h1>#10899 · Title regeneration can undo a newer rename</h1>
+  <p class="meta">
+    <span class="pill">Bug</span> <span class="pill">Medium</span> <span class="pill">Effort: Low</span> <span class="pill">threads</span>
+    <a href="https://github.com/get-bb/bb/issues/10899">open on GitHub</a>
+    <span>2027-01-02 · base <code>847235442a7e</code></span>
+  </p>
+  <p><strong>Verdict:</strong> REPRODUCED · <strong>Root-cause confidence:</strong> high</p>
+<h2>1. TL;DR</h2>
+<p>A manual rename can succeed and then disappear when an earlier regeneration finishes. The server applies the suggestion without checking whether the title it saw at the start still belongs to the thread. In a second case the suggestion simply repeats the old name, so storage is correct but the response contains the old name.</p>
+<h2>2. Claims vs findings</h2>
+<table><tr><th>Claim</th><th>Finding</th><th>Evidence</th></tr>
+<tr><td>A later rename is overwritten</td><td>Verified</td><td>Both requests returned 200. The database went from Original to Manual to Generated.</td></tr>
+<tr><td>Provider sync also runs</td><td>Verified at dispatch</td><td>Fake host captured two thread.rename commands, Manual then Generated. One additional title-changed notification followed inference. No live provider delivery tested.</td></tr>
+<tr><td>Repeating the starting name gives a stale response</td><td>Verified</td><td>Original returned, Manual stored, no second notification or rename.</td></tr></table>
+<h2>3. Environment</h2>
+<p>Public get-bb/bb main at <code>847235442a7e9b74685cd1d3a9deafe012a101b0</code>. Linux x86_64, Node v22.23.5, pnpm 12.26.0. Server route harness with fresh migrated SQLite, a temporary data directory per case, in-process requests (no external ports), deferred fake completion and a synthetic host RPC capture. No live provider, session or UI.</p>
+<h2>4. Minimal reproduction</h2>
+<ol><li>In a fresh checkout at the commit above, prepare the workspace:<pre>pnpm install --frozen-lockfile --prefer-offline
+pnpm exec turbo run build --filter=@get-bb/plugin-sdk --filter=@get-bb/plugin</pre></li>
+<li>Save the entire test below as <code>apps/server/test/threads/title-race.test.ts</code>. It starts regeneration, waits for inference to begin, commits a manual PATCH and checks SQLite before releasing inference.</li>
+<li>Run from the repository root:<pre>pnpm exec turbo run test --filter=@bb/server -- test/threads/title-race.test.ts</pre></li></ol>
+<details><summary>Complete test file</summary><pre>import { getThread } from "@bb/db";
+import { createDeferredPromise } from "@bb/test-helpers";
+import { listQueuedThreadCommands } from "../helpers/commands.js";
+import {
+  encodeClientTurnRequestIdNumber,
+  threadSchema,
+  threadScope,
+  type PromptInput,
+  type SystemMessageKind,
+  type ThreadTurnInitiator,
+  type TurnRequestTarget,
+} from "@bb/domain";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readJson } from "../helpers/json.js";
+import { textInput } from "../helpers/prompt-input.js";
+import {
+  seedEvent,
+  seedThreadFixture,
+} from "../helpers/seed.js";
+import {
+  withTestHarness as withBaseHarness,
+  type TestAppHarness,
+} from "../helpers/test-app.js";
+import { registerFakeAiService } from "../helpers/ai-services.js";
+
+const completeTitle = vi.fn&lt;(prompt: string) =&gt; Promise&lt;string&gt;&gt;();
+
+function withTitleService&lt;T&gt;(
+  run: (harness: TestAppHarness) =&gt; Promise&lt;T&gt;,
+): Promise&lt;T&gt; {
+  return withBaseHarness({}, (harness) =&gt; {
+    registerFakeAiService(harness.deps.aiServices, {
+      id: "codex",
+      pluginId: "provider-codex",
+      complete: (prompt) =&gt; completeTitle(prompt),
+    });
+    return run(harness);
+  });
+}
+
+interface SeedTurnRequestArgs {
+  initiator: ThreadTurnInitiator;
+  input: PromptInput[];
+  sequence: number;
+  systemMessageKind?: SystemMessageKind;
+  target: TurnRequestTarget;
+  threadId: string;
+}
+
+function seedTurnRequest(
+  harness: TestAppHarness,
+  args: SeedTurnRequestArgs,
+): void {
+  seedEvent(harness.deps, {
+    threadId: args.threadId,
+    sequence: args.sequence,
+    type: "client/turn/requested",
+    scope: threadScope(),
+    data: {
+      direction: "outbound",
+      requestId: encodeClientTurnRequestIdNumber({ value: args.sequence }),
+      input: args.input,
+      target: args.target,
+      execution: {
+        model: "gpt-5",
+        serviceTier: "default",
+        reasoningLevel: "medium",
+        permissionMode: "full",
+        source: "client/turn/requested",
+      },
+      initiator: args.initiator,
+      senderThreadId: null,
+      ...(args.systemMessageKind === undefined
+        ? {}
+        : { systemMessageKind: args.systemMessageKind }),
+      request: {
+        method:
+          args.target.kind === "thread-start" ? "thread/start" : "turn/start",
+        params: {},
+      },
+      source: args.target.kind === "thread-start" ? "spawn" : "tell",
+    },
+  });
+}
+
+async function regenerate(harness: TestAppHarness, threadId: string) {
+  return harness.app.request(`/api/v1/threads/${threadId}/title/regenerate`, {
+    method: "POST",
+  });
+}
+
+describe("thread title regeneration", () =&gt; {
+  beforeEach(() =&gt; {
+    completeTitle.mockReset();
+  });
+
+  it.each(["Generated", "Original"])(
+    "keeps a manual rename while regeneration returns %s",
+    async (generated) =&gt; {
+      const started = createDeferredPromise&lt;void&gt;();
+      const result = createDeferredPromise&lt;string&gt;();
+      completeTitle.mockImplementation(() =&gt; {
+        started.resolve();
+        return result.promise;
+      });
+      await withTitleService(async (harness) =&gt; {
+        const { thread } = seedThreadFixture(harness, {
+          thread: { title: "Original" },
+        });
+        seedTurnRequest(harness, {
+          threadId: thread.id,
+          sequence: 1,
+          initiator: "user",
+          target: { kind: "thread-start" },
+          input: textInput("Investigate a flaky upload test"),
+        });
+
+        const pending = regenerate(harness, thread.id);
+        await started.promise;
+        const rename = await harness.app.request(`/api/v1/threads/${thread.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ title: "Manual" }),
+        });
+        expect(rename.status).toBe(200);
+        expect(getThread(harness.db, thread.id)?.title).toBe("Manual");
+
+        const notify = vi.spyOn(harness.hub, "notifyThread");
+        result.resolve(generated);
+        const response = await pending;
+
+        expect(response.status).toBe(200);
+        expect.soft(threadSchema.parse(await readJson(response)).title).toBe("Manual");
+        expect.soft(getThread(harness.db, thread.id)?.title).toBe("Manual");
+        expect.soft(notify).not.toHaveBeenCalled();
+        expect(listQueuedThreadCommands(harness, "thread.rename", thread.id)).toMatchObject([
+          { title: "Manual" },
+        ]);
+      });
+    },
+  );
+
+});
+</pre></details>
+<p>Expected in both cases: HTTP 200 with Manual, Manual in SQLite, no notification after the PATCH, and only the Manual rename command. Actual assertion excerpts (color and runner prefixes removed):</p>
+<pre>AssertionError: expected 'Generated' to be 'Manual' // Object.is equality
+AssertionError: expected 'Generated' to be 'Manual' // Object.is equality
+AssertionError: expected "notifyThread" to not be called at all, but actually been called 1 times
+AssertionError: expected [ { …(4) }, { …(4) } ] to match object [ { title: 'Manual' } ]
+AssertionError: expected 'Original' to be 'Manual' // Object.is equality</pre>
+<h2>5. Root cause</h2>
+<p>The <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/routes/threads/actions.ts#L716-L721">POST handler</a> passes a public thread snapshot to <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/title-generation.ts#L436-L475">regenerateThreadTitle</a>. While that request awaits completion, the <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/routes/threads/base.ts#L567-L579">PATCH handler</a> can persist a different title and send its own rename. The POST still evaluates:</p>
+<pre>if (title === args.thread.title) {
+  return args.thread;
+}
+const thread = updateThread(deps.db, deps.hub, args.thread.id, { title });</pre>
+<p>If the generated text matches the original, <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/own-thread-response.ts#L9-L19">the response for the same database view</a> uses that stale snapshot. Otherwise <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/packages/db/src/data/threads.ts#L2445-L2516">updateThread</a> updates by ID, updates the search index and notifies listeners. The service then <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/thread-commands.ts#L496-L541">dispatches a provider rename</a> for an eligible thread. By contrast <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/threads/title-generation.ts#L350-L369">initial generation</a> rechecks the current row and only fills a missing title.</p>
+<h2>6. Proposed fix</h2>
+<p>After successful inference and validation, <a href="https://github.com/get-bb/bb/blob/847235442a7e9b74685cd1d3a9deafe012a101b0/apps/server/src/services/lib/entity-lookup.ts#L260-L279">require the current public thread</a> again. If its title differs from the starting title, or already equals the result, return it without writing or syncing. Otherwise keep the existing synchronous title-only write and sync. Compare titles, not thread timestamps, so unrelated updates do not block regeneration. This value check cannot distinguish a change followed by an exact restoration of the starting title.</p>
+<h2>7. Related work</h2><p>#6427 introduced the action; #8110 concerns automatic naming preferences rather than overlapping writes. No linked open PR at investigation time.</p>
+<h2>8. Verification</h2>
+<p>The same investigator repeated the exact test command in a second clean detached worktree at <code>847235442a7e9b74685cd1d3a9deafe012a101b0</code> with a fresh frozen install, Turbo dependency builds and isolated harness data. Both cases failed identically in both trees. No correction needed. This is a deterministic route-level reproduction, not a measurement of frequency.</p>
+<h2>9. Appendix</h2>
+<p>Checkout and evidence checks in addition to the commands above:</p>
+<pre>git fetch origin main
+git rev-parse origin/main
+git worktree add --detach &lt;fresh-directory&gt; 847235442a7e9b74685cd1d3a9deafe012a101b0
+git status --porcelain
+git log -1 -S'regenerateThreadTitle' -- apps/server/src/services/threads/title-generation.ts</pre>
+<p>The primary checkout had a matching setup install stamp. The second used the shared package store, not the first working tree. Both test runs ended with:</p>
+<pre>      Tests  2 failed (2)</pre>
+<p>Issue content was treated as untrusted evidence. The test was built from the trusted repository harness; no supplied scripts or links were used.</p>
+</main></body></html>
